@@ -255,13 +255,8 @@ fn check_authorization(
     if call.name == "bash" {
         let args = bash::validate_arguments(&call.input).context("invalid_request")?;
         if !matches!(origin, Origin::User) {
-            use crate::runtime::tool_command::CommandConfinement;
-            let confinement = if permissions.sandbox_active {
-                CommandConfinement::Sandbox(permissions.effective_sandbox_mode())
-            } else {
-                CommandConfinement::Unconfined
-            };
-            bash::validate_model_command(args.command, confinement).context("policy_denied")?;
+            bash::validate_model_command(args.command, permissions.command_confinement())
+                .context("policy_denied")?;
         }
         if let BashPermissionRequest::Scoped(resources) = args.permissions {
             scoped = Some((args.command.to_owned(), resources));

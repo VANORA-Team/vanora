@@ -556,7 +556,7 @@ impl SubagentConfig {
             codemode_mode: CodeModeMode::On,
             codemode_inline_budget: None,
             tool_execution_mode: config.tool_execution_mode,
-            system_prompt: agent::default_system_prompt().to_owned(),
+            system_prompt: agent::DEFAULT_SYSTEM_PROMPT.to_owned(),
             origin: None,
             team: crate::runtime::team::TeamMembership::default(),
         }

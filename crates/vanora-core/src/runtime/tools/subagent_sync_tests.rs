@@ -601,7 +601,7 @@ async fn direct_agent_writes_to_an_approved_non_git_directory() {
     ]);
     let workspace = ToolWorkspace::local(root).unwrap();
     let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
-    let config = sync_test_config(root, transport);
+    let config = sync_test_config(root, transport.clone());
     let manager = BackgroundSubagentManager::new();
     let (interaction, mut requests) = InteractionClient::channel();
     let permission = || {
@@ -666,6 +666,17 @@ async fn direct_agent_writes_to_an_approved_non_git_directory() {
         "frontend"
     );
     assert!(!root.join("index.html").exists());
+    // The child is told the directory its own tools use, not the parent's.
+    let system = transport.request_body(0)["system"].clone();
+    let system = system
+        .as_str()
+        .or_else(|| system[0]["text"].as_str())
+        .expect("child system prompt");
+    let directory = dunce::simplified(&frontend).display();
+    assert!(
+        system.contains(&format!("\n- Working directory: {directory}\n")),
+        "{system}"
+    );
 }
 
 #[tokio::test]

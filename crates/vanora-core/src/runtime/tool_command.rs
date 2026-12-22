@@ -283,6 +283,13 @@ pub trait ToolCommandExecutor: Send + Sync {
         CommandConfinement::Unconfined
     }
 
+    /// The network access a confined command has without a grant of its own,
+    /// or `None` when this executor does not know it.
+    fn sandbox_network(&self) -> Option<agent_sandbox::NetworkMode> {
+        self.sandbox_authority()
+            .map(|authority| authority.command_network())
+    }
+
     /// Enable or disable stripping sensitive host environment variables from
     /// spawned subprocesses during multi-user collaboration.
     fn set_strip_sensitive_env(&self, _strip: bool) {}

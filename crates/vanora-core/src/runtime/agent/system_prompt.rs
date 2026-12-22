@@ -1,22 +1,18 @@
 //! System prompt construction and instructions for the visible tools.
 
-use std::sync::OnceLock;
-
 use super::RequestTools;
-use crate::runtime::{permissions::SessionPermissions, provider::ProviderClient};
+use crate::runtime::provider::ProviderClient;
 
-/// The default system prompt before its sentence about the shell.
-const SYSTEM_PROMPT_BEFORE_SHELL: &str = concat!(
+/// The system prompt used when no custom prompt replaces it. What depends on
+/// the machine or the session's permissions is in the environment section,
+/// which every request renders for itself.
+pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = concat!(
     "You are Vanora, a coding agent. Inspect the working tree to understand the requested outcome. ",
     "For a bug fix, identify the condition valid behavior requires and the earliest point where the program can violate it. ",
     "A complete fix restores that condition across affected paths and preserves valid behavior. Its scope follows from that condition. ",
     "Verification uses the same regression test throughout: it fails for the reported defect before the fix, passes with the fix, ",
     "and fails for the same reason when only the fix is removed. For any change, report the outcome, the evidence observed and any verification still missing. ",
-    "Relative paths resolve from the working directory.",
-);
-
-/// The default system prompt after its sentence about the shell.
-const SYSTEM_PROMPT_AFTER_SHELL: &str = concat!(
+    "Relative paths resolve from the working directory, where shell commands also start. ",
     "Track the user's outstanding requests across turns. If the user, a reviewer, or host policy ",
     "refuses an operation, stop attempting that operation, including through other tools.",
 );
@@ -73,7 +69,7 @@ pub(crate) fn model_system_prompt(
             crate::runtime::subagents::strip_subagent_catalog(base)
         }
     };
-    if base.starts_with(default_system_prompt()) {
+    if base.starts_with(DEFAULT_SYSTEM_PROMPT) {
         if tools.iter().any(|tool| tool.name == "tool_call") {
             prompt.push_str("\n\nUse tool_search to get deferred tool schemas, then tool_call with name and arguments. Reuse schemas already in context.");
         } else if search {
@@ -202,34 +198,6 @@ pub(super) fn append_tool_guidance(name: &str, target: &mut String, codemode_pro
     }
 }
 
-/// Report capability flags to the model without exposing the host's private paths.
-pub(crate) fn append_sandbox_capabilities(
-    prompt: &mut String,
-    permissions: &SessionPermissions,
-    interactive: bool,
-) {
-    let Some(snapshot) = permissions.sandbox_capabilities(interactive) else {
-        return;
-    };
-    prompt.push_str("\n\n<sandbox_capabilities>");
-    prompt.push_str(&snapshot.to_string());
-    prompt.push_str("</sandbox_capabilities>");
-}
-
-/// The system prompt used when no custom prompt replaces it. It names the
-/// shell that runs commands on this machine, as the tool descriptions do.
-pub(crate) fn default_system_prompt() -> &'static str {
-    static PROMPT: OnceLock<String> = OnceLock::new();
-    PROMPT.get_or_init(|| system_prompt_for_shell(crate::runtime::tool_shell::tool_shell()))
-}
-
-fn system_prompt_for_shell(shell: &crate::runtime::tool_shell::ToolShell) -> String {
-    format!(
-        "{SYSTEM_PROMPT_BEFORE_SHELL} {} {SYSTEM_PROMPT_AFTER_SHELL}",
-        shell.system_prompt_sentence()
-    )
-}
-
 pub(crate) fn build_system_prompt(
     custom_prompt: Option<&str>,
     append_system_prompt: &[String],
@@ -237,7 +205,7 @@ pub(crate) fn build_system_prompt(
 ) -> String {
     let mut prompt = custom_prompt
         .filter(|prompt| !prompt.is_empty())
-        .unwrap_or(default_system_prompt())
+        .unwrap_or(DEFAULT_SYSTEM_PROMPT)
         .to_owned();
     for addition in append_system_prompt.iter().filter(|text| !text.is_empty()) {
         prompt.push_str("\n\n");

@@ -3035,6 +3035,127 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    /// Runs commands in the local shell but reports an offline sandbox, so a
+    /// test sees what a confined session tells the model on any machine.
+    struct ReportedSandbox {
+        mode: SandboxMode,
+        local: LocalToolCommandExecutor,
+    }
+
+    impl ToolCommandExecutor for ReportedSandbox {
+        fn confinement(&self) -> crate::runtime::tool_command::CommandConfinement {
+            crate::runtime::tool_command::CommandConfinement::Sandbox(self.mode)
+        }
+
+        fn sandbox_network(&self) -> Option<agent_sandbox::NetworkMode> {
+            Some(agent_sandbox::NetworkMode::Offline)
+        }
+
+        fn execute(
+            &self,
+            request: crate::runtime::ToolCommandRequest,
+        ) -> crate::runtime::ToolCommandFuture<'_, crate::runtime::ToolCommandOutput> {
+            self.local.execute(request)
+        }
+    }
+
+    /// Switch permissions and the reported sandbox without starting a real one.
+    fn confine(session: &mut AgentSession, preset: PermissionPreset) {
+        session.permission.set_axes(preset.axes());
+        session.set_tool_command_executor(Arc::new(ReportedSandbox {
+            mode: session.permission.effective_sandbox_mode(),
+            local: LocalToolCommandExecutor::default(),
+        }));
+    }
+
+    fn system_message(request: &Value) -> &str {
+        request["messages"][0]["content"]
+            .as_str()
+            .expect("system prompt")
+    }
+
+    // The environment section and the shell tool are rendered separately for
+    // each request. Only the request itself shows that both name the shell
+    // that runs commands now, and that nothing moves while nothing changes.
+    #[tokio::test]
+    async fn each_request_describes_the_environment_in_force() -> Result<()> {
+        use crate::runtime::tool_shell::{ToolShellKind, tool_shell};
+
+        let directory = tempfile::tempdir()?;
+        let extra = tempfile::tempdir()?;
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            (0..6)
+                .map(|_| completion(json!({"content":"Done"})))
+                .collect(),
+        )?;
+        session.set_additional_workspace_directories(vec![extra.path().to_path_buf()])?;
+        let mut sink = |_| Ok(());
+        session.prompt("Unconfined".into(), &mut sink).await?;
+        confine(&mut session, PermissionPreset::AskForApproval);
+        session.prompt("Writable".into(), &mut sink).await?;
+        session.prompt("Unchanged".into(), &mut sink).await?;
+        confine(&mut session, PermissionPreset::ReadOnly);
+        session.prompt("Read-only".into(), &mut sink).await?;
+        session.set_tool_command_executor(
+            crate::runtime::sandbox::refuse_restricted_shell_without_sandbox(),
+        );
+        session.prompt("Refused".into(), &mut sink).await?;
+        session.permission.host_task_checkout = Some(session.tool_dir.clone());
+        session.prompt("Delegated".into(), &mut sink).await?;
+
+        let requests = (0..6)
+            .map(|index| transport.request_body(index))
+            .collect::<Vec<_>>();
+        let section = |index: usize| {
+            system_message(&requests[index])
+                .split_once("\n# Environment\n")
+                .expect("environment section")
+                .1
+        };
+        let shell_tool = |index: usize| {
+            requests[index]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["function"]["name"] == "bash")
+                .expect("shell tool")["function"]["description"]
+                .as_str()
+                .unwrap()
+        };
+        let native = |path: &Path| -> Result<String> {
+            Ok(dunce::canonicalize(path)?.to_string_lossy().into_owned())
+        };
+        let directory = format!("- Working directory: {}\n", native(directory.path())?);
+        for index in 0..6 {
+            assert!(section(index).contains(&directory), "{}", section(index));
+        }
+        assert!(section(0).contains(&native(extra.path())?));
+
+        // A sandboxed Windows session runs PowerShell even where Git Bash
+        // runs everything else, so exactly one of them may be mentioned.
+        let git_bash = tool_shell().kind() == ToolShellKind::WindowsBash;
+        for text in [section(0), shell_tool(0)] {
+            assert_eq!(text.contains("PowerShell"), cfg!(windows) && !git_bash);
+        }
+        for index in 1..4 {
+            for text in [section(index), shell_tool(index)] {
+                assert_eq!(text.contains("PowerShell"), cfg!(windows), "{text}");
+                assert!(!text.contains("Git Bash"), "{text}");
+            }
+            assert!(section(index).contains("offline"), "{}", section(index));
+        }
+        assert!(!section(0).contains("offline"), "{}", section(0));
+        assert!(section(1).contains("write only to the working directory"));
+        assert!(!section(3).contains("write only to the working directory"));
+        assert!(section(4).contains("refused"), "{}", section(4));
+        assert!(section(5).contains("checkout"), "{}", section(5));
+        assert_eq!(system_message(&requests[1]), system_message(&requests[2]));
+        assert_eq!(requests[1]["tools"], requests[2]["tools"]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn direct_rpc_bash_honors_standing_rules_and_rejects_retired_permission_handles() {
         let directory = tempfile::tempdir().unwrap();

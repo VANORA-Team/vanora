@@ -558,6 +558,10 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
         self.inner.confinement()
     }
 
+    fn sandbox_network(&self) -> Option<agent_sandbox::NetworkMode> {
+        self.inner.sandbox_network()
+    }
+
     fn sandbox_refusal(&self) -> Option<&str> {
         self.inner.sandbox_refusal()
     }

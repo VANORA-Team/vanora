@@ -3701,7 +3701,7 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
                     assert_eq!(roots[field]["type"], "array");
                 }
                 assert!(extra.get("network").is_none());
-                let (prompt, capabilities) = sandbox_prompt(&request);
+                let prompt = environment_prompt(&request);
                 let (_, instructions) = prompt
                     .split_once("# Shell permission requests")
                     .expect("approval instructions for the first command");
@@ -3716,13 +3716,14 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
                     catalog.contains("additionalPermissions"),
                     "missing inline resource schema"
                 );
-                assert_eq!(
-                    capabilities["requestable"],
-                    json!({
-                        "readRoots":true, "writeRoots":true, "domains":false
-                    })
-                );
-                assert_eq!(capabilities["effective"]["network"], "offline");
+                for fact in [
+                    format!("Working directory: {}\n", workspace.display()),
+                    "Network for commands: offline.".to_owned(),
+                    "Can be requested for commands: reading other directories, writing other directories."
+                        .to_owned(),
+                ] {
+                    assert!(prompt.contains(&fact), "missing {fact:?}: {prompt}");
+                }
             }
             let name = if id == "denied" { "codemode" } else { "bash" };
             let call = json!({"index":0,"id":id,"type":"function","function":{
@@ -3826,17 +3827,15 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
 }
 
 #[cfg(target_os = "linux")]
-fn sandbox_prompt(request: &Value) -> (&str, Value) {
-    let (prompt, snapshot) = request["messages"]
+fn environment_prompt(request: &Value) -> &str {
+    request["messages"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|message| message["role"] == "system")
         .filter_map(|message| message["content"].as_str())
-        .find_map(|prompt| prompt.split_once("<sandbox_capabilities>"))
-        .expect("system prompt with sandbox capabilities");
-    let (snapshot, _) = snapshot.split_once("</sandbox_capabilities>").unwrap();
-    (prompt, serde_json::from_str(snapshot).unwrap())
+        .find(|prompt| prompt.contains("# Environment"))
+        .expect("system prompt with an environment section")
 }
 
 // An explicit offline setting changes what a user can grant, even when
@@ -3943,7 +3942,7 @@ async fn rpc_resource_grants_follow_owner_decisions_across_turns() -> anyhow::Re
         ] {
             let mut socket = listener.accept().await?.0;
             let request = read_fixture_request(&mut socket).await;
-            if let Some((id, name, input)) = step {
+            if let Some((id, name, arguments)) = step {
                 assert!(
                     request["tools"]
                         .as_array()
@@ -3953,18 +3952,27 @@ async fn rpc_resource_grants_follow_owner_decisions_across_turns() -> anyhow::Re
                     "missing {name}"
                 );
                 if name == "bash" {
-                    let (_, caps) = sandbox_prompt(&request);
-                    let copying = id == "copy";
-                    assert_eq!(
-                        caps["effective"]["network"],
-                        if copying { "proxy-only" } else { "offline" },
-                        "{caps}"
-                    );
-                    assert_eq!(caps["effective"]["readRootCount"], 1);
-                    assert_eq!(caps["effective"]["writeRootCount"], usize::from(copying));
-                    assert_eq!(caps["effective"]["domainCount"], usize::from(copying));
+                    let prompt = environment_prompt(&request);
+                    let (network, approved) = if id == "copy" {
+                        (
+                            "limited to the approved hosts",
+                            format!(
+                                "read {}; write {}; connect to packages.example.org:443",
+                                input.display(),
+                                parent.display()
+                            ),
+                        )
+                    } else {
+                        ("offline", format!("read {}", input.display()))
+                    };
+                    for fact in [
+                        format!("Network for commands: {network}."),
+                        format!("Approved for commands: {approved}."),
+                    ] {
+                        assert!(prompt.contains(&fact), "missing {fact:?}: {prompt}");
+                    }
                 }
-                let call = json!({"index":0,"id":id,"type":"function","function":{"name":name,"arguments":input.to_string()}});
+                let call = json!({"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}});
                 write_fixture_reply(&mut socket, json!({"tool_calls":[call]}), "tool_calls")
                     .await?;
             } else {

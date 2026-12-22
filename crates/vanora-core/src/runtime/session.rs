@@ -1735,15 +1735,20 @@ impl AgentSession {
             self.can_review_shell_escalation(),
         );
         let mut system_prompt = active_system_prompt(&base, &self.permission);
-        agent::append_sandbox_capabilities(
-            &mut system_prompt,
-            &self.permission,
-            self.supports_sandbox_review(),
-        );
+        // The order follows the agent loop, whose cached prompt this reuses.
         if let Some(goal_context) = self.goal.request_context() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(&goal_context);
         }
+        agent::Environment {
+            working_directory: &self.tool_dir,
+            workspace: &self.tool_workspace,
+            permissions: &self.permission,
+            executor: self.command_executor.as_ref(),
+            offers_shell: tools.offers_shell(),
+            resource_review: self.supports_sandbox_review(),
+        }
+        .append_to(&mut system_prompt);
         let reader = self
             .session_read_handle()
             .context("the session has no reader for its conversation")?;

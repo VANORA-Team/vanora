@@ -7,6 +7,7 @@ mod compaction;
 mod computer_use_context_tests;
 mod context;
 pub(crate) mod deferred_tools;
+mod environment;
 mod parallel_tools;
 pub(crate) mod persistent;
 mod retry;
@@ -20,10 +21,11 @@ pub(crate) use context::{
     CompactionSettings, compact_manually, compaction_entry_data, compaction_entry_message,
     context_checkpoint_index, context_projection, request_context_messages,
 };
+pub(crate) use environment::Environment;
 pub(crate) use retry::{RetryPolicy, is_permanent_provider_limit_error};
 pub(crate) use system_prompt::{
-    PERSISTENT_INSTRUCTIONS, append_model_identity, append_sandbox_capabilities,
-    build_system_prompt, default_system_prompt, model_system_prompt,
+    DEFAULT_SYSTEM_PROMPT, PERSISTENT_INSTRUCTIONS, append_model_identity, build_system_prompt,
+    model_system_prompt,
 };
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
@@ -1104,9 +1106,15 @@ async fn run_prompt_body(
                     prompt.push_str(&goal_context);
                 }
             }
-            if catalog.exposes_shell(&tools.specs) {
-                append_sandbox_capabilities(&mut prompt, permissions, sandbox_review);
+            Environment {
+                working_directory: tool_dir,
+                workspace: tool_workspace,
+                permissions,
+                executor: command_executor.as_ref(),
+                offers_shell: tools.offers_shell(),
+                resource_review: sandbox_review,
             }
+            .append_to(&mut prompt);
             if multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser {
                 let participants = multi_user
                     .map(crate::runtime::multi_user::MultiUserContext::participants)

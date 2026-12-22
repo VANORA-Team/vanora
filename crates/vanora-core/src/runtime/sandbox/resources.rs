@@ -31,9 +31,9 @@ struct HostPolicy {
 /// Parse resource names and types before policy lookup, without touching the host.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AdditionalPermissions {
-    read_roots: Vec<PathBuf>,
-    write_roots: Vec<PathBuf>,
-    domains: Vec<NetworkTarget>,
+    pub(crate) read_roots: Vec<PathBuf>,
+    pub(crate) write_roots: Vec<PathBuf>,
+    pub(crate) domains: Vec<NetworkTarget>,
 }
 
 impl AdditionalPermissions {
@@ -695,6 +695,15 @@ impl SandboxAuthority {
         self.verify()
     }
 
+    /// The network access of a command that has no grant of its own.
+    pub(crate) fn command_network(&self) -> NetworkMode {
+        if self.session_network_revoked() {
+            NetworkMode::Offline
+        } else {
+            self.requested_network()
+        }
+    }
+
     fn allows_domains(&self) -> bool {
         self.supported.contains(&Capability::ProxyDomains)
             && self.ceiling == NetworkMode::ProxyOnly
@@ -884,6 +893,29 @@ pub(crate) fn validation_schema(name: &str, schema: &Value) -> Value {
 }
 
 impl SessionPermissions {
+    /// How the session's ordinary commands run.
+    pub(crate) fn command_confinement(&self) -> CommandConfinement {
+        let mode = self.effective_sandbox_mode();
+        if self.sandbox_active && mode != SandboxMode::DangerFullAccess {
+            CommandConfinement::Sandbox(mode)
+        } else {
+            CommandConfinement::Unconfined
+        }
+    }
+
+    /// The shell that runs the session's commands. While a required sandbox
+    /// is unavailable, this is the shell commands get once it starts.
+    pub(crate) fn tool_shell(&self) -> &'static ToolShell {
+        let mode = self.effective_sandbox_mode();
+        let awaits_sandbox =
+            self.sandbox_refusal.is_some() && mode != SandboxMode::DangerFullAccess;
+        ToolShell::for_confinement(if awaits_sandbox {
+            CommandConfinement::Sandbox(mode)
+        } else {
+            self.command_confinement()
+        })
+    }
+
     pub(crate) fn sandbox_capabilities(&self, interactive: bool) -> Option<Value> {
         let mode = self.effective_sandbox_mode();
         if self.sandbox_refusal.is_some() {
@@ -905,18 +937,12 @@ impl SessionPermissions {
         } else {
             Requestable::default()
         };
-        let grants = if requestable.any() && !self.approval_lifetime.is_cancelled() {
-            self.resources.additional()
-        } else {
-            AdditionalPermissions::default()
-        };
-        let mut snapshot = host.capabilities(mode, requestable, &grants);
-        let reason = if !interactive {
-            Some("The client cannot review sandbox resource requests.")
-        } else {
-            self.resource_restriction(host)
-        };
-        if let Some(reason) = reason
+        let mut snapshot = host.capabilities(
+            mode,
+            requestable,
+            &self.approved_resources(interactive).unwrap_or_default(),
+        );
+        if let Some(reason) = self.resource_request_limit(interactive)
             && let Some(limits) = snapshot["limitations"].as_array_mut()
         {
             limits.push(json!(reason));
@@ -924,8 +950,29 @@ impl SessionPermissions {
         Some(snapshot)
     }
 
+    /// The directories and hosts the owner has approved for ordinary commands.
+    pub(crate) fn approved_resources(&self, interactive: bool) -> Option<AdditionalPermissions> {
+        let approved = interactive
+            && self.resources.active()
+            && !self.approval_lifetime.is_cancelled()
+            && self.requestable().any();
+        approved.then(|| self.resources.additional())
+    }
+
+    /// Why this session cannot request single directories or hosts, when the
+    /// reason is known.
+    pub(crate) fn resource_request_limit(&self, interactive: bool) -> Option<&'static str> {
+        let host = self.sandbox_authority.as_ref()?;
+        if interactive {
+            self.resource_restriction(host)
+        } else {
+            Some("The client cannot review sandbox resource requests.")
+        }
+    }
+
     /// A catalog can survive several changes of mode during the same turn.
-    /// Remove the previous grant shape before adding the current one.
+    /// Name the shell that runs commands now, and remove the previous grant
+    /// shape before adding the current one.
     pub(crate) fn apply_sandbox_tools(
         &self,
         specs: &mut [crate::runtime::model::ToolSpec],
@@ -934,6 +981,7 @@ impl SessionPermissions {
         let Some(bash) = specs.iter_mut().find(|spec| spec.name == "bash") else {
             return;
         };
+        bash.description = crate::runtime::tools::bash_description(self.tool_shell());
         let Some(props) = bash.input_schema["properties"].as_object_mut() else {
             return;
         };

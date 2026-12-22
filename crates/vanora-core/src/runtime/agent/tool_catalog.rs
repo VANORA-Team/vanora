@@ -113,6 +113,13 @@ pub(crate) struct RequestTools {
 }
 
 impl RequestTools {
+    /// Whether the model can run commands, directly or only through scripts.
+    pub(crate) fn offers_shell(&self) -> bool {
+        self.specs.iter().any(|tool| tool.name == "bash")
+            || (self.codemode_shell_permissions.is_some()
+                && self.specs.iter().any(|tool| tool.name == "codemode"))
+    }
+
     pub(super) fn offers_shell_approval(&self, mode: &str) -> bool {
         let modes = shell_permission_modes(&self.specs).or_else(|| {
             if self.specs.iter().any(|tool| tool.name == "codemode") {
@@ -355,13 +362,6 @@ impl ModelToolCatalog {
                 execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
             });
         }
-    }
-
-    pub(super) fn exposes_shell(&self, visible: &[ToolSpec]) -> bool {
-        visible.iter().any(|tool| tool.name == "bash")
-            || (self.codemode_mode == CodeModeMode::Only
-                && visible.iter().any(|tool| tool.name == "codemode")
-                && self.codemode_tools.iter().any(|tool| tool.name == "bash"))
     }
 
     pub(crate) fn remove(&mut self, name: &str) {

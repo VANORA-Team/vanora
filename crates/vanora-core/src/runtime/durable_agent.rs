@@ -393,11 +393,15 @@ impl Runtime {
             state.tool_runtime.permissions.effective_axes().auto_review,
         );
         let mut system_prompt = active_system_prompt(&base, &state.tool_runtime.permissions);
-        agent::append_sandbox_capabilities(
-            &mut system_prompt,
-            &state.tool_runtime.permissions,
-            false,
-        );
+        agent::Environment {
+            working_directory: &self.tool_dir,
+            workspace: &state.tool_runtime.workspace,
+            permissions: &state.tool_runtime.permissions,
+            executor: state.tool_runtime.command_executor.as_ref(),
+            offers_shell: tool_specs.offers_shell(),
+            resource_review: false,
+        }
+        .append_to(&mut system_prompt);
         let mut options = self.request_options.clone();
         let timestamp = unix_timestamp_ms();
         let client_deadline = agent::persistent::prepare_codex_request(

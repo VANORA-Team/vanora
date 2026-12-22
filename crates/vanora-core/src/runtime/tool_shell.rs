@@ -59,8 +59,6 @@ const WINDOWS_BASH_COMMAND_VARIABLE: &str = "VANORA_SHELL_COMMAND";
 const WINDOWS_BASH_SCRIPT: &str = r#"eval "unset VANORA_SHELL_COMMAND; $VANORA_SHELL_COMMAND""#;
 
 const POWERSHELL_SYNTAX: &str = "PowerShell 5.1 separates commands with `;` and does not support `&&` or `||`. Environment assignments use `$env:NAME = \"value\"`. Cmdlets include Get-ChildItem.";
-const MXC_SHELL: &str =
-    "Windows MXC sessions use Windows PowerShell 5.1, including for approved escalations.";
 
 /// `CREATE_NO_WINDOW`: the process gets a console of its own, without a
 /// window, instead of sharing Vanora's.
@@ -92,6 +90,8 @@ pub(crate) fn tool_shell() -> &'static ToolShell {
 }
 
 impl ToolShell {
+    /// The one shell of a session with this confinement. A sandboxed session
+    /// keeps it for a command approved to run outside the sandbox.
     pub(crate) fn for_confinement(confinement: CommandConfinement) -> &'static Self {
         #[cfg(windows)]
         if confinement.is_sandboxed() {
@@ -255,10 +255,6 @@ impl ToolShell {
     /// The opening of the `bash` tool description.
     pub(crate) fn bash_tool_summary(&self) -> String {
         let mut summary = match self.kind {
-            ToolShellKind::WindowsBash => format!(
-                "Run a shell command in the working directory. {MXC_SHELL} {POWERSHELL_SYNTAX} An unconfined session uses {}.",
-                self.shell_on_platform()
-            ),
             ToolShellKind::WindowsPowerShell => format!(
                 "Run a command in {} with the working directory as its current directory. This tool is named bash, but it runs PowerShell.",
                 self.shell_on_platform()
@@ -275,27 +271,14 @@ impl ToolShell {
         summary
     }
 
-    /// The default system prompt's sentence about where shell commands run.
-    pub(crate) fn system_prompt_sentence(&self) -> String {
-        let mut sentence = match self.kind {
-            ToolShellKind::WindowsBash => format!(
-                "Shell commands run with that directory as their current directory. {MXC_SHELL} {POWERSHELL_SYNTAX} An unconfined session uses {}.",
-                self.shell_on_platform()
-            ),
-            ToolShellKind::WindowsPowerShell => format!(
-                "Shell commands, including those of the bash tool, run in {} with that directory as their current directory.",
-                self.shell_on_platform()
-            ),
-            _ => format!(
-                "Shell commands run in {} with that directory as their current directory.",
-                self.shell_on_platform()
-            ),
-        };
-        if let Some(hint) = self.syntax_hint() {
-            sentence.push(' ');
-            sentence.push_str(hint);
+    /// The shell as the system prompt's environment section names it. The
+    /// `bash` tool description explains the syntax.
+    pub(crate) fn environment_name(&self) -> String {
+        let mut name = self.shell_on_platform();
+        if self.kind == ToolShellKind::WindowsPowerShell {
+            name.push_str(". The bash tool runs PowerShell, not bash");
         }
-        sentence
+        name
     }
 }
 

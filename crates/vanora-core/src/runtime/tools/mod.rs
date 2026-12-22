@@ -29,7 +29,7 @@ mod write;
 mod write_stdin;
 
 pub(crate) use registry::{
-    DEFERRED_TOOL_HINTS, PARENT_ONLY_TOOL_NAMES, definitions, definitions_for,
+    DEFERRED_TOOL_HINTS, PARENT_ONLY_TOOL_NAMES, bash_description, definitions, definitions_for,
     definitions_for_with_plugins, is_reserved_builtin_tool_name, normalize_tool_names,
     send_message_spec,
 };
