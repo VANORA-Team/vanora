@@ -275,12 +275,19 @@ async fn reading_a_named_pipe_is_refused_without_waiting_for_a_writer() -> Resul
 }
 
 async fn missing_path_message(workspace: &ToolWorkspace, input: &str) -> String {
-    let error = workspace
-        .file_system
+    let files = &workspace.file_system;
+    let error = files
         .resolve_existing(&workspace.root, input)
         .await
         .expect_err("the requested path must not resolve");
-    format!("{error:#}")
+    if !error.is::<PathNotFound>() {
+        return format!("{error:#}");
+    }
+    let hints = files
+        .describe_missing(&workspace.root, input, &|_| true)
+        .await
+        .expect("a missing path can be described");
+    format!("{error:#}{hints}")
 }
 
 async fn write_fixture(path: &Path) -> Result<()> {

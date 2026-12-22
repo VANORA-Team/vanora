@@ -251,8 +251,18 @@ async fn run_patch(
         crate::runtime::tools::APPLY_PATCH_TOOL_NAME,
         json!({"input": patch}),
     );
-    let authorized = authorize_without_wait(&call, root, permissions, &HashSet::new())?
-        .context("the patch unexpectedly needs approval")?;
+    run_call(root, workspace, permissions, &call).await
+}
+
+/// Authorize and run one call the way the agent loop and CodeMode do.
+async fn run_call(
+    root: &std::path::Path,
+    workspace: &ToolWorkspace,
+    permissions: &SessionPermissions,
+    call: &ToolCall,
+) -> Result<ToolResult> {
+    let authorized = authorize_without_wait(call, root, permissions, &HashSet::new())?
+        .context("the call unexpectedly needs approval")?;
     let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
     let mcp = McpClientManager::empty(root.to_path_buf());
     Ok(execute_parallel_tool(
@@ -1672,32 +1682,86 @@ async fn a_missing_path_error_leads_to_what_exists(
     fs::create_dir_all(root.join("crates/app/src/tools"))?;
     fs::write(root.join("crates/app/src/tools/read.rs"), "x")?;
     let workspace = ToolWorkspace::local(&root)?;
-    let cancellation = CancellationToken::new();
-
-    let read = read_file(&json!({"path": path}), &workspace, None, &cancellation)
-        .await
-        .err()
-        .context("a missing file must not be readable")?;
-    // An edit resolves its path for writing, so it reaches the explanation on
-    // a different route than the tools that only read.
-    let edit = edit_file(
-        &json!({"path": path, "oldText": "x", "newText": "y"}),
-        "call-edit-missing",
-        &workspace,
-        &cancellation,
-        &mut |_| Ok(()),
-    )
-    .await
-    .err()
-    .context("a missing file must not be editable")?;
+    let permissions = test_permissions(PermissionMode::Ask);
     let resolved = path
         .split('/')
-        .fold(root, |path, component| path.join(component));
-    for error in [read, edit] {
-        let error = format!("{error:#}");
-        assert!(error.contains(expected), "{error}");
+        .fold(root.clone(), |path, component| path.join(component));
+
+    // An edit resolves its path for writing, so it reaches the explanation on
+    // a different route than the tools that only read.
+    for call in [
+        tool_call("read", json!({"path": path})),
+        tool_call(
+            "edit",
+            json!({"path": path, "oldText": "x", "newText": "y"}),
+        ),
+    ] {
+        let result = run_call(&root, &workspace, &permissions, &call).await?;
+        let error = result.content;
+        assert!(result.is_error && error.contains(expected), "{error}");
         assert!(error.contains(&*resolved.to_string_lossy()), "{error}");
     }
+    Ok(())
+}
+
+/// A close match invites a `read` of it, so one that the session's rules deny
+/// must leave the error as it is without that file. The denied files are better
+/// matches than the readable one, which therefore only stays when they are left
+/// out before the matches are ranked. Its rule asks, which is not a refusal.
+#[rstest]
+#[case::read("read", json!({}))]
+#[case::edit("edit", json!({"oldText": "x", "newText": "y"}))]
+#[case::ls("ls", json!({}))]
+#[case::grep("grep", json!({"pattern": "x"}))]
+#[case::find("find", json!({"pattern": "*"}))]
+#[tokio::test]
+async fn a_missing_path_error_ignores_files_that_read_rules_deny(
+    #[case] tool: &str,
+    #[case] mut input: Value,
+) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    for folder in ["docs", "secrets"] {
+        fs::create_dir(root.join(folder))?;
+    }
+    fs::write(root.join("docs/keys.txt"), "x")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let rules = PermissionRules::from_value(&json!({
+        "deny": ["Read(secrets/**)"],
+        "ask": ["Read(docs/**)"],
+    }))?;
+    let permissions = SessionPermissions::new(PermissionPreset::AskForApproval, rules, true);
+
+    let mut messages = Vec::new();
+    for denied_files_exist in [false, true] {
+        if denied_files_exist {
+            fs::create_dir(root.join("secrets/tools"))?;
+            fs::write(root.join("secrets/tools/keys.txt"), "x")?;
+            fs::write(root.join("secrets/keys.txt"), "x")?;
+        }
+        let mut errors = Vec::new();
+        for path in ["tools/keys.txt", "secret/keys.txt"] {
+            input["path"] = json!(path);
+            let call = tool_call(tool, input.clone());
+            let result = run_call(&root, &workspace, &permissions, &call).await?;
+            assert!(
+                result.is_error && result.content.contains("docs/keys.txt"),
+                "{}",
+                result.content
+            );
+            errors.push(result.content);
+        }
+        // Only `read` is refused outright below the denied folder. The other
+        // tools name the deepest folder, which stops above a denied one.
+        if tool != "read" {
+            input["path"] = json!("secrets/tools/missing.txt");
+            let call = tool_call(tool, input.clone());
+            let result = run_call(&root, &workspace, &permissions, &call).await?;
+            errors.push(result.content);
+        }
+        messages.push(errors);
+    }
+    assert_eq!(messages[0], messages[1]);
     Ok(())
 }
 
@@ -1724,17 +1788,12 @@ async fn a_path_of_the_wrong_kind_names_the_tool_that_accepts_it() -> Result<()>
         let error = error.context("a file is not a folder")?.to_string();
         assert!(error.contains(&file) && error.contains("read"), "{error}");
     }
-    let below = read_file(
-        &json!({"path": "file.txt/section"}),
-        &workspace,
-        None,
-        &cancellation,
-    )
-    .await;
-    let below = below
-        .err()
-        .context("a file has no entries below it")?
-        .to_string();
+    let root = dunce::canonicalize(directory.path())?;
+    let call = tool_call("read", json!({"path": "file.txt/section"}));
+    let permissions = test_permissions(PermissionMode::Ask);
+    let below = run_call(&root, &workspace, &permissions, &call)
+        .await?
+        .content;
     assert!(below.contains("file.txt is a file"), "{below}");
 
     let read = read_file(

@@ -4,15 +4,13 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// A requested path that does not exist.
+/// A path that does not exist, as the model spelled it.
+///
+/// The message says nothing about what does exist nearby, because only the
+/// layer that runs a tool knows which paths the session's rules let it name.
 #[derive(Debug, thiserror::Error)]
-#[error("path not found: {input}{hints}")]
-pub(crate) struct PathNotFound {
-    pub(super) input: String,
-    /// Lines that help the model correct the path, each starting with a line
-    /// break. Empty when nothing may be said about what does exist.
-    pub(super) hints: String,
-}
+#[error("path not found: {0}")]
+pub(crate) struct PathNotFound(pub(crate) String);
 
 pub(crate) fn task_path_within_checkout(cwd: &Path, checkout: &Path, input: &str) -> bool {
     starts_with_native(

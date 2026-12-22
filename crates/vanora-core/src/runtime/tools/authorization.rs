@@ -1,7 +1,10 @@
 //! Tool authorization, approval routing, and protected paths.
 
 use super::*;
-use crate::runtime::sandbox::resources::{PreparedResources, REQUEST_PERMISSIONS, ScopedGrant};
+use crate::runtime::{
+    sandbox::resources::{PreparedResources, REQUEST_PERMISSIONS, ScopedGrant},
+    tool_fs::PathNotFound,
+};
 
 fn uses_resources(call: &ToolCall, permissions: &SessionPermissions) -> bool {
     call.name == "bash"
@@ -820,6 +823,41 @@ fn names_project_config(path: &Path) -> bool {
         matches!(component, std::path::Component::Normal(name)
             if name.to_string_lossy().eq_ignore_ascii_case(".vanora"))
     })
+}
+
+impl AuthorizedCall {
+    /// Whether policy lets this session `read` a path, judged like a call that
+    /// the model makes next. A path that needs approval counts as readable.
+    fn may_read(&self, path: &str, root: &Path) -> bool {
+        self.file_permissions.as_deref().is_some_and(|permissions| {
+            let call = ToolCall {
+                id: self.call.id.clone(),
+                name: "read".to_owned(),
+                input: json!({"path": path}),
+                arguments_error: None,
+            };
+            check_authorization(&call, root, permissions, &HashSet::new(), Origin::Agent).is_ok()
+        })
+    }
+
+    /// Report a failed file tool. A missing path comes with what exists around
+    /// it, limited to the paths this session may read.
+    pub(super) async fn file_error(
+        &self,
+        error: anyhow::Error,
+        root: &Path,
+        workspace: &ToolWorkspace,
+    ) -> ToolResult {
+        let hints = match error.downcast_ref::<PathNotFound>() {
+            Some(PathNotFound(input)) => workspace
+                .file_system
+                .describe_missing(&workspace.root, input, &|path| self.may_read(path, root))
+                .await
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        error_result(format!("tool error: {error:#}{hints}"))
+    }
 }
 
 /// Refuse a file-tool target that policy protects after path resolution.

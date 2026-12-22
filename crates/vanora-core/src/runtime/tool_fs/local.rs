@@ -28,10 +28,11 @@ use super::{
     ToolWalkAction, ToolWalkEntry, ToolWalkResult, ToolWalkStream, ToolWalkStreamEvent,
     ToolWalkVisitResult,
     paths::{
-        checked_task_read, ensure_inside_task, has_git_ancestor, normalize_absolute_path,
-        path_in_project_config, resolve_path, starts_with_native,
+        PathNotFound, checked_task_read, ensure_inside_task, has_git_ancestor,
+        normalize_absolute_path, path_in_project_config, resolve_path, starts_with_native,
     },
 };
+use missing_path::Surroundings;
 
 /// Walk entries sent from the local walker to its stream in one handoff.
 const WALK_STREAM_BATCH_ENTRIES: usize = 256;
@@ -165,7 +166,18 @@ impl ToolFileSystem for LocalToolFileSystem {
                 Err(error)
                     if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
                 {
-                    return Err(self.missing_path_error(&root, input, &candidate).await);
+                    // An existing path outside the readable folders is refused
+                    // as such. Giving a missing one the same answer hides which
+                    // of them exist.
+                    let surroundings = Surroundings {
+                        files: self,
+                        root: &root,
+                        may_read: &|_| true,
+                    };
+                    if surroundings.exclude(&normalize_absolute_path(&candidate)) {
+                        bail!("path escapes the working directory: {input}");
+                    }
+                    return Err(PathNotFound(input.to_owned()).into());
                 }
                 Err(error) => {
                     return Err(error).with_context(|| format!("resolve {}", candidate.display()));
@@ -173,6 +185,24 @@ impl ToolFileSystem for LocalToolFileSystem {
             };
             self.check_resolved_read(&canonical, &root, input)?;
             Ok(ToolPath::new(canonical.to_string_lossy().into_owned()))
+        })
+    }
+
+    fn describe_missing<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        input: &'a str,
+        may_read: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> ToolFileSystemFuture<'a, String> {
+        Box::pin(async move {
+            let root = local_path(root);
+            let target = normalize_absolute_path(&resolve_path(&root, input));
+            let surroundings = Surroundings {
+                files: self,
+                root: &root,
+                may_read,
+            };
+            Ok(surroundings.describe(input, &target).await)
         })
     }
 

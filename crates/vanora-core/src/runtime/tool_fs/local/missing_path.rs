@@ -1,9 +1,9 @@
-//! Errors for missing paths that help a model correct its request.
+//! Hints for missing paths that help a model correct its request.
 //!
-//! Every path named here has passed the checks that decide whether the file
-//! tools may read it. An entry that fails one of them counts as absent, so the
-//! message neither names it nor differs from the message for a path that does
-//! not exist.
+//! Every path named here has passed the checks of the file tools and the
+//! session's own rules for `read`. An entry that fails one of them counts as
+//! absent from the start, so the hints neither name it nor differ from those
+//! for a workspace without it.
 
 use std::{
     ffi::OsStr,
@@ -13,8 +13,7 @@ use std::{
 };
 
 use super::{
-    super::paths::{PathNotFound, normalize_absolute_path, starts_with_native},
-    LocalToolFileSystem, ToolFileSystem, ToolPath, ToolWalkAction,
+    super::paths::starts_with_native, LocalToolFileSystem, ToolFileSystem, ToolPath, ToolWalkAction,
 };
 use crate::runtime::{CancellationToken, permissions::is_protected_path};
 
@@ -30,77 +29,86 @@ const MAX_CLOSE_MATCHES: usize = 3;
 /// Largest number of typing mistakes in a name that still counts as close.
 const MAX_NAME_DISTANCE: usize = 3;
 
-impl LocalToolFileSystem {
-    /// Describe a path that does not exist: what `input` resolved to, how much
-    /// of it does exist, and what the model may have meant.
-    pub(super) async fn missing_path_error(
-        &self,
-        root: &Path,
-        input: &str,
-        candidate: &Path,
-    ) -> anyhow::Error {
-        let target = normalize_absolute_path(candidate);
-        let mut missing = PathNotFound {
-            input: input.to_owned(),
-            hints: String::new(),
-        };
-        let Some((folder, existing)) = self.deepest_readable(root, &target) else {
-            // An existing path outside the readable folders is refused as such.
-            // Giving a missing one the same answer hides which of them exist.
-            if self.host_task_checkout.is_none()
-                && !self.read_outside.load(Ordering::Acquire)
-                && !starts_with_native(&target, root)
-                && self.additional_root(&target).is_none()
-            {
-                return anyhow::anyhow!("path escapes the working directory: {input}");
-            }
-            return missing.into();
-        };
-        let display = |path: &Path| {
-            self.display_path(
-                &ToolPath::new(root.to_string_lossy()),
-                &ToolPath::new(path.to_string_lossy()),
-            )
-        };
+/// The part of the filesystem around a missing path that may be described.
+pub(super) struct Surroundings<'a> {
+    pub(super) files: &'a LocalToolFileSystem,
+    pub(super) root: &'a Path,
+    /// Whether the session's rules let `read` open a path spelled this way.
+    pub(super) may_read: &'a (dyn Fn(&str) -> bool + Send + Sync),
+}
 
-        let resolved = dunce::simplified(&target);
+impl Surroundings<'_> {
+    /// Describe a path that does not exist: what `input` resolved to, how much
+    /// of it does exist, and what the model may have meant. Each line starts
+    /// with a line break.
+    pub(super) async fn describe(&self, input: &str, target: &Path) -> String {
+        let mut hints = String::new();
+        let resolved = dunce::simplified(target);
         if resolved != dunce::simplified(Path::new(input)) {
-            let _ = write!(missing.hints, "\nResolved to: {}", resolved.display());
+            let _ = write!(hints, "\nResolved to: {}", resolved.display());
         }
+        let Some((folder, existing)) = self.deepest_readable(target) else {
+            return hints;
+        };
         let absent = target
             .strip_prefix(existing)
             .map(|absent| absent.iter().collect::<Vec<_>>())
             .unwrap_or_default();
-        let found = display(&folder);
+        let found = self.display(&folder);
         let _ = if absent.is_empty() {
             // Unix refuses a `..` that follows a missing folder, even when the
             // path exists without that detour.
-            write!(missing.hints, "\nClose match: {found}")
+            write!(hints, "\nClose match: {found}")
         } else if folder.is_dir() {
-            write!(missing.hints, "\nDeepest readable folder: {found}")
+            write!(hints, "\nDeepest readable folder: {found}")
         } else {
-            write!(missing.hints, "\n{found} is a file, not a folder")
+            write!(hints, "\n{found} is a file, not a folder")
         };
         if folder.is_dir() {
-            for path in self.close_matches(root, &folder, &absent).await {
-                let _ = write!(missing.hints, "\nClose match: {}", display(&path));
+            for path in self.close_matches(&folder, &absent).await {
+                let _ = write!(hints, "\nClose match: {}", self.display(&path));
             }
         }
-        missing.into()
+        hints
+    }
+
+    /// Whether `target` lies outside every folder the file tools may read.
+    pub(super) fn exclude(&self, target: &Path) -> bool {
+        self.files.host_task_checkout.is_none()
+            && !self.files.read_outside.load(Ordering::Acquire)
+            && !starts_with_native(target, self.root)
+            && self.files.additional_root(target).is_none()
+            // Another spelling of a readable folder, such as a different case
+            // on Windows, only shows in the canonical form of its prefixes.
+            && self.deepest_readable(target).is_none()
+    }
+
+    fn display(&self, path: &Path) -> String {
+        self.files.display_path(
+            &ToolPath::new(self.root.to_string_lossy()),
+            &ToolPath::new(path.to_string_lossy()),
+        )
     }
 
     /// Return the canonical form of `path` when the file tools may read it.
-    fn readable(&self, path: &Path, root: &Path) -> Option<PathBuf> {
-        self.check_privacy_path(path).ok()?;
-        self.denials.check_read(path).ok()?;
+    fn readable(&self, path: &Path) -> Option<PathBuf> {
+        self.files.check_privacy_path(path).ok()?;
+        self.files.denials.check_read(path).ok()?;
         let canonical = path.canonicalize().ok()?;
-        self.check_resolved_read(&canonical, root, "").ok()?;
+        self.files
+            .check_resolved_read(&canonical, self.root, "")
+            .ok()?;
         (!is_protected_path(path) && !is_protected_path(&canonical)).then_some(canonical)
+    }
+
+    /// Whether a `read` of `path` would be allowed and find something.
+    fn suggestible(&self, path: &Path) -> bool {
+        (self.may_read)(&self.display(path)) && self.readable(path).is_some()
     }
 
     /// Find the longest readable prefix of `target`, in its canonical form and
     /// as it is spelled in `target`.
-    fn deepest_readable<'a>(&self, root: &Path, target: &'a Path) -> Option<(PathBuf, &'a Path)> {
+    fn deepest_readable<'t>(&self, target: &'t Path) -> Option<(PathBuf, &'t Path)> {
         // Start at the top and stop at the first gap, so that the work depends
         // on the folders that exist and not on the length of the input.
         let prefixes = target.ancestors().collect::<Vec<_>>();
@@ -109,19 +117,19 @@ impl LocalToolFileSystem {
             .rev()
             .take_while(|prefix| prefix.exists())
             .collect::<Vec<_>>();
-        existing
-            .into_iter()
-            .rev()
-            .find_map(|prefix| Some((self.readable(prefix, root)?, prefix)))
+        existing.into_iter().rev().find_map(|prefix| {
+            let canonical = self.readable(prefix)?;
+            (self.may_read)(&self.display(&canonical)).then_some((canonical, prefix))
+        })
     }
 
-    /// Suggest at most [`MAX_CLOSE_MATCHES`] readable paths for the components
-    /// that `folder` does not contain.
-    async fn close_matches(&self, root: &Path, folder: &Path, absent: &[&OsStr]) -> Vec<PathBuf> {
+    /// Suggest at most [`MAX_CLOSE_MATCHES`] paths for the components that
+    /// `folder` does not contain.
+    async fn close_matches(&self, folder: &Path, absent: &[&OsStr]) -> Vec<PathBuf> {
         let Some((name, below)) = absent.split_first() else {
             return Vec::new();
         };
-        let similar = self.similar_names(root, folder, name).await;
+        let similar = self.similar_names(folder, name).await;
         // A corrected folder name is only convincing when the rest of the path
         // exists below it.
         let complete = similar
@@ -131,19 +139,20 @@ impl LocalToolFileSystem {
                     .iter()
                     .fold(path.clone(), |path, name| path.join(name))
             })
-            .filter(|path| self.readable(path, root).is_some())
+            .filter(|path| self.suggestible(path))
             .collect::<Vec<_>>();
         if !complete.is_empty() {
             return complete;
         }
-        let moved = self.same_trailing_path(root, folder, absent).await;
+        let moved = self.same_trailing_path(folder, absent).await;
         if moved.is_empty() { similar } else { moved }
     }
 
     /// Find the entries of `folder` whose names are closest to `name`.
-    async fn similar_names(&self, root: &Path, folder: &Path, name: &OsStr) -> Vec<PathBuf> {
+    async fn similar_names(&self, folder: &Path, name: &OsStr) -> Vec<PathBuf> {
         let wanted = name.to_string_lossy().to_lowercase();
         let (names, _) = self
+            .files
             .read_directory_names(
                 &ToolPath::new(folder.to_string_lossy()),
                 MAX_LISTED_NAMES,
@@ -151,27 +160,21 @@ impl LocalToolFileSystem {
             )
             .await
             .unwrap_or_default();
-        // Drop hidden entries before ranking. One that ranked first would
-        // otherwise suppress the others and thereby show that it exists.
-        let ranked = names.into_iter().filter_map(|name| {
-            let distance = name_distance(&wanted, &name.to_lowercase())?;
-            let path = folder.join(name);
-            self.readable(&path, root)?;
-            Some((distance, path))
-        });
-        best_matches(ranked, |best, distance| distance < best)
+        let ranked = names
+            .into_iter()
+            .filter_map(|name| {
+                let distance = name_distance(&wanted, &name.to_lowercase())?;
+                Some((distance, folder.join(name)))
+            })
+            .collect();
+        self.best_matches(ranked)
     }
 
     /// Find entries elsewhere in the workspace that share the most trailing
     /// components with the missing path. This recovers folders that were
     /// dropped from, or guessed at, in the middle of a path.
-    async fn same_trailing_path(
-        &self,
-        root: &Path,
-        folder: &Path,
-        absent: &[&OsStr],
-    ) -> Vec<PathBuf> {
-        let (Some(base), Some(file_name)) = (self.search_base(root, folder), absent.last()) else {
+    async fn same_trailing_path(&self, folder: &Path, absent: &[&OsStr]) -> Vec<PathBuf> {
+        let (Some(base), Some(file_name)) = (self.search_base(folder), absent.last()) else {
             return Vec::new();
         };
         let file_name = file_name.to_string_lossy().into_owned();
@@ -179,6 +182,7 @@ impl LocalToolFileSystem {
         // and leaves out the same hidden paths. Links are skipped because their
         // targets may be outside the readable folders.
         let walk = self
+            .files
             .walk_entries_until(
                 &ToolPath::new(base.to_string_lossy()),
                 MAX_SEARCHED_ENTRIES,
@@ -202,57 +206,63 @@ impl LocalToolFileSystem {
             .iter()
             .chain(absent.iter().copied())
             .collect::<Vec<_>>();
-        let ranked = walk.entries.into_iter().map(|entry| {
-            let shared = entry
-                .relative_path
-                .rsplit('/')
-                .zip(wanted.iter().rev())
-                .take_while(|(found, wanted)| wanted.eq_ignore_ascii_case(found))
-                .count();
-            (shared, PathBuf::from(entry.path.as_str()))
-        });
-        let mut matches = best_matches(ranked, |best, shared| shared > best);
-        matches.retain(|path| self.readable(path, root).is_some());
-        matches
+        let ranked = walk
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let shared = entry
+                    .relative_path
+                    .rsplit('/')
+                    .zip(wanted.iter().rev())
+                    .take_while(|(found, wanted)| wanted.eq_ignore_ascii_case(found))
+                    .count();
+                (wanted.len() - shared, PathBuf::from(entry.path.as_str()))
+            })
+            .collect();
+        self.best_matches(ranked)
     }
 
     /// The workspace folder that contains `folder`. A folder reached through
     /// general outside access has none, because a search there could cover an
     /// entire disk.
-    fn search_base(&self, root: &Path, folder: &Path) -> Option<PathBuf> {
-        if starts_with_native(folder, root) {
-            return Some(root.to_path_buf());
+    fn search_base(&self, folder: &Path) -> Option<PathBuf> {
+        if starts_with_native(folder, self.root) {
+            return Some(self.root.to_path_buf());
         }
-        self.additional_root(folder).or_else(|| {
-            self.host_task_checkout
+        self.files.additional_root(folder).or_else(|| {
+            self.files
+                .host_task_checkout
                 .clone()
                 .filter(|checkout| starts_with_native(folder, checkout))
         })
     }
-}
 
-/// Keep the paths that share the best rank, or none when there are too many of
-/// them to point at one.
-fn best_matches(
-    ranked: impl Iterator<Item = (usize, PathBuf)>,
-    is_better: impl Fn(usize, usize) -> bool,
-) -> Vec<PathBuf> {
-    let mut best = None;
-    let mut matches = Vec::new();
-    for (rank, path) in ranked {
-        if best.is_none_or(|best| is_better(best, rank)) {
-            best = Some(rank);
-            matches.clear();
+    /// Keep the paths with the lowest rank, or none when there are too many of
+    /// them to point at one.
+    ///
+    /// A path that may not be named is dropped before it can take a rank or
+    /// count towards the limit. It would otherwise show that it exists by
+    /// displacing the paths that may be named.
+    fn best_matches(&self, mut ranked: Vec<(usize, PathBuf)>) -> Vec<PathBuf> {
+        ranked.sort();
+        let mut best = ranked
+            .chunk_by(|left, right| left.0 == right.0)
+            .map(|equal| {
+                equal
+                    .iter()
+                    .map(|(_, path)| path)
+                    .filter(|path| self.suggestible(path))
+                    .take(MAX_CLOSE_MATCHES + 1)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .find(|matches| !matches.is_empty())
+            .unwrap_or_default();
+        if best.len() > MAX_CLOSE_MATCHES {
+            best.clear();
         }
-        if best == Some(rank) {
-            matches.push(path);
-        }
+        best
     }
-    if matches.len() > MAX_CLOSE_MATCHES {
-        matches.clear();
-    }
-    matches.sort();
-    matches
 }
 
 /// Count the insertions, deletions, substitutions, and swaps of neighbouring

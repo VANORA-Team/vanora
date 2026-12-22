@@ -168,6 +168,22 @@ pub trait ToolFileSystem: Send + Sync {
         input: &'a str,
     ) -> ToolFileSystemFuture<'a, ToolPath>;
 
+    /// Describe what exists around a path that [`Self::resolve_existing`]
+    /// reported missing, as lines that each start with a line break.
+    ///
+    /// `may_read` holds the session's rules for `read` and takes a path as
+    /// [`Self::display_path`] spells it. The description must be the same as if
+    /// the entries it refuses did not exist, so apply it before choosing what
+    /// to name. The default describes nothing.
+    fn describe_missing<'a>(
+        &'a self,
+        _root: &'a ToolPath,
+        _input: &'a str,
+        _may_read: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> ToolFileSystemFuture<'a, String> {
+        Box::pin(async { Ok(String::new()) })
+    }
+
     /// Resolve a write destination without changing the filesystem. The result
     /// must use a stable canonical key even when parent directories are absent.
     fn resolve_for_write<'a>(

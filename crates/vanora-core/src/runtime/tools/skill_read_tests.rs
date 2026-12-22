@@ -21,35 +21,18 @@ async fn selected_skill_resources_extend_only_native_read() -> Result<()> {
     let reference = reference.canonicalize()?;
     let outside = sandbox.path().join("outside.md");
     fs::write(&outside, "Outside the selected skill.\n")?;
-    let standalone = sandbox.path().join("standalone.md");
-    fs::write(
-        &standalone,
-        "---\nname: standalone\ndescription: Standalone instructions\n---\nSelected.\n",
-    )?;
-    fs::write(sandbox.path().join("standalone2.md"), "Not selected.\n")?;
-    let read_standalone = json!({ "path": standalone.canonicalize()? });
 
     let mut local = ToolWorkspace::local(root)?;
     let catalog = Arc::new(SkillCatalog::discover(
         None,
         &[],
-        &[bundle.clone(), standalone.clone()],
+        std::slice::from_ref(&bundle),
     ));
     local.set_skill_catalog(Arc::clone(&catalog));
     let cancellation = CancellationToken::new();
     let read_reference = json!({ "path": reference });
     let output = read_file(&read_reference, &local, None, &cancellation).await?;
     assert_eq!(output.content, "Use descriptive headings.\n");
-
-    // Selecting a standalone skill exposes that file and not its directory, so
-    // the error for a deleted skill must not mention the file next to it.
-    read_file(&read_standalone, &local, None, &cancellation).await?;
-    fs::remove_file(&standalone)?;
-    let error = read_file(&read_standalone, &local, None, &cancellation)
-        .await
-        .err()
-        .context("a deleted skill must not be readable")?;
-    assert!(!error.to_string().contains("standalone2.md"), "{error}");
 
     assert!(
         read_file(&json!({ "path": outside }), &local, None, &cancellation)

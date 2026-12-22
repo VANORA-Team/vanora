@@ -1366,7 +1366,7 @@ async fn dispatch_stateless(
                         ordered_content: None,
                         codemode_value: None,
                     }),
-                    Err(error) => error_result(format!("tool error: {error:#}")),
+                    Err(error) => authorized.file_error(error, root, workspace).await,
                 },
             );
         }
@@ -1382,7 +1382,7 @@ async fn dispatch_stateless(
                         ordered_content: None,
                         codemode_value: None,
                     }),
-                    Err(error) => error_result(format!("tool error: {error:#}")),
+                    Err(error) => authorized.file_error(error, root, workspace).await,
                 },
             );
         }
@@ -1444,7 +1444,7 @@ async fn dispatch_stateless(
                         ordered_content: None,
                         codemode_value: None,
                     }),
-                    Err(error) => error_result(format!("tool error: {error:#}")),
+                    Err(error) => authorized.file_error(error, root, workspace).await,
                 },
             );
         }
@@ -1550,7 +1550,7 @@ async fn dispatch_stateless(
             };
             return Some(match result {
                 Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
-                Err(error) => error_result(format!("tool error: {error:#}")),
+                Err(error) => authorized.file_error(error, root, workspace).await,
             });
         }
         "ask" => {
@@ -1576,7 +1576,7 @@ async fn dispatch_stateless(
     };
     Some(match result {
         Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
-        Err(error) => error_result(format!("tool error: {error:#}")),
+        Err(error) => authorized.file_error(error, root, workspace).await,
     })
 }
 
@@ -1598,6 +1598,9 @@ pub(crate) struct AuthorizedCall {
     /// only reads, but a language server it starts runs outside the shell
     /// sandbox, so starting one is decided where the server is chosen.
     language_server_permissions: Option<Box<SessionPermissions>>,
+    /// The permissions a file tool was authorized under. They decide which
+    /// other paths the error for a missing one may name.
+    file_permissions: Option<Box<SessionPermissions>>,
     web_search: Option<SearchSession>,
     action_review: ActionReview,
     proposal_permissions: Option<Box<SessionPermissions>>,
@@ -1620,6 +1623,11 @@ impl AuthorizedCall {
             scoped_grant: None,
             language_server_permissions: matches!(call.name.as_str(), "lsp" | "lsp_diagnostics")
                 .then(|| Box::new(permissions.clone())),
+            file_permissions: matches!(
+                call.name.as_str(),
+                "read" | "edit" | "ls" | "grep" | "find" | "lsp"
+            )
+            .then(|| Box::new(permissions.clone())),
             web_search: (call.name == "web_search").then(|| permissions.web_search.clone()),
             action_review: permissions.action_review.clone(),
             proposal_permissions: (call.name == crate::runtime::action_review::TOOL_NAME)

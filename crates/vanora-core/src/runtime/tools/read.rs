@@ -266,7 +266,7 @@ pub(super) async fn explain_read_error(
         );
     }
     // An edit resolves its path for writing, which accepts a missing file.
-    // Resolving it for reading applies the read rules and explains the absence.
+    // Resolving it for reading applies the read rules and reports the absence.
     match files.resolve_existing(&workspace.root, input).await {
         Err(missing) if missing.is::<PathNotFound>() => missing,
         _ => error,
