@@ -2,6 +2,7 @@
 //! plan/goal state, and the system prompt and sandbox executor it runs with.
 
 use super::*;
+use crate::runtime::sandbox::resources::AccessReview;
 
 mod live_goal;
 pub use live_goal::{GoalActionResult, SessionGoalControl, goal_action_starts_run};
@@ -295,6 +296,7 @@ pub(crate) fn plan_system_prompt(base: &str, active: bool) -> String {
 pub(crate) fn active_system_prompt(
     base: &str,
     permissions: &crate::runtime::permissions::SessionPermissions,
+    review: AccessReview,
 ) -> String {
     let with_plan = plan_system_prompt(base, permissions.plan.is_active());
     let boundary = session_boundary(permissions);
@@ -304,7 +306,8 @@ pub(crate) fn active_system_prompt(
     let sandbox_active = boundary == crate::runtime::permissions::Boundary::InsideSandbox;
     let context = permissions
         .context(boundary)
-        .with_sandbox_active(sandbox_active);
+        .with_sandbox_active(sandbox_active)
+        .with_reviewer(review.escalation);
     format!(
         "{with_plan}\n\n<permissions instructions>\n{}\n</permissions instructions>",
         crate::runtime::permissions::render_permissions_instructions(&context).trim_end()
@@ -1007,7 +1010,7 @@ impl AgentSession {
             agent::EditToolPreference::for_model(model, model_compat.as_ref()),
         )?;
         catalog.restrict_to_workspace(&self.tool_workspace);
-        catalog.apply_sandbox_tools(&self.permission, self.supports_sandbox_review());
+        catalog.apply_sandbox_tools(&self.permission, self.access_review());
         if !self.permission.action_review.enabled() {
             catalog.remove(crate::runtime::action_review::TOOL_NAME);
         }
@@ -1622,7 +1625,6 @@ impl AgentSession {
             &self.system_prompt_with_skills(),
             &mut tool_specs,
             &self.provider,
-            self.can_review_shell_escalation(),
         );
         let tokens = provider::estimate::estimate_context_tokens(
             &context,
@@ -1728,13 +1730,8 @@ impl AgentSession {
             with_skills
         };
         let mut tools = self.model_tool_specs()?;
-        let base = agent::model_system_prompt(
-            &base,
-            &mut tools,
-            &self.provider,
-            self.can_review_shell_escalation(),
-        );
-        let mut system_prompt = active_system_prompt(&base, &self.permission);
+        let base = agent::model_system_prompt(&base, &mut tools, &self.provider);
+        let mut system_prompt = active_system_prompt(&base, &self.permission, self.access_review());
         // The order follows the agent loop, whose cached prompt this reuses.
         if let Some(goal_context) = self.goal.request_context() {
             system_prompt.push_str("\n\n");
@@ -2033,8 +2030,11 @@ impl AgentSession {
             .is_some_and(InteractionClient::supports_sandbox_review)
     }
 
-    pub(super) fn can_review_shell_escalation(&self) -> bool {
-        self.interaction.is_some() || self.permission.effective_axes().auto_review
+    fn access_review(&self) -> AccessReview {
+        AccessReview::new(
+            self.interaction.as_ref(),
+            self.permission.effective_axes().auto_review,
+        )
     }
 
     pub(super) fn publish_sandbox_capabilities(&self) {

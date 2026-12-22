@@ -266,7 +266,7 @@ fn sandbox_retry_adopts_refusal_and_recovers_only_into_confinement() {
         false,
     );
     update_command_confinement(&mut permission, blocked.as_ref());
-    let prompt = active_system_prompt("base", &permission);
+    let prompt = active_system_prompt("base", &permission, AccessReview::new(None, true));
     assert!(prompt.contains("Shell commands are refused"), "{prompt}");
     assert!(!prompt.contains("Run the command directly"), "{prompt}");
     for (input, boundary) in [

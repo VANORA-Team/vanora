@@ -1364,6 +1364,7 @@ pub struct PermissionContext<'a> {
     pub plan_active: bool,
     /// Whether multi-user privacy isolation hard-denies host secret paths.
     pub(crate) multi_user_privacy: bool,
+    has_reviewer: bool,
 }
 
 /// Confinement recorded when an interactive shell session starts.
@@ -1650,6 +1651,7 @@ impl<'a> PermissionContext<'a> {
             requires_file_confinement: false,
             plan_active: false,
             multi_user_privacy: false,
+            has_reviewer: true,
         }
     }
 
@@ -1660,6 +1662,13 @@ impl<'a> PermissionContext<'a> {
 
     pub fn with_plan_active(mut self, plan_active: bool) -> Self {
         self.plan_active = plan_active;
+        self
+    }
+
+    /// Say whether a user or the automatic reviewer can answer a request for
+    /// approval. This changes what the model is told, not what is decided.
+    pub(crate) fn with_reviewer(mut self, has_reviewer: bool) -> Self {
+        self.has_reviewer = has_reviewer;
         self
     }
 }
@@ -1699,7 +1708,18 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
         text.push_str(sandbox_mode_sentence(mode));
         text.push('\n');
         text.push_str(&format!("The approval policy is `{approval}`. "));
-        text.push_str(approval_sentence(approval, true));
+        text.push_str(match approval {
+            // The usual sentence tells the model to ask before it runs a command.
+            ApprovalPolicy::OnRequest if !context.has_reviewer => {
+                "Shell calls run inside the sandbox."
+            }
+            _ => approval_sentence(approval, true),
+        });
+        if !context.has_reviewer && approval.asks_for_approval() {
+            text.push_str(
+                " No user or automatic reviewer can answer a request in this run, so a call that requires approval is refused.",
+            );
+        }
         text.push('\n');
         if context.boundary == Boundary::InsideSandbox && approval != ApprovalPolicy::UnlessTrusted
         {
@@ -1724,6 +1744,9 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
         ),
         (false, true, _) if context.requires_file_confinement || context.plan_active => text.push_str(
             "The current policy requires confinement. Shell commands cannot leave the sandbox.\n",
+        ),
+        (false, true, true) if !context.has_reviewer => text.push_str(
+            "Nobody can approve an escalation in this run. Shell commands are confined to the sandbox.\n",
         ),
         (false, true, true) => text.push_str(
             "An exception for a command that requires execution outside the sandbox uses `sandboxPermissions` \
@@ -2189,6 +2212,7 @@ mod tests {
         let text = crate::runtime::active_system_prompt(
             "base",
             &SessionPermissions::new(PermissionPreset::FullAccess, PermissionRules::empty(), true),
+            Default::default(),
         );
         assert!(
             text.contains("<permission_profile type=\"disabled\">"),
@@ -2237,7 +2261,7 @@ mod tests {
         permissions
             .plan
             .activate(&mut permissions.axes.sandbox_mode);
-        let text = crate::runtime::active_system_prompt("base", &permissions);
+        let text = crate::runtime::active_system_prompt("base", &permissions, Default::default());
         assert!(
             text.contains("<permission_profile type=\"managed\">"),
             "{text}"

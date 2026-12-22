@@ -330,7 +330,7 @@ paths and destinations in `details.effectiveAdditionalPermissions`.
 | --- | --- |
 | `use_default` or omitted | Uses the session's normal access and any active turn or session resource grants |
 | `with_additional_permissions` | Requests additional access for this command |
-| `require_escalated` | Requests execution outside the sandbox under the escalation policy |
+| `require_escalated` | Requests execution outside the sandbox under the escalation policy. Offered only when a user or the automatic reviewer can answer, so not in headless runs without automatic review |
 
 When a command has a known resource requirement beyond its current access,
 the agent should request approval before the first attempt. If a sandbox

@@ -3156,6 +3156,41 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // Several places describe escalation to the model. Reading the whole
+    // request finds any that still offers it when nobody can approve it.
+    #[tokio::test]
+    async fn headless_requests_offer_escalation_only_with_an_automatic_reviewer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            (0..2)
+                .map(|_| completion(json!({"content":"Done"})))
+                .collect(),
+        )?;
+        for (index, (preset, offered)) in [
+            (PermissionPreset::AskForApproval, false),
+            (PermissionPreset::ApproveForMe, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            confine(&mut session, preset);
+            session.prompt("Check".into(), &mut |_| Ok(())).await?;
+            let request = transport.request_body(index);
+            let shell = request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["function"]["name"] == "bash")
+                .expect("shell tool");
+            for text in [system_message(&request), &shell.to_string()] {
+                assert_eq!(text.contains("require_escalated"), offered, "{text}");
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn direct_rpc_bash_honors_standing_rules_and_rejects_retired_permission_handles() {
         let directory = tempfile::tempdir().unwrap();

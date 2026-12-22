@@ -224,9 +224,7 @@ impl PluginActions {
             &mut call,
             &self.mcp,
             &permissions,
-            self.interaction
-                .as_ref()
-                .is_some_and(InteractionClient::supports_sandbox_review),
+            crate::runtime::sandbox::resources::AccessReview::new(self.interaction.as_ref(), false),
         )
         .map_err(|error| invalid(&error.to_string()))?;
         // `authorize` may await an interactive decision. Clone the approval

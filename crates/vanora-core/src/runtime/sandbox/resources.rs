@@ -840,6 +840,33 @@ impl Requestable {
     }
 }
 
+/// Who can answer a request for access beyond the sandbox during a run.
+///
+/// The model is offered only requests that somebody can answer. Authorization
+/// does not use this: it still routes and refuses each call by itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AccessReview {
+    /// The client shows the owner the exact directories and hosts requested.
+    pub(crate) resources: bool,
+    /// A user or the automatic reviewer can approve leaving the sandbox.
+    pub(crate) escalation: bool,
+}
+
+impl AccessReview {
+    /// `automatic` says that the policy sends requests to an automatic
+    /// reviewer and that the run has one.
+    pub(crate) fn new(
+        interaction: Option<&crate::runtime::InteractionClient>,
+        automatic: bool,
+    ) -> Self {
+        Self {
+            resources: interaction
+                .is_some_and(crate::runtime::InteractionClient::supports_sandbox_review),
+            escalation: interaction.is_some() || automatic,
+        }
+    }
+}
+
 /// Resource selectors have the same syntax under every permission policy.
 fn resource_arguments_schema(allowed: &Requestable) -> Value {
     let mut resources = json!({});
@@ -976,7 +1003,7 @@ impl SessionPermissions {
     pub(crate) fn apply_sandbox_tools(
         &self,
         specs: &mut [crate::runtime::model::ToolSpec],
-        interactive: bool,
+        review: AccessReview,
     ) {
         let Some(bash) = specs.iter_mut().find(|spec| spec.name == "bash") else {
             return;
@@ -994,7 +1021,8 @@ impl SessionPermissions {
         };
         modes.clear();
         modes.push(json!("use_default"));
-        let escalation = self.sandbox_active
+        let escalation = review.escalation
+            && self.sandbox_active
             && self.sandbox_refusal.is_none()
             && self.effective_sandbox_mode() != SandboxMode::DangerFullAccess
             && !self.plan.is_active()
@@ -1007,7 +1035,7 @@ impl SessionPermissions {
             modes.push(json!("require_escalated"));
         }
         let allowed = self.requestable();
-        let scoped = interactive && allowed.any();
+        let scoped = review.resources && allowed.any();
         if scoped {
             modes.push(json!(SCOPED));
         }

@@ -80,6 +80,7 @@ use crate::runtime::{
     permissions::{AutoReviewer, SessionPermissions},
     plugins::{PluginActions, PluginManager},
     provider::{MidConvoUpdate, ProviderClient, pi_tool_definition},
+    sandbox::resources::AccessReview,
     subagent_runtime::BackgroundSubagentManager,
     tools,
 };
@@ -873,7 +874,6 @@ async fn run_prompt_body(
                 return Ok(RunPromptOutcome::NoResponse);
             }
         }
-        let sandbox_review = interaction.is_some_and(InteractionClient::supports_sandbox_review);
         if let Some(settings) = session_permissions.as_mut() {
             settings.refresh(
                 permissions,
@@ -892,7 +892,11 @@ async fn run_prompt_body(
         }
         // The catalog outlives a turn. Rebuild the shell schema after a
         // permission change and before rendering any nested declarations.
-        catalog.apply_sandbox_tools(permissions, sandbox_review);
+        let access_review = AccessReview::new(
+            interaction,
+            reviewer.is_some() && permissions.effective_axes().auto_review,
+        );
+        catalog.apply_sandbox_tools(permissions, access_review);
         if catalog_allowlist.is_none() {
             catalog.collect_search_tools(mcp);
         }
@@ -1091,16 +1095,13 @@ async fn run_prompt_body(
             }
         }
         let make_system_prompt = |tools: &mut RequestTools, goal: &GoalState| {
-            let can_review_shell_escalation = interaction.is_some()
-                || (reviewer.is_some() && permissions.effective_axes().auto_review);
-            let mut prompt = model_system_prompt(
-                base_system_prompt,
-                tools,
-                provider,
-                can_review_shell_escalation,
-            );
+            let mut prompt = model_system_prompt(base_system_prompt, tools, provider);
             if session_permissions.is_some() {
-                prompt = crate::runtime::session::active_system_prompt(&prompt, permissions);
+                prompt = crate::runtime::session::active_system_prompt(
+                    &prompt,
+                    permissions,
+                    access_review,
+                );
                 if let Some(goal_context) = goal.request_context() {
                     prompt.push_str("\n\n");
                     prompt.push_str(&goal_context);
@@ -1112,7 +1113,7 @@ async fn run_prompt_body(
                 permissions,
                 executor: command_executor.as_ref(),
                 offers_shell: tools.offers_shell(),
-                resource_review: sandbox_review,
+                resource_review: access_review.resources,
             }
             .append_to(&mut prompt);
             if multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser {

@@ -53,6 +53,7 @@ use crate::runtime::{
         AutoReviewer, Boundary, DecisionAction, PermissionCall, ReviewDecision, ReviewRequest,
         SandboxMode, SessionPermissions, decide,
     },
+    sandbox::resources::AccessReview,
     tools::{self, ToolOutputEventEmitter, ToolResult},
 };
 
@@ -327,10 +328,11 @@ pub(crate) async fn execute(
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
     // describeTool and searchTools must see the same resources as the model.
-    permissions.apply_sandbox_tools(
-        &mut definitions,
-        interaction.is_some_and(InteractionClient::supports_sandbox_review),
+    let review = AccessReview::new(
+        interaction,
+        reviewer.is_some() && permissions.effective_axes().auto_review,
     );
+    permissions.apply_sandbox_tools(&mut definitions, review);
     if !permissions.web_search.enabled() {
         definitions.retain(|tool| tool.name != "web_search");
     }

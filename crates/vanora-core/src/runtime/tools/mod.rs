@@ -67,7 +67,7 @@ use crate::runtime::{
     plugins::{PluginActions, PluginManager},
     provider::ThinkingLevel,
     queue::SteeringSignal,
-    sandbox::resources::{AdditionalPermissions, REQUEST_PERMISSIONS, SCOPED},
+    sandbox::resources::{AccessReview, AdditionalPermissions, REQUEST_PERMISSIONS, SCOPED},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
         BackgroundSubagentKind, BackgroundSubagentManager, BackgroundSubagentMessageOutcome,
@@ -166,14 +166,14 @@ pub(crate) fn prepare_plugin_call(
     call: &mut ToolCall,
     mcp: &McpClientManager,
     permissions: &SessionPermissions,
-    interactive: bool,
+    review: AccessReview,
 ) -> Result<()> {
     let mut spec = definitions()
         .into_iter()
         .chain(mcp.definitions().iter().cloned())
         .find(|spec| spec.name == call.name)
         .with_context(|| format!("tool {:?} has no declared input schema", call.name))?;
-    permissions.apply_sandbox_tools(std::slice::from_mut(&mut spec), interactive);
+    permissions.apply_sandbox_tools(std::slice::from_mut(&mut spec), review);
     prepare_call_with_schema(call, &spec.input_schema)
 }
 
@@ -4296,8 +4296,11 @@ async fn run_child_agent(
     };
     let system_prompt = format!(
         "{system_prompt}\n\n<permissions instructions>\n{}\n</permissions instructions>",
+        // The child has no automatic reviewer, so only a client can approve.
         crate::runtime::permissions::render_permissions_instructions(
-            &child_permissions.context(child_boundary)
+            &child_permissions
+                .context(child_boundary)
+                .with_reviewer(interaction.is_some())
         )
         .trim_end()
     );

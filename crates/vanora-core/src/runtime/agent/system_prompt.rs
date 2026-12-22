@@ -46,7 +46,6 @@ pub(crate) fn model_system_prompt(
     base: &str,
     visible_tools: &mut RequestTools,
     provider: &ProviderClient,
-    can_review_shell_escalation: bool,
 ) -> String {
     let agent = visible_tools.offers_coordination("agent");
     let workflow = visible_tools.offers_coordination("workflow");
@@ -106,18 +105,15 @@ pub(crate) fn model_system_prompt(
     }
     prompt.push_str("\n\n");
     prompt.push_str(NO_IDLE_WAITING);
-    append_shell_approval_guidance(&mut prompt, visible_tools, can_review_shell_escalation);
+    append_shell_approval_guidance(&mut prompt, visible_tools);
     append_model_identity(&mut prompt, provider);
     prompt
 }
 
-fn append_shell_approval_guidance(
-    prompt: &mut String,
-    tools: &RequestTools,
-    can_review_shell_escalation: bool,
-) {
+/// Explain the approval options that the shell tool of this request offers.
+fn append_shell_approval_guidance(prompt: &mut String, tools: &RequestTools) {
     let scoped = tools.offers_shell_approval(crate::runtime::sandbox::resources::SCOPED);
-    let escalated = can_review_shell_escalation && tools.offers_shell_approval("require_escalated");
+    let escalated = tools.offers_shell_approval("require_escalated");
     let reusable = tools
         .specs
         .iter()

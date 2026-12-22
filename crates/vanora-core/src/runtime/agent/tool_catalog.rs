@@ -11,6 +11,7 @@ use crate::runtime::{
     model::{Message, ToolCall, ToolSpec},
     permissions::SessionPermissions,
     plugins::PluginManager,
+    sandbox::resources::AccessReview,
     tools,
 };
 
@@ -337,11 +338,11 @@ impl ModelToolCatalog {
     pub(crate) fn apply_sandbox_tools(
         &mut self,
         permissions: &SessionPermissions,
-        interactive: bool,
+        review: AccessReview,
     ) {
-        permissions.apply_sandbox_tools(&mut self.direct, interactive);
+        permissions.apply_sandbox_tools(&mut self.direct, review);
         // CodeMode can inline the shell declaration even when bash is also a direct tool.
-        permissions.apply_sandbox_tools(&mut self.codemode_tools, interactive);
+        permissions.apply_sandbox_tools(&mut self.codemode_tools, review);
         self.direct
             .retain(|tool| tool.name != "request_permissions");
         if permissions.resources.enabled
@@ -687,7 +688,7 @@ mod tests {
                 false,
                 EditToolPreference::Replacements,
             )?;
-            for (policy, can_review, can_ask) in [
+            for (policy, has_reviewer, can_ask) in [
                 (ApprovalPolicy::OnRequest, true, true),
                 (ApprovalPolicy::OnRequest, false, false),
                 (ApprovalPolicy::Never, true, false),
@@ -696,14 +697,10 @@ mod tests {
                 axes.approval = policy;
                 let permissions =
                     SessionPermissions::from_axes(axes, PermissionRules::empty(), true);
-                catalog.apply_sandbox_tools(&permissions, can_review);
+                catalog.apply_sandbox_tools(&permissions, AccessReview::new(None, has_reviewer));
                 let mut visible = catalog.visible(&[], &mcp, None);
-                let prompt = crate::runtime::agent::model_system_prompt(
-                    "",
-                    &mut visible,
-                    &provider,
-                    can_review,
-                );
+                let prompt =
+                    crate::runtime::agent::model_system_prompt("", &mut visible, &provider);
                 assert_eq!(
                     prompt.contains("request approval before the first attempt"),
                     can_ask,
@@ -952,7 +949,7 @@ mod tests {
             serde_json::json!({"loaded":["team_task_create", "team_session_list", "team_task_update", "agent", "todo"]}),
         );
         let mut active = catalog.project(&[loaded], &mcp, None, true);
-        crate::runtime::agent::model_system_prompt("", &mut active, &provider, false);
+        crate::runtime::agent::model_system_prompt("", &mut active, &provider);
         let names = active.specs.iter().map(|tool| tool.name.clone()).collect();
         let (matches, loaded) = search_and_load_tools(
             &serde_json::json!({"query":"team_task_update assign owner claim unassigned task","limit":3}),

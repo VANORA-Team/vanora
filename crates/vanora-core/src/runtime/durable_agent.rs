@@ -50,8 +50,9 @@ use tokio::sync::{Mutex, watch};
 use crate::runtime::{
     AgentEvent, CancellationToken, GoalState, PermissionMode, ProviderRequestOptions, RunConfig,
     SubagentConfig, TodoState, VanoraSettings, agent, codemode, context_files, mcp, model,
-    permissions::{AutoReviewer, PermissionAxes, PlanState},
+    permissions::{AutoReviewer, PermissionAxes, PlanState, SessionPermissions},
     provider,
+    sandbox::resources::AccessReview,
     session::{SessionToolRuntime, active_system_prompt},
     tools, workflow,
 };
@@ -380,26 +381,19 @@ impl Runtime {
         if agent::persistent::codex_budget(&state.provider, &self.request_options).is_some() {
             tool_specs.specs.push(agent::persistent::clock_spec());
         }
-        // Durable executions have no interactive approval channel.
         state.tool_runtime.permissions.update_review_task(&messages);
-        state
-            .tool_runtime
-            .permissions
-            .apply_sandbox_tools(&mut tool_specs.specs, false);
-        let base = agent::model_system_prompt(
-            &self.system_prompt,
-            &mut tool_specs,
-            &state.provider,
-            state.tool_runtime.permissions.effective_axes().auto_review,
-        );
-        let mut system_prompt = active_system_prompt(&base, &state.tool_runtime.permissions);
+        let base =
+            agent::model_system_prompt(&self.system_prompt, &mut tool_specs, &state.provider);
+        let review = access_review(&state.tool_runtime.permissions);
+        let mut system_prompt =
+            active_system_prompt(&base, &state.tool_runtime.permissions, review);
         agent::Environment {
             working_directory: &self.tool_dir,
             workspace: &state.tool_runtime.workspace,
             permissions: &state.tool_runtime.permissions,
             executor: state.tool_runtime.command_executor.as_ref(),
             offers_shell: tool_specs.offers_shell(),
-            resource_review: false,
+            resource_review: review.resources,
         }
         .append_to(&mut system_prompt);
         let mut options = self.request_options.clone();
@@ -811,10 +805,16 @@ impl DurableToolExecutor for Tools {
     }
 }
 
+/// Durable executions have no interactive approval channel, so only the
+/// automatic reviewer can approve a request.
+fn access_review(permissions: &SessionPermissions) -> AccessReview {
+    AccessReview::new(None, permissions.effective_axes().auto_review)
+}
+
 fn model_catalog(
     mcp: &mcp::McpClientManager,
     root: &std::path::Path,
-    permissions: &crate::runtime::permissions::SessionPermissions,
+    permissions: &SessionPermissions,
     model: &str,
 ) -> Result<agent::ModelToolCatalog> {
     let mut catalog = agent::ModelToolCatalog::new(
@@ -835,6 +835,7 @@ fn model_catalog(
     }
     // Durable conversations have neither a Team session ID nor a child run inbox.
     catalog.remove("send_message");
+    catalog.apply_sandbox_tools(permissions, access_review(permissions));
     Ok(catalog.for_turn(root, permissions, false).into_owned())
 }
 
