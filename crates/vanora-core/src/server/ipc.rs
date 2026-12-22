@@ -1538,6 +1538,22 @@ mod tests {
         String::from_utf8_lossy(&response).into_owned()
     }
 
+    async fn tcp_http(address: std::net::SocketAddr, request: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect tcp socket");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write HTTP request");
+        let mut response = Vec::new();
+        tokio::time::timeout(WAIT, stream.read_to_end(&mut response))
+            .await
+            .expect("HTTP response timeout")
+            .expect("read HTTP response");
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
     async fn unix_websocket(
         path: &Path,
         token: &str,
@@ -1571,6 +1587,7 @@ mod tests {
         tempfile::TempDir,
         String,
         std::path::PathBuf,
+        std::net::SocketAddr,
         oneshot::Sender<()>,
         JoinHandle<Result<()>>,
     ) {
@@ -1586,6 +1603,7 @@ mod tests {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind loopback listener");
+        let address = listener.local_addr().expect("loopback address");
         let grants = directory.path().join("state.sqlite");
         let endpoint_path = local_endpoint_path_for_daemon_file(&daemon_file(directory.path()))
             .expect("endpoint path");
@@ -1613,12 +1631,13 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        (directory, token, endpoint_path, stop_tx, server)
+        (directory, token, endpoint_path, address, stop_tx, server)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unix_socket_serves_shared_http_and_websocket_routes() {
-        let (directory, token, endpoint_path, stop_tx, server) = start_test_server().await;
+        let (directory, token, endpoint_path, _address, stop_tx, server) =
+            start_test_server().await;
 
         let health = unix_http(
             &endpoint_path,
@@ -1675,6 +1694,34 @@ mod tests {
             !endpoint_path.exists(),
             "the local IPC socket is removed when the server stops"
         );
+        drop(directory);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_and_unix_serve_same_owner_identity_and_session_routes() {
+        let (directory, token, endpoint_path, address, stop_tx, server) = start_test_server().await;
+        let request = format!(
+            "GET /v2/access HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        let unix_response = unix_http(&endpoint_path, &request).await;
+        let tcp_response = tcp_http(address, &request).await;
+        assert!(unix_response.starts_with("HTTP/1.1 200"), "{unix_response}");
+        assert!(tcp_response.starts_with("HTTP/1.1 200"), "{tcp_response}");
+        assert!(
+            unix_response.contains("\"kind\":\"owner\""),
+            "{unix_response}"
+        );
+        assert!(
+            tcp_response.contains("\"kind\":\"owner\""),
+            "{tcp_response}"
+        );
+
+        let _ = stop_tx.send(());
+        tokio::time::timeout(WAIT, server)
+            .await
+            .expect("server shutdown timeout")
+            .expect("join server")
+            .expect("server result");
         drop(directory);
     }
 

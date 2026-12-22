@@ -748,6 +748,60 @@ mod tests {
         std::fs::remove_file(&endpoint_path).unwrap();
     }
 
+    #[tokio::test]
+    async fn lifecycle_lock_serializes_concurrent_starters() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let lock_path = directory.path().join("daemon.json.lock");
+
+        let first = lock_daemon_lifecycle(&path).await.unwrap();
+        let probe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .expect("open the lifecycle lock file");
+        assert!(
+            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "the first starter must hold the lifecycle lock"
+        );
+
+        let (attempting_tx, attempting_rx) = tokio::sync::oneshot::channel();
+        let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
+        let second_path = path.clone();
+        let second = tokio::spawn(async move {
+            attempting_tx.send(()).expect("report lock attempt");
+            let guard = lock_daemon_lifecycle(&second_path).await?;
+            acquired_tx.send(()).expect("report lock acquisition");
+            Ok::<_, anyhow::Error>(guard)
+        });
+
+        attempting_rx
+            .await
+            .expect("the second starter attempts the lock");
+        assert!(
+            acquired_rx.try_recv().is_err(),
+            "the second starter acquired the lifecycle lock while the first held it"
+        );
+
+        drop(first);
+        acquired_rx
+            .await
+            .expect("the second starter proceeds after the first releases");
+        let second = second
+            .await
+            .expect("the second starter task completes")
+            .expect("the second starter acquires the lifecycle lock");
+        assert!(
+            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "the second starter must hold the lifecycle lock"
+        );
+
+        drop(second);
+        assert!(
+            probe.try_lock().is_ok(),
+            "the lifecycle lock is released when its holder drops"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn lifecycle_cleanup_removes_a_stale_socket_only() {

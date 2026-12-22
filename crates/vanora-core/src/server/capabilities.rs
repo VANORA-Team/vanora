@@ -139,23 +139,159 @@ mod tests {
         .unwrap();
         let headers = owner_headers(&state.owner_token);
         let Json(value) = capabilities(State(state), headers).await.unwrap();
-        assert_eq!(value["protocolVersion"], PROTOCOL_VERSION);
-        assert_eq!(value["coreVersion"], env!("CARGO_PKG_VERSION"));
         assert_eq!(
-            value["coreIdentity"],
-            crate::runtime::daemon::core_identity()
+            value,
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "protocolRange": {
+                    "min": PROTOCOL_VERSION,
+                    "max": PROTOCOL_VERSION,
+                },
+                "coreVersion": env!("CARGO_PKG_VERSION"),
+                "coreIdentity": crate::runtime::daemon::core_identity(),
+                "principal": "owner",
+                "features": {
+                    "capabilities": true,
+                    "access": true,
+                    "models": true,
+                    "settings": true,
+                    "settingsPatch": true,
+                    "subagents": true,
+                    "subagentCatalog": true,
+                    "workspaces": true,
+                    "workspaceTrust": true,
+                    "workspaceSessions": true,
+                    "workspaceSessionRequests": true,
+                    "workspaceSessionRequestId": true,
+                    "sessions": true,
+                    "sessionRequests": true,
+                    "sessionListEvents": true,
+                    "sessionSnapshots": true,
+                    "sessionHistory": true,
+                    "sessionSearch": true,
+                    "sessionImport": true,
+                    "sessionExport": true,
+                    "sessionFork": true,
+                    "sessionArchive": true,
+                    "sessionGrants": true,
+                    "providerAuth": true,
+                    "hostCapacity": true,
+                    "hostTasks": true,
+                    "durable": false,
+                    "im": false,
+                    "lanPairing": true,
+                },
+                "featureVersions": {
+                    "capabilities": 1,
+                    "settings": 1,
+                    "subagents": 1,
+                    "workspaceSessionRequests": 1,
+                },
+                "limits": {
+                    "maxWebSocketMessageBytes": MAX_WEBSOCKET_MESSAGE_BYTES,
+                    "maxWebSocketWriteBufferBytes": MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
+                    "maxSessionImportBytes": MAX_SESSION_IMPORT_BYTES,
+                    "maxHtmlPreviewBytes": MAX_HTML_PREVIEW_BYTES,
+                    "maxRpcRequestIdBytes": MAX_RPC_REQUEST_ID_BYTES,
+                    "maxRequestIdBytes": MAX_RPC_REQUEST_ID_BYTES,
+                    "maxRpcTreeJsonDepth": MAX_RPC_TREE_JSON_DEPTH,
+                    "maxSettingsBytes": 1024 * 1024,
+                    "maxRpcLedgerKeys": 1024,
+                    "rpcRequestTtlMs": 15 * 60 * 1000,
+                },
+            })
         );
-        assert_eq!(value["features"]["settings"], true);
-        assert_eq!(value["features"]["subagents"], true);
-        assert_eq!(value["features"]["workspaceSessionRequests"], true);
-        assert_eq!(
-            value["limits"]["maxWebSocketMessageBytes"],
-            MAX_WEBSOCKET_MESSAGE_BYTES
+        sessions.shutdown_workers().await.unwrap();
+    }
+
+    fn accepts_v4_capability_document(document: &Value) -> bool {
+        let version = document.get("protocolVersion");
+        let range = document.get("protocolRange");
+        if version.is_none() && range.is_none() {
+            return false;
+        }
+        if let Some(version) = version
+            && version.as_u64() != Some(u64::from(PROTOCOL_VERSION))
+        {
+            return false;
+        }
+        if let Some(range) = range {
+            let Some(min) = range.get("min").and_then(Value::as_u64) else {
+                return false;
+            };
+            let Some(max) = range.get("max").and_then(Value::as_u64) else {
+                return false;
+            };
+            if min > max || !(min..=max).contains(&u64::from(PROTOCOL_VERSION)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[tokio::test]
+    async fn capability_document_accepts_basic_v4_and_rejects_incompatible_protocol() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let sessions = crate::server::SessionManager::new(
+            SessionStore::project(workspace),
+            crate::server::sessions::test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
         );
-        assert_eq!(
-            value["limits"]["maxRpcRequestIdBytes"],
-            MAX_RPC_REQUEST_ID_BYTES
-        );
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &workspace.join("grants.sqlite"),
+        )
+        .unwrap();
+        let headers = owner_headers(&state.owner_token);
+        let Json(value) = capabilities(State(state), headers).await.unwrap();
+
+        assert!(accepts_v4_capability_document(&value));
+        let basic = json!({"protocolVersion": PROTOCOL_VERSION});
+        assert!(basic.get("features").is_none());
+        assert!(accepts_v4_capability_document(&basic));
+        let basic_with_partial_features = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "features": {"capabilities": true},
+        });
+        assert!(accepts_v4_capability_document(&basic_with_partial_features));
+
+        let mut incompatible_version = value.clone();
+        incompatible_version["protocolVersion"] = json!(PROTOCOL_VERSION + 1);
+        assert!(!accepts_v4_capability_document(&incompatible_version));
+        let mut incompatible_range = value;
+        incompatible_range["protocolRange"] = json!({
+            "min": PROTOCOL_VERSION + 1,
+            "max": PROTOCOL_VERSION + 2,
+        });
+        assert!(!accepts_v4_capability_document(&incompatible_range));
+
+        for document in [
+            json!({"protocolVersion": PROTOCOL_VERSION - 1}),
+            json!({"protocolVersion": PROTOCOL_VERSION + 1}),
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "protocolRange": {
+                    "min": PROTOCOL_VERSION + 1,
+                    "max": PROTOCOL_VERSION + 2,
+                },
+            }),
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "protocolRange": {
+                    "min": 0,
+                    "max": PROTOCOL_VERSION - 1,
+                },
+            }),
+        ] {
+            assert!(
+                !accepts_v4_capability_document(&document),
+                "accepted incompatible capability document: {document}"
+            );
+        }
         sessions.shutdown_workers().await.unwrap();
     }
 

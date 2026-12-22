@@ -285,15 +285,24 @@ impl SocketOutbound {
     async fn wait_for_ordinary_capacity(&self, bytes: usize) {
         loop {
             let notified = self.metrics.notified();
+            tokio::pin!(notified);
+            // Register the waiter before checking the condition so a writer
+            // dequeue between the check and `.await` cannot lose the wakeup.
+            notified.as_mut().enable();
+            let closed = self.sender.closed();
+            tokio::pin!(closed);
             let records_available =
                 self.sender.capacity() > SOCKET_OUTBOUND_CONTROL_RESERVE_RECORDS;
             let current_bytes = self.metrics.current_bytes();
             let bytes_available = current_bytes == 0
                 || current_bytes.saturating_add(bytes) <= SOCKET_OUTBOUND_MAX_BYTES;
-            if records_available && bytes_available {
+            if (records_available && bytes_available) || self.sender.is_closed() {
                 return;
             }
-            notified.await;
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = &mut closed => return,
+            }
         }
     }
 
@@ -1710,6 +1719,70 @@ mod tests {
             )),
         };
         assert!(interaction.is_control());
+    }
+
+    #[tokio::test]
+    async fn ordinary_outbound_waits_for_control_reserve_and_control_bypasses() {
+        let metrics = Arc::new(WsQueueMetrics::default());
+        let (sender, mut receiver) = mpsc::channel(18);
+        let outbound = SocketOutbound::new(sender, metrics.clone());
+        outbound.send(SocketOutput::Ping).await.unwrap();
+        outbound.send(SocketOutput::Ping).await.unwrap();
+        let (done_tx, mut done_rx) = oneshot::channel();
+        let ordinary = outbound.clone();
+        tokio::spawn(async move {
+            ordinary
+                .send(SocketOutput::Record(RpcOutputRecord::Event(
+                    json!({"type": "message_update"}),
+                )))
+                .await
+                .unwrap();
+            let _ = done_tx.send(());
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            done_rx.try_recv().is_err(),
+            "ordinary event must wait while only control reserve slots remain"
+        );
+        assert!(outbound.send(SocketOutput::Close).await.is_ok());
+        assert!(receiver.recv().await.is_some());
+        metrics.dequeued(64);
+        assert!(receiver.recv().await.is_some());
+        metrics.dequeued(64);
+        done_rx
+            .await
+            .expect("ordinary event wakes after capacity frees");
+        assert!(receiver.recv().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn dropped_outbound_receiver_unblocks_waiting_ordinary_producer() {
+        let metrics = Arc::new(WsQueueMetrics::default());
+        let (sender, receiver) = mpsc::channel(18);
+        let outbound = SocketOutbound::new(sender, metrics);
+        outbound.send(SocketOutput::Ping).await.unwrap();
+        outbound.send(SocketOutput::Ping).await.unwrap();
+        let (done_tx, mut done_rx) = oneshot::channel();
+        let ordinary = outbound.clone();
+        tokio::spawn(async move {
+            let failed = ordinary
+                .send(SocketOutput::Record(RpcOutputRecord::Event(
+                    json!({"type": "message_update"}),
+                )))
+                .await
+                .is_err();
+            let _ = done_tx.send(failed);
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            done_rx.try_recv().is_err(),
+            "ordinary event must wait while only control reserve slots remain"
+        );
+        drop(receiver);
+        let failed = done_rx
+            .await
+            .expect("ordinary producer must be woken when the socket closes");
+        assert!(failed, "ordinary send must fail after the socket closes");
     }
 
     #[test]
