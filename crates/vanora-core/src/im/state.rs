@@ -13,7 +13,7 @@ use crate::im::{
 };
 use crate::protocol::{RpcCommand, request_submission_ref};
 use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -234,7 +234,7 @@ fn run_outbox(mut connection: Connection, commands: std_mpsc::Receiver<OutboxCom
 
 /// Apply one batch of outbox commands in a single transaction.
 fn apply_outbox(connection: &mut Connection, batch: Vec<OutboxCommand>) {
-    let transaction = match connection.transaction() {
+    let transaction = match read_write(connection) {
         Ok(transaction) => transaction,
         Err(error) => {
             fail_outbox(batch, &format!("begin an IM outbox transaction: {error}"));
@@ -330,6 +330,15 @@ fn read_pending(connection: &Connection, instance: &str) -> Result<Vec<OutboxEnt
     Ok(entries)
 }
 
+/// Begin a transaction that reads before it writes.
+///
+/// It takes the write lock now, waiting for it if need be. A deferred
+/// transaction would take it at the first write, and SQLite fails that at once
+/// when the outbox connection has committed since the read.
+fn read_write(connection: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    connection.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
 /// Settings every connection to the state database needs.
 fn configure(connection: &Connection) -> Result<()> {
     connection
@@ -423,7 +432,7 @@ impl State {
         session_id: &str,
     ) -> Result<()> {
         let mut connection = self.connection();
-        let transaction = connection.transaction().context("write IM chat binding")?;
+        let transaction = read_write(&mut connection).context("write IM chat binding")?;
         let previous: Option<String> = transaction
             .query_row(
                 "SELECT session_id FROM bindings \
@@ -576,9 +585,7 @@ impl State {
         // Check and write in one transaction so a concurrent rebind cannot slip
         // between the ownership check and the insert.
         let mut connection = self.connection();
-        let transaction = connection
-            .transaction()
-            .context("schedule IM service wake")?;
+        let transaction = read_write(&mut connection).context("schedule IM service wake")?;
         let bound: Option<String> = transaction
             .query_row(
                 "SELECT session_id FROM bindings \
@@ -1021,6 +1028,23 @@ mod tests {
                 .expect("pending")
                 .is_empty()
         );
+    }
+
+    /// The outbox commits on a connection of its own. Moving a chat reads the
+    /// old binding and writes the new one, and must not fail because an
+    /// outbound message was recorded between the two.
+    #[tokio::test]
+    async fn a_chat_can_be_rebound_while_the_outbox_writes() {
+        let (_directory, state) = state();
+        for round in 0..400 {
+            let recorded = state
+                .enqueue_outbox("a1", "echo", typing("a1"))
+                .expect("queue");
+            state
+                .bind("echo", "chat", "", &format!("session-{round}"))
+                .expect("rebind");
+            recorded.await.expect("outbox writer").expect("record");
+        }
     }
 
     #[tokio::test]

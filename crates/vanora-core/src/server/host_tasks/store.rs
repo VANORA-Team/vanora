@@ -12,7 +12,9 @@ use crate::protocol::{
     host_task::{HostTaskExecution, HostTaskRecord, HostTaskStatus},
 };
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 use crate::runtime::storage::state;
 use crate::server::sync::{CoreDatabase, mutex_lock};
@@ -105,7 +107,7 @@ impl Store {
         identity: Option<DirectoryIdentity>,
     ) -> Result<Reservation> {
         let mut connection = mutex_lock(&self.connection);
-        let transaction = connection.transaction()?;
+        let transaction = read_write(&mut connection)?;
         if let Some(existing) =
             existing(&transaction, &record.id, &record.submitted_by, fingerprint)?
         {
@@ -151,7 +153,7 @@ impl Store {
         };
         // Publish a newly allocated directory and the session link only with its identity.
         let mut connection = mutex_lock(&self.connection);
-        let transaction = connection.transaction()?;
+        let transaction = read_write(&mut connection)?;
         let result = update_record(&transaction, id, update)?;
         if result.1 {
             save_directory_identity(&transaction, id, identity)?;
@@ -296,6 +298,15 @@ fn save_directory_identity(
     Ok(())
 }
 
+/// Begin a transaction that reads before it writes.
+///
+/// It takes the write lock now, waiting for it if need be. A deferred
+/// transaction would take it at the first write, and SQLite fails that at once
+/// when another store has committed to the shared database since the read.
+fn read_write(connection: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    connection.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
 fn insert(
     connection: &Connection,
     record: &HostTaskRecord,
@@ -435,5 +446,51 @@ mod tests {
         assert_eq!(store.hidden_session_ids(true, None)?.len(), 3);
         assert_eq!(store.hidden_session_ids(false, Some("device:a"))?.len(), 3);
         Ok(())
+    }
+
+    /// Grants, pairing and session requests write to the same database on
+    /// connections of their own. Admitting a task looks for an earlier one and
+    /// then records it, and must not fail because one of them wrote between.
+    #[test]
+    fn a_task_is_admitted_while_other_stores_write() -> Result<()> {
+        const ROUNDS: usize = 50;
+
+        let directory = tempfile::tempdir()?;
+        let path = state::path(directory.path());
+        let store = Store::open(CoreDatabase::acquire(&path)?)?;
+        let other = state::open(&path)?;
+        other.execute_batch("CREATE TABLE other_store (value INTEGER)")?;
+        // Both write once per round. A store that writes without a pause would
+        // starve the other one, which no store does.
+        let round = &std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let writes = scope.spawn(move || {
+                (0..ROUNDS)
+                    .map(|_| {
+                        round.wait();
+                        other.execute("INSERT INTO other_store VALUES (1)", [])
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let admitted = (0..ROUNDS)
+                .map(|index| {
+                    let record = serde_json::from_value(serde_json::json!({
+                        "id": format!("task-{index}"), "submittedBy": "owner",
+                        "request": {"sourceSessionId": "", "sourceHost": "", "task": "Review"},
+                        "workspace": "project", "checkout": "project", "status": "queued",
+                        "createdAtMs": 1, "updatedAtMs": 1, "changesAvailable": false,
+                    }));
+                    round.wait();
+                    store.reserve(record?, &[0], None)
+                })
+                .collect::<Vec<_>>();
+            for write in writes.join().expect("the other store's thread") {
+                write?;
+            }
+            for reservation in admitted {
+                assert!(matches!(reservation?, Reservation::Inserted(_)));
+            }
+            Ok(())
+        })
     }
 }
