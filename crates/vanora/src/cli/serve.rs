@@ -531,6 +531,13 @@ async fn serve_prepared(args: ServeArgs, run: ServeRun) -> Result<()> {
         eprintln!("owner bearer token: set VANORA_SERVER_TOKEN for unattended peers");
     }
 
+    // `vanora daemon stop` can follow as soon as the endpoint is published, so
+    // this server listens for it before that.
+    let shutdown = match &args.daemon_file {
+        Some(_) => Some(crate::server::process_shutdown_trigger()?),
+        None => None,
+    };
+
     // The endpoint is published only once the bound port and the owner token
     // are known, and the guard removes it again when this server exits.
     let mut daemon_endpoint = args
@@ -590,7 +597,7 @@ async fn serve_prepared(args: ServeArgs, run: ServeRun) -> Result<()> {
             local_endpoints: daemon_endpoint
                 .as_mut()
                 .and_then(DaemonEndpointFile::take_local_endpoints),
-            shutdown: None,
+            shutdown,
         },
     )
     .await;

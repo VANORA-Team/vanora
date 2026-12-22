@@ -41,8 +41,8 @@ pub use durable::{
 };
 pub use host_tasks::read_local_host_tasks;
 pub use http::{
-    ServeOptions, ShutdownTrigger, TlsConfig, serve, serve_inner, serve_lan, serve_tls,
-    serve_tls_without_durable, serve_without_durable, validate_owner_token,
+    ServeOptions, ShutdownTrigger, TlsConfig, process_shutdown_trigger, serve, serve_inner,
+    serve_lan, serve_tls, serve_tls_without_durable, serve_without_durable, validate_owner_token,
 };
 
 /// Stable name for the service that owns session lifecycle, worker access,

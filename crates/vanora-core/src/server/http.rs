@@ -451,7 +451,7 @@ pub async fn serve_inner(
     };
     let shutdown_signal: ShutdownTrigger = match shutdown {
         Some(trigger) => trigger,
-        None => Box::pin(shutdown_signal()?),
+        None => process_shutdown_trigger()?,
     };
     let mut app = Router::new()
         .route("/v2/health", get(health))
@@ -856,6 +856,16 @@ async fn im_accounts(
         [(header::CACHE_CONTROL, "no-store")],
         Json(im.status().await),
     ))
+}
+
+/// Completes on this process's stop signals, `vanora daemon stop` included.
+///
+/// The signals are registered by this call, not when the trigger is first
+/// polled, so one that arrives in between is kept. A Core that publishes its
+/// endpoint calls this first: from then on somebody can ask it to stop, while
+/// it may still take a moment until [`serve_inner`] runs.
+pub fn process_shutdown_trigger() -> Result<ShutdownTrigger> {
+    Ok(Box::pin(shutdown_signal()?))
 }
 
 #[cfg(unix)]

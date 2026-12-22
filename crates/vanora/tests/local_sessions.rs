@@ -212,6 +212,27 @@ impl Drop for Core<'_> {
     }
 }
 
+/// `daemon start` returns once the Core has published itself, which is before it has finished
+/// starting. A stop that follows at once must reach it: a Core that misses the request keeps
+/// running, and with its discovery file gone nothing finds it again.
+#[test]
+fn a_core_can_be_stopped_as_soon_as_it_is_published() {
+    let project = TestProject::new();
+    let core = Core(&project);
+    let discovery = project.0.join("daemon.json");
+    for _ in 0..3 {
+        for command in ["start", "stop"] {
+            let output = core.command().args(["daemon", command]).output().unwrap();
+            assert!(
+                output.status.success(),
+                "daemon {command}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(discovery.exists(), command == "start");
+        }
+    }
+}
+
 // Unlike the foreground bridge tests this drives the detached Core across process restarts.
 #[tokio::test]
 async fn daemon_restores_only_enabled_managed_accounts_and_reloads_one_at_a_time()
