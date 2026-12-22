@@ -309,9 +309,13 @@ impl SideQuestionOutput for ConnectionOutbound {
     }
 }
 
-enum NextOutput {
+pub(crate) enum NextOutput {
     /// One record as the client receives it.
-    Record(String),
+    Record {
+        json: String,
+        /// Whether the client's credit covers this record.
+        flow_controlled: bool,
+    },
     /// Nothing may be sent now. The `ready` notification follows.
     Empty,
     /// A record no message can carry. The connection cannot go on without
@@ -322,7 +326,7 @@ enum NextOutput {
 impl ConnectionOutput {
     /// Take the next record this client receives. Without `credit`, replies
     /// and interactions pass the output that waits for it.
-    fn try_next(&mut self, credit: bool) -> NextOutput {
+    pub(crate) fn try_next(&mut self, credit: bool) -> NextOutput {
         loop {
             let (queued, received) = {
                 let mut state = mutex_lock(&self.0.state);
@@ -373,7 +377,10 @@ impl ConnectionOutput {
                 }
             };
             return match json {
-                Some(json) => NextOutput::Record(json),
+                Some(json) => NextOutput::Record {
+                    json,
+                    flow_controlled: queued.flow_controlled,
+                },
                 None => NextOutput::Unencodable,
             };
         }
@@ -384,7 +391,7 @@ impl ConnectionOutput {
     pub(crate) async fn next(&mut self) -> Option<String> {
         loop {
             match self.try_next(true) {
-                NextOutput::Record(record) => return Some(record),
+                NextOutput::Record { json, .. } => return Some(json),
                 NextOutput::Unencodable => return None,
                 NextOutput::Empty => self.0.ready.notified().await,
             }
@@ -472,7 +479,7 @@ mod tests {
 
     fn text(next: NextOutput) -> Option<String> {
         match next {
-            NextOutput::Record(json) => Some(json),
+            NextOutput::Record { json, .. } => Some(json),
             _ => None,
         }
     }

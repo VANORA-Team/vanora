@@ -448,6 +448,8 @@ pub struct SessionSupervisor {
     finished_tasks: Arc<Mutex<VecDeque<tokio::task::JoinHandle<()>>>>,
     finished_task_error: Arc<Mutex<Option<tokio::task::JoinError>>>,
     shutting_down: Arc<AtomicBool>,
+    /// Set once shutdown stopped every worker.
+    stopped: Arc<watch::Sender<bool>>,
     rpc_request_store: Option<RpcRequestStoreFactory>,
     /// The archive marks every Core of the user shares; see
     /// [`super::rpc_request_store::SessionArchives`].
@@ -857,6 +859,14 @@ impl SessionSupervisor {
         }
     }
 
+    /// Resolves once [`Self::shutdown`] stopped every worker, so a connection
+    /// that serves several sessions has none left.
+    pub(crate) async fn stopped(&self) {
+        let mut stopped = self.stopped.subscribe();
+        // The supervisor holds the sender, so the wait ends only with the value.
+        let _ = stopped.wait_for(|stopped| *stopped).await;
+    }
+
     /// Cancel session work and wait for each worker to persist its cancellation
     /// boundary before the server process exits.
     pub async fn shutdown(&self) -> Result<()> {
@@ -905,6 +915,7 @@ impl SessionSupervisor {
                 }
             }
         }
+        self.stopped.send_replace(true);
         if let Some(error) = join_error {
             return Err(error).context("join Vanora session worker during shutdown");
         }

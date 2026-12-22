@@ -48,6 +48,7 @@ use crate::server::durable::{
     abort_durable_task, deliver_durable_signal, durable_task_kinds, get_durable_entries,
     get_durable_submission, get_durable_task, list_durable_tasks, submit_durable_task,
 };
+use crate::server::multiplex::connection_websocket;
 use crate::server::remote::session_websocket;
 use crate::server::sync::mutex_lock;
 use crate::server::{session_export, session_history, session_requests};
@@ -616,7 +617,8 @@ pub async fn serve_inner(
             get(list_session_grants).post(create_session_grant),
         )
         .route("/v2/grants/{grant_id}", delete(revoke_session_grant))
-        .route("/v2/sessions/{session_id}/ws", get(session_websocket));
+        .route("/v2/sessions/{session_id}/ws", get(session_websocket))
+        .route("/v2/connection", get(connection_websocket));
     if im.is_some() {
         app = crate::server::im_config::routes(app)
             .route("/v2/im", get(im_accounts).post(im_accounts))

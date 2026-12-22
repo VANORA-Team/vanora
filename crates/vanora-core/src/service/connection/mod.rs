@@ -23,8 +23,9 @@ use tokio::{
 };
 
 pub(crate) use output::{
-    ConnectionOutbound, ConnectionQueueMetrics, ConnectionQueueTotals, OUTBOUND_CAPACITY,
-    OUTBOUND_CONTROL_RESERVE_RECORDS, OUTBOUND_MAX_BYTES, output_queue,
+    ConnectionOutbound, ConnectionOutput, ConnectionQueueMetrics, ConnectionQueueTotals,
+    NextOutput, OUTBOUND_CAPACITY, OUTBOUND_CONTROL_RESERVE_RECORDS, OUTBOUND_MAX_BYTES,
+    output_queue,
 };
 
 use crate::protocol::commands::parse_websocket_input;
@@ -381,6 +382,23 @@ impl ConnectionInput {
             request_id,
             isolated,
         })))
+    }
+}
+
+/// The failure for a record the transport could not pass in, correlated to it
+/// where possible.
+pub(crate) fn refuse_text(text: &str, reason: &str) -> Box<RpcResponse> {
+    match parse_websocket_input(text) {
+        Ok(RpcWebSocketInput::Request(envelope)) => {
+            refuse_record(&RpcInputRecord::Command(envelope.command), reason)
+        }
+        Ok(RpcWebSocketInput::Record(record)) => refuse_record(&record, reason),
+        Ok(RpcWebSocketInput::SideQuestion(request)) => Box::new(RpcResponse::failure(
+            request.id().map(str::to_owned),
+            request.command_name(),
+            reason,
+        )),
+        Err(refusal) => refusal,
     }
 }
 

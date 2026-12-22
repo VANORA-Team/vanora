@@ -18,6 +18,7 @@ mod http;
 mod im_config;
 pub mod ipc;
 mod local_plugin;
+mod multiplex;
 mod pairing;
 mod plugins_http;
 mod provider_auth;
