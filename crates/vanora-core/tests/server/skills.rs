@@ -96,21 +96,31 @@ async fn skills_are_discoverable_and_loaded_on_demand_over_websocket() {
     let catalog = response.data.expect("command catalog");
     let commands = catalog["commands"].as_array().expect("commands array");
     assert_eq!(commands.len(), 3, "{commands:?}");
-    for (name, description, source, file) in [
-        ("skill:inspect", INSPECT_DESCRIPTION, "skill", "SKILL.md"),
+    for (name, description, source, file, priority) in [
+        (
+            "skill:inspect",
+            INSPECT_DESCRIPTION,
+            "skill",
+            "SKILL.md",
+            10,
+        ),
         (
             "skill:manual-notes",
             MANUAL_DESCRIPTION,
             "skill",
             "SKILL.md",
+            10,
         ),
-        ("review", "Review one item", "prompt", "review.md"),
+        ("review", "Review one item", "prompt", "review.md", 20),
     ] {
         assert!(
             commands.contains(&json!({
                 "name": name,
                 "description": description,
                 "source": source,
+                "aliases": [],
+                "availability": "available",
+                "conflictPriority": priority,
                 "sourceInfo": {
                     "path": file,
                     "source": "auto",

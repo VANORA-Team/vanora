@@ -90,6 +90,9 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
             "name": "review",
             "description": "Review a module",
             "source": "prompt",
+            "aliases": [],
+            "availability": "available",
+            "conflictPriority": 20,
             "sourceInfo": {
                 "path": "review.md",
                 "source": "auto",
