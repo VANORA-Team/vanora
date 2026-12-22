@@ -142,7 +142,8 @@ conversation at once.
 
 | Path | Role |
 | --- | --- |
-| `crates/vanora-core/src/server` | The Core: sessions, workers, event journal, access, pairing |
+| `crates/vanora-core/src/service` | The Session Service: sessions, workers, event journal, approvals, grants. It names no transport |
+| `crates/vanora-core/src/server` | The Core's API in front of that service: HTTP and WebSocket routes, admission, pairing |
 | `crates/vanora-core/src/remote` | The client: `RemotePeer`, session streams |
 | `crates/vanora/src/cli/serve.rs` | `vanora serve` and the private Core (`start_embedded`) |
 | `crates/vanora/src/cli/daemon.rs` | `vanora daemon` and the lifecycle lock |

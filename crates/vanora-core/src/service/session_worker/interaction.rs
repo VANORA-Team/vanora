@@ -7,30 +7,30 @@ use crate::protocol::{
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponse, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcResponse,
 };
-use crate::remote::relay::{InputRequestKind, InputRequestReport, TaskReports};
 use crate::runtime::{
     InteractionEvent, InteractionReceiver, InteractionRequest, SessionNameHandle,
     TaskCompletionNotificationMode, VanoraSettings, notification::summarize,
 };
 
-use crate::server::{
+use crate::service::{
     sessions::{
         PendingInteraction, PendingInteractions, SessionEventHub, WorkerRequestAuth,
         WorkerRpcRequest,
     },
     sync::mutex_lock,
+    task_reports::{InputRequestKind, InputRequestReport, TaskReporter},
 };
 
 /// Tells the account's other devices that this session waits for the user.
 pub(crate) struct InputReporter {
-    reports: Arc<TaskReports>,
+    reports: Arc<TaskReporter>,
     session: SessionNameHandle,
     enabled: bool,
 }
 
 impl InputReporter {
     pub(crate) fn new(
-        reports: Arc<TaskReports>,
+        reports: Arc<TaskReporter>,
         session: SessionNameHandle,
         settings: Option<&VanoraSettings>,
     ) -> Self {
@@ -322,7 +322,7 @@ mod tests {
     use crate::protocol::{PermissionDecision, PlanDecision};
     use crate::runtime::InteractionClient;
     use crate::runtime::ModelSpeed;
-    use crate::server::sessions::PendingInteractionState;
+    use crate::service::sessions::PendingInteractionState;
     use std::sync::Mutex;
 
     async fn pending_permission_request(

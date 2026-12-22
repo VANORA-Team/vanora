@@ -27,15 +27,18 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::broadcast, sync::oneshot};
 
-use crate::server::access::{
-    AuthenticatedPrincipal, active_grant_for_connection, authenticate_host, authorize_host_session,
-};
+use crate::remote::relay::TaskReports;
+use crate::server::access::{AuthenticatedPrincipal, authenticate_host, authorize_host_session};
 use crate::server::durable::DurableManager;
 use crate::server::grants::{
     SessionGrant, SessionGrantId, SessionGrantPermission, SessionGrantStore,
 };
-use crate::server::sessions::{ForkSessionError, SessionHandle, SessionImportError};
+use crate::server::sessions::{
+    ChangeSavedModelError, ForkSessionError, SessionHandle, SessionImportError,
+};
 use crate::server::{SessionAccessError, SessionService, authenticate};
+use crate::service::access::{RecheckError, recheck_session_access};
+use crate::service::local_plugin::LocalPluginRegistry;
 
 use crate::server::access::{
     access_info, create_session_grant, list_session_grants, revoke_session_grant,
@@ -116,11 +119,7 @@ pub(crate) struct ServerState {
     pub(crate) provider_auth: Arc<tokio::sync::Semaphore>,
     pub(crate) grant_revocations: broadcast::Sender<SessionGrantId>,
     saved_sessions: Arc<Mutex<SavedSessionCache>>,
-    pub(crate) local_plugins: Arc<
-        Mutex<
-            std::collections::HashMap<String, crate::server::local_plugin::LocalPluginRegistration>,
-        >,
-    >,
+    pub(crate) local_plugins: LocalPluginRegistry,
     pub(crate) ws_queues: Arc<crate::server::diagnostics::WsQueueMetrics>,
 }
 
@@ -130,6 +129,16 @@ impl ServerState {
     }
 }
 
+/// The queue the account Relay host sends task reports from, filled by the
+/// sessions of this server.
+fn relay_task_reports(sessions: &SessionService) -> Arc<TaskReports> {
+    let reports = Arc::new(TaskReports::default());
+    sessions
+        .supervisor
+        .report_tasks_to(Arc::clone(&reports) as Arc<_>);
+    reports
+}
+
 #[cfg(test)]
 pub(crate) fn lan_state_for_test(
     sessions: SessionService,
@@ -137,7 +146,7 @@ pub(crate) fn lan_state_for_test(
 ) -> Result<ServerState> {
     let core = sessions.supervisor.core_database(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
-    let task_reports = sessions.supervisor.task_reports();
+    let task_reports = relay_task_reports(&sessions);
     let local_plugins = sessions.supervisor.local_plugins();
     Ok(ServerState {
         im: None,
@@ -406,8 +415,8 @@ pub async fn serve_inner(
     } else {
         None
     };
-    let task_reports = sessions.supervisor.task_reports();
     let local_plugins = sessions.supervisor.local_plugins();
+    let task_reports = relay_task_reports(&sessions);
     let state = ServerState {
         im: im.clone(),
         sessions,
@@ -1135,7 +1144,14 @@ async fn change_saved_model(
             Arc::clone(&state.grants),
             &principal,
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            ChangeSavedModelError::ModelUnavailable => StatusCode::UNPROCESSABLE_ENTITY.into(),
+            ChangeSavedModelError::Recheck(error) => recheck_status(error).into(),
+            ChangeSavedModelError::Session(error) => saved_session_access_error(error),
+            ChangeSavedModelError::BranchChanged => StatusCode::CONFLICT.into(),
+            ChangeSavedModelError::Interrupted => StatusCode::INTERNAL_SERVER_ERROR.into(),
+        })?;
     mutex_lock(&state.saved_sessions).invalidate(id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1763,15 +1779,9 @@ pub(crate) fn ensure_active_saved_session(
     sessions: &SessionService,
     session_id: SessionId,
 ) -> Result<(), SessionHttpError> {
-    match sessions.archived_at(session_id) {
-        Ok(None) => Ok(()),
-        Ok(Some(_)) => Err(SessionHttpError::Access(SessionAccessError::Archived(
-            session_id,
-        ))),
-        Err(error) => Err(saved_session_access_error(SessionAccessError::Failed(
-            error,
-        ))),
-    }
+    sessions
+        .ensure_not_archived(session_id)
+        .map_err(saved_session_access_error)
 }
 
 pub(crate) fn saved_session_access_error(error: SessionAccessError) -> SessionHttpError {
@@ -1791,21 +1801,14 @@ pub(crate) fn recheck_session_grant(
     session_id: SessionId,
     grants: &SessionGrantStore,
 ) -> Result<(), StatusCode> {
-    if let AuthenticatedPrincipal::Paired(id) = principal
-        && !grants
-            .lan_device_active(id)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    {
-        return Err(StatusCode::UNAUTHORIZED);
+    recheck_session_access(principal, session_id, grants).map_err(recheck_status)
+}
+
+fn recheck_status(error: RecheckError) -> StatusCode {
+    match error {
+        RecheckError::Revoked => StatusCode::UNAUTHORIZED,
+        RecheckError::Unreadable => StatusCode::INTERNAL_SERVER_ERROR,
     }
-    if matches!(principal, AuthenticatedPrincipal::Grant { .. })
-        && active_grant_for_connection(principal, session_id, grants)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .is_none()
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    Ok(())
 }
 
 pub(crate) fn ensure_session_exists(

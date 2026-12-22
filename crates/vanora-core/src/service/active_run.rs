@@ -5,7 +5,7 @@ use crate::protocol::SessionActiveRun;
 use crate::runtime::AgentEvent;
 
 use super::EVENT_JOURNAL_MAX_RECORD_BYTES;
-use crate::server::sessions::SharedEvent;
+use crate::service::sessions::SharedEvent;
 
 const MAX_ACTIVE_RUN_EVENTS: usize = 2_048;
 const MAX_ACTIVE_RUN_BYTES: usize = 1024 * 1024;

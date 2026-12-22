@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 
 use crate::protocol::{
     GetEntriesResult, PROTOCOL_VERSION, RpcCommand, RpcResponse, RpcSessionState,
-    SessionRecentHistory, SessionSnapshotResponse,
+    SessionRecentHistory, SessionSnapshotResponse, TARGET_SESSION_HISTORY_PAGE_BYTES,
 };
 use crate::runtime::{
     AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, SessionReadHandle, SessionReadSnapshot,
@@ -13,7 +13,7 @@ use crate::runtime::{
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use crate::server::{session_history, sessions::SessionEventHub};
+use crate::service::sessions::SessionEventHub;
 
 use super::{rpc_queue_mode, rpc_thinking_level};
 
@@ -31,7 +31,7 @@ pub(crate) fn capture_session_snapshot(
     let (snapshot, recent_history) = match recent_limit {
         Some(limit) => {
             let (snapshot, older_before) =
-                reader.load_recent_active(limit, session_history::TARGET_PAGE_BYTES)?;
+                reader.load_recent_active(limit, TARGET_SESSION_HISTORY_PAGE_BYTES)?;
             (
                 snapshot,
                 Some(SessionRecentHistory {

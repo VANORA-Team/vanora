@@ -2,7 +2,7 @@
 
 #![allow(clippy::result_large_err)]
 
-use crate::protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
+use crate::protocol::commands::parse_websocket_input;
 use crate::protocol::{
     EVENT_SUBAGENT_RUNS, InteractionKind, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
     MAX_WEBSOCKET_WRITE_BUFFER_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestType,
@@ -40,9 +40,9 @@ use crate::server::{ServerState, SessionHttpError, SessionService, authenticate}
 use crate::server::http::attach_http_session;
 use crate::server::rpc_ledger::{enqueue_socket_request, resolve_socket_reply};
 use crate::server::session_worker::{is_host_coordination_reply, wait_for_worker_shutdown};
-use crate::server::side_questions::ConnectionSideQuestions;
+use crate::server::side_questions::{ConnectionSideQuestions, SideQuestionOutput};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 
 pub(crate) const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 /// Soft byte budget for ordinary session event records waiting on a socket.
@@ -121,7 +121,8 @@ pub(crate) async fn session_websocket(
     websocket: WebSocketUpgrade,
 ) -> Result<Response, SessionHttpError> {
     let principal = authenticate(&headers, &state)?;
-    let author = resolve_connection_author(&principal, options.participant_name.as_deref())?;
+    let author = resolve_connection_author(&principal, options.participant_name.as_deref())
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     let revocations = state.grant_revocations.subscribe();
     if headers.contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN.into());
@@ -171,35 +172,6 @@ pub(crate) async fn session_websocket(
                 state.ws_queues.clone(),
             )
         }))
-}
-
-pub(crate) fn parse_websocket_input(
-    text: &str,
-) -> std::result::Result<RpcWebSocketInput, Box<RpcResponse>> {
-    // Parse the JSON value first so a well-formed request with an unknown
-    // command type can receive a correlated failure instead of a generic
-    // parse error. Malformed JSON keeps the uncorrelated "parse" response.
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| Box::new(RpcResponse::failure(None, "parse", error.to_string())))?;
-    match serde_json::from_value::<RpcWebSocketInput>(value.clone()) {
-        Ok(input) => Ok(input),
-        Err(error) => {
-            if let Some((id, command)) =
-                unknown_record_correlation(&value, is_known_websocket_record_type)
-            {
-                return Err(Box::new(RpcResponse::failure(
-                    id,
-                    command.clone(),
-                    format!("unknown command: {command}"),
-                )));
-            }
-            Err(Box::new(RpcResponse::failure(
-                None,
-                "parse",
-                error.to_string(),
-            )))
-        }
-    }
 }
 
 fn rpc_correlation(record: &RpcInputRecord) -> (Option<String>, String) {
@@ -333,6 +305,16 @@ impl SocketOutbound {
             self.metrics.enqueued(bytes);
         }
         result
+    }
+}
+
+impl SideQuestionOutput for SocketOutbound {
+    fn send(&self, record: RpcOutputRecord) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            SocketOutbound::send(self, SocketOutput::Record(record))
+                .await
+                .is_ok()
+        })
     }
 }
 
@@ -1254,10 +1236,7 @@ async fn dispatch_requests(
         let input = match input {
             SocketInput::Rpc(input) => input,
             SocketInput::SideQuestion(request) => {
-                if !side_questions
-                    .handle(request, &session, &outbound.sender)
-                    .await
-                {
+                if !side_questions.handle(request, &session, &outbound).await {
                     return;
                 }
                 continue;

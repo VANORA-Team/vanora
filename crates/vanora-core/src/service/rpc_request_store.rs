@@ -13,13 +13,13 @@ use std::{
 
 use crate::protocol::{SessionRunOutcome, SessionRunSummary};
 use crate::runtime::{SessionId, storage::state};
-use crate::server::sync::CoreDatabase;
+use crate::service::sync::CoreDatabase;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-pub(super) const RPC_REQUEST_LEDGER_CAPACITY: usize = 1024;
-pub(super) const RPC_REQUEST_LEDGER_TTL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const RPC_REQUEST_LEDGER_CAPACITY: usize = 1024;
+pub(crate) const RPC_REQUEST_LEDGER_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Drop settled claims past the replay window. The schema allows only
 /// `in_flight`, `completed`, and `unknown`; naming the settled states lets the
@@ -31,28 +31,28 @@ const DELETE_EXPIRED_REQUESTS_SQL: &str =
 ///
 /// Its exclusive lock gives one server control of the runtime metadata for
 /// the shared session directory.
-pub(super) struct RpcRequestStore {
+pub(crate) struct RpcRequestStore {
     connection: Mutex<Connection>,
     core: CoreDatabase,
 }
 
 /// Lazily opened database shared by cloned supervisors.
 #[derive(Clone)]
-pub(super) struct RpcRequestStoreFactory {
+pub(crate) struct RpcRequestStoreFactory {
     database_path: PathBuf,
     store: Arc<Mutex<Option<Arc<RpcRequestStore>>>>,
 }
 
 impl RpcRequestStoreFactory {
-    pub(super) fn new(database_path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(database_path: impl Into<PathBuf>) -> Self {
         Self {
             database_path: database_path.into(),
             store: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub(super) fn open(&self) -> Result<Arc<RpcRequestStore>> {
-        let mut store = crate::server::sync::mutex_lock(&self.store);
+    pub(crate) fn open(&self) -> Result<Arc<RpcRequestStore>> {
+        let mut store = crate::service::sync::mutex_lock(&self.store);
         if let Some(open) = store.as_ref() {
             return Ok(Arc::clone(open));
         }
@@ -63,12 +63,12 @@ impl RpcRequestStoreFactory {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ExistingRequestState {
+pub(crate) enum ExistingRequestState {
     CompletedWithoutCachedResponse,
     OutcomeUnknownAfterRestart,
 }
 
-pub(super) enum PersistentClaim {
+pub(crate) enum PersistentClaim {
     New,
     Existing {
         fingerprint: [u8; 32],
@@ -79,7 +79,7 @@ pub(super) enum PersistentClaim {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SessionRequestReservation {
+pub(crate) enum SessionRequestReservation {
     Reserved(SessionId),
     Conflict,
 }
@@ -87,7 +87,7 @@ pub(super) enum SessionRequestReservation {
 impl RpcRequestStore {
     /// Open the store and convert leftover in-flight claims into unknown
     /// outcomes. A duplicate of either state is rejected without execution.
-    pub(super) fn open(database_path: impl AsRef<Path>) -> Result<Self> {
+    pub(crate) fn open(database_path: impl AsRef<Path>) -> Result<Self> {
         let core = CoreDatabase::acquire(database_path.as_ref())?;
         let connection = state::open(core.path())?;
 
@@ -107,12 +107,12 @@ impl RpcRequestStore {
         })
     }
 
-    pub(super) fn core(&self) -> &CoreDatabase {
+    pub(crate) fn core(&self) -> &CoreDatabase {
         &self.core
     }
 
     /// Atomically check a previous claim or persist a new in-flight claim.
-    pub(super) fn claim(
+    pub(crate) fn claim(
         &self,
         session_id: SessionId,
         request_id: &str,
@@ -187,7 +187,7 @@ impl RpcRequestStore {
     }
 
     /// Commit a destination ID for a creation request before writing the session file.
-    pub(super) fn reserve_session_request(
+    pub(crate) fn reserve_session_request(
         &self,
         request_id: &str,
         fingerprint: [u8; 32],
@@ -198,7 +198,7 @@ impl RpcRequestStore {
     /// Commit an already known destination ID (for example a resumed session)
     /// for an idempotent request. A retry with the same fingerprint returns the
     /// stored ID; different parameters conflict.
-    pub(super) fn reserve_existing_session_request(
+    pub(crate) fn reserve_existing_session_request(
         &self,
         request_id: &str,
         fingerprint: [u8; 32],
@@ -258,7 +258,7 @@ impl RpcRequestStore {
     /// leaves the claim in flight, which the next start reports as an unknown
     /// outcome, so a retry is still never executed twice. The next durable
     /// commit or checkpoint syncs it with the rest of the log.
-    pub(super) fn complete(&self, session_id: SessionId, request_id: &str) -> Result<()> {
+    pub(crate) fn complete(&self, session_id: SessionId, request_id: &str) -> Result<()> {
         let request_key: [u8; 32] = Sha256::digest(request_id.as_bytes()).into();
         let now = now_ms()?;
         let connection = self.connection()?;
@@ -279,7 +279,7 @@ impl RpcRequestStore {
 
     /// Persist a new run before starting it. The session worker serializes
     /// runs, so any older active marker is from an unrecorded settlement.
-    pub(super) fn begin_session_run(&self, session_id: SessionId, run_id: &str) -> Result<()> {
+    pub(crate) fn begin_session_run(&self, session_id: SessionId, run_id: &str) -> Result<()> {
         self.connection()?
             .prepare_cached(
                 r#"
@@ -303,7 +303,7 @@ impl RpcRequestStore {
     /// Like a completed request mark, the outcome is committed without its own
     /// fsync: an OS crash that loses it leaves the active marker, which
     /// recovery reports as an interrupted run.
-    pub(super) fn complete_session_run(
+    pub(crate) fn complete_session_run(
         &self,
         session_id: SessionId,
         run_id: &str,
@@ -335,7 +335,7 @@ impl RpcRequestStore {
 
     /// Recover the most recent outcome for a session without a live worker.
     /// A leftover active marker means the previous outcome was unknown.
-    pub(super) fn recover_session_run(
+    pub(crate) fn recover_session_run(
         &self,
         session_id: SessionId,
     ) -> Result<Option<SessionRunSummary>> {
@@ -376,7 +376,7 @@ impl RpcRequestStore {
     }
 
     /// Remember IDs removed by the Core so retries or imports cannot restore them.
-    pub(super) fn retire_session(&self, id: SessionId) -> Result<()> {
+    pub(crate) fn retire_session(&self, id: SessionId) -> Result<()> {
         self.connection()?.execute(
             "INSERT INTO session_request_tombstones (session_id)
              VALUES (?1)
@@ -386,7 +386,7 @@ impl RpcRequestStore {
         Ok(())
     }
 
-    pub(super) fn session_retired(&self, id: SessionId) -> Result<bool> {
+    pub(crate) fn session_retired(&self, id: SessionId) -> Result<bool> {
         Ok(self.connection()?.query_row(
             "SELECT EXISTS (SELECT 1 FROM session_request_tombstones WHERE session_id = ?1)",
             params![id.to_string()],
@@ -394,7 +394,7 @@ impl RpcRequestStore {
         )?)
     }
 
-    pub(super) fn session_id_reserved(&self, id: SessionId) -> Result<bool> {
+    pub(crate) fn session_id_reserved(&self, id: SessionId) -> Result<bool> {
         Ok(self.connection()?.query_row(
             "SELECT EXISTS (SELECT 1 FROM session_requests WHERE session_id = ?1)",
             params![id.to_string()],
@@ -419,13 +419,13 @@ impl RpcRequestStore {
 /// user, a private one (`--no-daemon`, a headless run) included, shows the
 /// same archive and keeps what it archives. Unlike the runtime metadata, they
 /// need no owner, so any Core opens the database for them.
-pub(super) struct SessionArchives {
+pub(crate) struct SessionArchives {
     database_path: PathBuf,
     connection: Mutex<Option<Connection>>,
 }
 
 impl SessionArchives {
-    pub(super) fn new(database_path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(database_path: impl Into<PathBuf>) -> Self {
         Self {
             database_path: database_path.into(),
             connection: Mutex::new(None),
@@ -458,7 +458,7 @@ impl SessionArchives {
     }
 
     /// Archive a session and return its original archive time on retries.
-    pub(super) fn archive_session(&self, session_id: SessionId) -> Result<u64> {
+    pub(crate) fn archive_session(&self, session_id: SessionId) -> Result<u64> {
         let session_id = session_id.to_string();
         self.with_connection(true, |connection| {
             let transaction =
@@ -480,7 +480,7 @@ impl SessionArchives {
     }
 
     /// Restore a session to the active catalog.
-    pub(super) fn restore_session(&self, session_id: SessionId) -> Result<()> {
+    pub(crate) fn restore_session(&self, session_id: SessionId) -> Result<()> {
         self.with_connection(false, |connection| {
             connection.execute(
                 "DELETE FROM session_archives WHERE session_id = ?1",
@@ -492,7 +492,7 @@ impl SessionArchives {
     }
 
     /// Read the archive marker for one session.
-    pub(super) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
+    pub(crate) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
         self.with_connection(false, |connection| {
             Ok(connection
                 .prepare_cached(
@@ -505,7 +505,7 @@ impl SessionArchives {
     }
 
     /// Load the archived sessions and their timestamps for catalog filtering.
-    pub(super) fn archived_sessions(&self) -> Result<HashMap<SessionId, u64>> {
+    pub(crate) fn archived_sessions(&self) -> Result<HashMap<SessionId, u64>> {
         self.with_connection(false, |connection| {
             let mut statement =
                 connection.prepare("SELECT session_id, archived_at_ms FROM session_archives")?;

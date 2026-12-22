@@ -32,16 +32,18 @@ use uuid::Uuid;
 use crate::runtime::permissions::SandboxMode;
 use crate::runtime::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessionResources};
 use crate::runtime::workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace};
-use crate::server::grants::SessionGrantStore;
-use crate::server::host_tasks::{
+use crate::service::access::{AuthenticatedPrincipal, RecheckError, recheck_session_access};
+use crate::service::grants::SessionGrantStore;
+use crate::service::rpc_ledger::{RpcRequestLedger, SessionRuntimeStore};
+use crate::service::rpc_request_store::{RpcRequestStore, RpcRequestStoreFactory};
+use crate::service::session_worker::{capture_session_snapshot, session_is_busy};
+use crate::service::sync::{mutex_lock, read_lock, write_lock};
+use crate::service::task_directory::{
     DirectoryIdentity, OWNER_TASK_SUBMITTER, ensure_separate_directory, revalidate_task_directory,
 };
-use crate::server::rpc_ledger::{RpcRequestLedger, SessionRuntimeStore};
-use crate::server::rpc_request_store::{RpcRequestStore, RpcRequestStoreFactory};
-use crate::server::session_worker::{capture_session_snapshot, session_is_busy};
-use crate::server::sync::{mutex_lock, read_lock, write_lock};
+use crate::service::task_reports::{TaskReportSink, TaskReporter};
 
-use crate::server::session_worker::run_worker;
+use crate::service::session_worker::run_worker;
 
 use anyhow::Context;
 use std::{path::Path, time::Duration};
@@ -154,7 +156,7 @@ pub(crate) struct SessionWorker {
     team: crate::runtime::TeamMembership,
     multi_user: Arc<crate::runtime::MultiUserContext>,
     redactor: Arc<crate::runtime::SecretRedactor>,
-    participants: Arc<crate::server::participants::SessionParticipants>,
+    participants: Arc<crate::service::participants::SessionParticipants>,
     subagent_runs: watch::Receiver<Vec<crate::runtime::BackgroundSubagentSnapshot>>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -176,8 +178,8 @@ pub(crate) struct SessionWorkerRetirement {
     session_id: SessionId,
     sessions: Weak<RwLock<HashMap<SessionId, SessionWorker>>>,
     attach_gate: Arc<AsyncMutex<()>>,
-    local_plugins: crate::server::local_plugin::LocalPluginRegistry,
-    local_plugin_timers: crate::server::local_plugin::LocalPluginTimers,
+    local_plugins: crate::service::local_plugin::LocalPluginRegistry,
+    local_plugin_timers: crate::service::local_plugin::LocalPluginTimers,
 }
 
 impl SessionWorkerRetirement {
@@ -213,7 +215,7 @@ impl SessionWorkerRetirement {
     }
 
     pub(crate) fn finish(&self) {
-        crate::server::local_plugin::clear_session_registrations(
+        crate::service::local_plugin::clear_session_registrations(
             &self.local_plugins,
             &self.local_plugin_timers,
             self.session_id,
@@ -451,27 +453,28 @@ pub struct SessionSupervisor {
     /// [`super::rpc_request_store::SessionArchives`].
     session_archives: Option<Arc<super::rpc_request_store::SessionArchives>>,
     model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
-    /// Settled runs for the account's other devices. The account Relay host sends them.
-    task_reports: Arc<crate::remote::relay::TaskReports>,
-    local_plugins: crate::server::local_plugin::LocalPluginRegistry,
-    local_plugin_timers: crate::server::local_plugin::LocalPluginTimers,
+    /// Settled runs and waiting requests for the user's other devices.
+    task_reports: Arc<TaskReporter>,
+    local_plugins: crate::service::local_plugin::LocalPluginRegistry,
+    local_plugin_timers: crate::service::local_plugin::LocalPluginTimers,
 }
 
 impl SessionSupervisor {
-    pub(crate) fn task_reports(&self) -> Arc<crate::remote::relay::TaskReports> {
-        Arc::clone(&self.task_reports)
+    /// Send this Core's task reports through `sink` from now on.
+    pub(crate) fn report_tasks_to(&self, sink: Arc<dyn TaskReportSink>) {
+        self.task_reports.install(sink);
     }
 
-    pub(crate) fn local_plugins(&self) -> crate::server::local_plugin::LocalPluginRegistry {
+    pub(crate) fn local_plugins(&self) -> crate::service::local_plugin::LocalPluginRegistry {
         Arc::clone(&self.local_plugins)
     }
 
-    pub(crate) fn local_plugin_timers(&self) -> crate::server::local_plugin::LocalPluginTimers {
+    pub(crate) fn local_plugin_timers(&self) -> crate::service::local_plugin::LocalPluginTimers {
         Arc::clone(&self.local_plugin_timers)
     }
 
     fn clear_local_plugin_registrations(&self, session_id: SessionId) {
-        crate::server::local_plugin::clear_session_registrations(
+        crate::service::local_plugin::clear_session_registrations(
             &self.local_plugins,
             &self.local_plugin_timers,
             session_id,
@@ -479,7 +482,7 @@ impl SessionSupervisor {
     }
 
     fn clear_all_local_plugin_registrations(&self) {
-        crate::server::local_plugin::clear_all_registrations(
+        crate::service::local_plugin::clear_all_registrations(
             &self.local_plugins,
             &self.local_plugin_timers,
         );
@@ -509,7 +512,7 @@ impl SessionSupervisor {
         Ok(())
     }
 
-    pub(super) fn core_database(&self, path: &Path) -> Result<super::sync::CoreDatabase> {
+    pub(crate) fn core_database(&self, path: &Path) -> Result<super::sync::CoreDatabase> {
         if let Some(factory) = &self.rpc_request_store {
             let store = factory.open()?;
             if store.core().path() == path {
@@ -662,7 +665,7 @@ impl SessionSupervisor {
         }
         // Recover only after excluding an existing live worker. Reopening
         // must never settle an active marker owned by another caller.
-        let initial_model_speed = crate::server::session_worker::agent_model_speed(&agent);
+        let initial_model_speed = crate::service::session_worker::agent_model_speed(&agent);
         let initial_permission_preset =
             crate::runtime::session_rpc::permissions::rpc_permission_preset(
                 agent.permission_preset(),
@@ -683,7 +686,7 @@ impl SessionSupervisor {
         let team = agent.team_membership();
         let multi_user = agent.multi_user_context();
         let redactor = agent.secret_redactor();
-        let participants = Arc::new(crate::server::participants::SessionParticipants::new(
+        let participants = Arc::new(crate::service::participants::SessionParticipants::new(
             Arc::clone(&multi_user),
             event_tx.clone(),
         ));
@@ -714,7 +717,7 @@ impl SessionSupervisor {
             event_tx,
             pending.clone(),
             shutdown_receiver,
-            crate::server::session_worker::SessionWorkerOptions {
+            crate::service::session_worker::SessionWorkerOptions {
                 operation_gate,
                 retirement,
                 model_scope_defaults: self.model_scope_defaults.clone(),
@@ -2257,7 +2260,7 @@ impl SessionManager {
         }
     }
 
-    pub(super) fn runtime_store(&self) -> Result<Arc<RpcRequestStore>> {
+    pub(crate) fn runtime_store(&self) -> Result<Arc<RpcRequestStore>> {
         self.supervisor
             .rpc_request_store
             .as_ref()
@@ -2265,7 +2268,7 @@ impl SessionManager {
             .open()
     }
 
-    pub(super) fn session_archives(
+    pub(crate) fn session_archives(
         &self,
     ) -> Result<Arc<super::rpc_request_store::SessionArchives>> {
         self.supervisor
@@ -2325,11 +2328,8 @@ impl SessionManager {
         provider: String,
         model_id: String,
         grants: Arc<SessionGrantStore>,
-        principal: &crate::server::access::AuthenticatedPrincipal,
-    ) -> std::result::Result<(), super::SessionHttpError> {
-        use super::SessionHttpError;
-        use axum::http::StatusCode;
-
+        principal: &AuthenticatedPrincipal,
+    ) -> std::result::Result<(), ChangeSavedModelError> {
         let selection = crate::runtime::PersistedModelSelection {
             provider: provider.clone(),
             model_id: model_id.clone(),
@@ -2342,12 +2342,15 @@ impl SessionManager {
             self.refresh_provider_auth,
         )
         .await
-        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        .map_err(|_| ChangeSavedModelError::ModelUnavailable)?;
         let gate = self.supervisor.attach_gate(id).lock_owned().await;
-        super::http::recheck_session_grant(principal, id, &grants)?;
-        super::http::ensure_active_saved_session(self, id)?;
+        recheck_session_access(principal, id, &grants).map_err(ChangeSavedModelError::Recheck)?;
+        self.ensure_not_archived(id)
+            .map_err(ChangeSavedModelError::Session)?;
         if self.supervisor.get(id).is_some() {
-            return Err(SessionHttpError::Access(SessionAccessError::InUse(id)));
+            return Err(ChangeSavedModelError::Session(SessionAccessError::InUse(
+                id,
+            )));
         }
         let store = self.store.clone();
         // Keep the attachment gate until the write finishes even if the phone disconnects.
@@ -2360,15 +2363,29 @@ impl SessionManager {
             )
         })
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|error| match error {
-            SessionError::WriterBusy(_) => SessionHttpError::Access(SessionAccessError::InUse(id)),
-            other => super::http::saved_session_access_error(other.into()),
+        .map_err(|_| ChangeSavedModelError::Interrupted)?
+        .map_err(|error| {
+            ChangeSavedModelError::Session(match error {
+                SessionError::WriterBusy(_) => SessionAccessError::InUse(id),
+                other => other.into(),
+            })
         })?;
         if !changed {
-            return Err(StatusCode::CONFLICT.into());
+            return Err(ChangeSavedModelError::BranchChanged);
         }
         Ok(())
+    }
+
+    /// Reject work on a saved session that was archived.
+    pub(crate) fn ensure_not_archived(
+        &self,
+        session_id: SessionId,
+    ) -> std::result::Result<(), SessionAccessError> {
+        match self.archived_at(session_id) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(SessionAccessError::Archived(session_id)),
+            Err(error) => Err(SessionAccessError::Failed(error)),
+        }
     }
 
     /// Rename a saved session without starting a worker for a closed conversation.
@@ -2703,6 +2720,21 @@ pub(crate) enum SessionAccessError {
     Failed(anyhow::Error),
 }
 
+/// Why a closed session's model could not be changed.
+#[derive(Debug)]
+pub(crate) enum ChangeSavedModelError {
+    /// This Core cannot configure the requested provider and model.
+    ModelUnavailable,
+    /// The caller lost its access while the change waited.
+    Recheck(RecheckError),
+    /// The session is archived, open or unreadable.
+    Session(SessionAccessError),
+    /// The conversation moved on from the leaf the caller chose the model for.
+    BranchChanged,
+    /// The write was interrupted.
+    Interrupted,
+}
+
 #[derive(Debug)]
 pub(crate) enum SessionImportError {
     Invalid(SessionError),
@@ -2848,7 +2880,7 @@ pub struct SessionHandle {
     pub(crate) team: crate::runtime::TeamMembership,
     pub(crate) multi_user: Arc<crate::runtime::MultiUserContext>,
     pub(crate) redactor: Arc<crate::runtime::SecretRedactor>,
-    pub(crate) participants: Arc<crate::server::participants::SessionParticipants>,
+    pub(crate) participants: Arc<crate::service::participants::SessionParticipants>,
     pub(crate) shutdown: watch::Receiver<bool>,
     /// Whether `new_session`, `fork` and `clone` replace the conversation in
     /// the worker instead of moving the connection to another session.
@@ -3247,19 +3279,10 @@ mod tests {
             Arc::new(PromptTemplates::default()),
             Arc::new(SkillCatalog::default()),
         );
-        let client = crate::api::DirectCoreClient::new(manager.clone());
-        let session = client.create_session().expect("create lazy session");
+        let session = manager.create_session().expect("create lazy session");
         let id = session.session_id();
         assert!(!manager.store.session_path(id).exists());
-        let subscription = client.subscribe(&session);
-        let response = client
-            .submit(
-                &session,
-                RpcInputRecord::Command(RpcCommand::GetState { id: None }),
-            )
-            .await
-            .expect("submit through direct Core client");
-        assert!(matches!(response, Some(RpcOutputRecord::Response(response)) if response.success));
+        let subscription = session.subscribe();
         drop(session);
 
         advance_past_idle_timeout().await;

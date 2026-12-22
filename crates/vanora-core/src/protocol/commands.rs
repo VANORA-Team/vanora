@@ -139,6 +139,35 @@ pub fn is_known_websocket_record_type(record_type: &str) -> bool {
         || is_known_input_record_type(record_type)
 }
 
+/// Parse one text record a session connection receives. The error is the
+/// failure response to send back.
+pub fn parse_websocket_input(text: &str) -> Result<RpcWebSocketInput, Box<RpcResponse>> {
+    // Parse the JSON value first so a well-formed request with an unknown
+    // command type can receive a correlated failure instead of a generic
+    // parse error. Malformed JSON keeps the uncorrelated "parse" response.
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| Box::new(RpcResponse::failure(None, "parse", error.to_string())))?;
+    match serde_json::from_value::<RpcWebSocketInput>(value.clone()) {
+        Ok(input) => Ok(input),
+        Err(error) => {
+            if let Some((id, command)) =
+                unknown_record_correlation(&value, is_known_websocket_record_type)
+            {
+                return Err(Box::new(RpcResponse::failure(
+                    id,
+                    command.clone(),
+                    format!("unknown command: {command}"),
+                )));
+            }
+            Err(Box::new(RpcResponse::failure(
+                None,
+                "parse",
+                error.to_string(),
+            )))
+        }
+    }
+}
+
 /// The `id` and `type` of an input object whose type `is_known` rejects, so
 /// the transport can answer it with a correlated "unknown command" failure.
 ///

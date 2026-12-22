@@ -1,8 +1,9 @@
 //! Server-authoritative participant identity and live room presence tracking.
 //!
-//! Each WebSocket connection is resolved to a [`MessageAuthor`] derived from
+//! Each attached connection is resolved to a [`MessageAuthor`] derived from
 //! its authenticated principal. Grants that carry a bound `participant_name`
-//! cannot be overridden by query parameters, preventing identity spoofing.
+//! cannot be overridden by the name a client asks for, preventing identity
+//! spoofing.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,21 +18,22 @@ use crate::protocol::{
     validate_participant_name,
 };
 use crate::runtime::MultiUserContext;
-use axum::http::StatusCode;
 use serde_json::json;
 
-use crate::server::{
-    access::AuthenticatedPrincipal, grants::SessionGrantPermission, sessions::SessionEventHub,
+use crate::service::{
+    access::AuthenticatedPrincipal,
+    grants::{InvalidParticipantName, SessionGrantPermission},
+    sessions::SessionEventHub,
 };
 
 /// Resolve a connection's server-authoritative [`MessageAuthor`] from its
-/// authenticated principal and optional `?participantName=` query parameter.
+/// authenticated principal and the optional name the client asked for.
 pub(crate) fn resolve_connection_author(
     principal: &AuthenticatedPrincipal,
     requested_name: Option<&str>,
-) -> Result<MessageAuthor, StatusCode> {
+) -> Result<MessageAuthor, InvalidParticipantName> {
     let requested = match requested_name {
-        Some(raw) => Some(validate_participant_name(raw).map_err(|_| StatusCode::BAD_REQUEST)?),
+        Some(raw) => Some(validate_participant_name(raw).map_err(|_| InvalidParticipantName)?),
         None => None,
     };
     match principal {
@@ -226,7 +228,7 @@ fn project_participants(connections: &HashMap<u64, ConnectionEntry>) -> Vec<Sess
 mod tests {
     use super::*;
     use crate::runtime::SessionId;
-    use crate::server::grants::{SessionGrant, SessionGrantId};
+    use crate::service::grants::{SessionGrant, SessionGrantId};
 
     fn test_grant(
         permission: SessionGrantPermission,
@@ -254,7 +256,6 @@ mod tests {
         let named = resolve_connection_author(&principal, Some("  Bob  ")).unwrap();
         assert_eq!(named.name, "Bob");
 
-        let invalid = resolve_connection_author(&principal, Some("Bob\nSpoof"));
-        assert_eq!(invalid.unwrap_err(), StatusCode::BAD_REQUEST);
+        assert!(resolve_connection_author(&principal, Some("Bob\nSpoof")).is_err());
     }
 }

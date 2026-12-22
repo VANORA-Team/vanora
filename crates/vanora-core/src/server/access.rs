@@ -1,8 +1,7 @@
-//! Bearer-token principals, grant checks, and grant HTTP routes.
+//! Bearer-token authentication and grant HTTP routes.
 
-use crate::protocol::{PROTOCOL_VERSION, RpcCommand, RpcInputRecord};
+use crate::protocol::PROTOCOL_VERSION;
 use crate::runtime::{SessionError, SessionId};
-use anyhow::Result;
 use axum::{
     Json,
     extract::{Path, State},
@@ -20,17 +19,13 @@ use crate::server::grants::{
 };
 use crate::server::http::{ensure_session_exists, parse_session_id, session_http_error_response};
 
+pub(crate) use crate::service::access::{
+    AuthenticatedPrincipal, RpcAccess, active_grant_for_connection, authorize_rpc_input,
+    grant_recheck_delay,
+};
+
 use std::str::FromStr;
 use std::sync::Arc;
-
-pub(crate) enum AuthenticatedPrincipal {
-    Owner,
-    Paired(String),
-    Grant {
-        grant: SessionGrant,
-        bearer_token: String,
-    },
-}
 
 pub(crate) async fn access_info(
     State(state): State<ServerState>,
@@ -199,7 +194,7 @@ pub(crate) async fn revoke_session_grant(
     authorize(&headers, &state.owner_token)?;
     let grant_id = SessionGrantId::from_str(&raw_grant_id).map_err(|_| StatusCode::NOT_FOUND)?;
     let grants = Arc::clone(&state.grants);
-    let revoked_session = tokio::task::spawn_blocking(move || -> Result<_> {
+    let revoked_session = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let Some(session_id) = grants.revoke_returning_session(grant_id)? else {
             return Ok(None);
         };
@@ -320,265 +315,6 @@ pub(crate) fn host_access_active(
     }
 }
 
-pub(crate) fn authorize_rpc_input(
-    principal: &AuthenticatedPrincipal,
-    record: &RpcInputRecord,
-    attached_session: SessionId,
-    grants: &SessionGrantStore,
-) -> Result<RpcAccess> {
-    if matches!(principal, AuthenticatedPrincipal::Owner) {
-        return Ok(RpcAccess::Allowed);
-    }
-    if matches!(
-        record,
-        RpcInputRecord::Command(
-            RpcCommand::ExportHtml { .. }
-                | RpcCommand::Checkpoint { .. }
-                | RpcCommand::EnableTerminalTools { .. }
-                | RpcCommand::RegisterLocalPlugin { .. }
-                | RpcCommand::UnregisterLocalPlugin { .. }
-        )
-    ) {
-        // The first two can write files on the Core host, and the last gives
-        // a session the host's own desktop and saved history, as a terminal
-        // on the host does. Only the owner may use them. Still disconnect
-        // paired devices and grants on revocation.
-        return match principal {
-            AuthenticatedPrincipal::Owner => unreachable!(),
-            AuthenticatedPrincipal::Paired(device_id) => {
-                Ok(if grants.lan_device_active(device_id)? {
-                    RpcAccess::Forbidden
-                } else {
-                    RpcAccess::Revoked
-                })
-            }
-            AuthenticatedPrincipal::Grant { .. } => {
-                if active_grant_for_connection(principal, attached_session, grants)?.is_some() {
-                    Ok(RpcAccess::Forbidden)
-                } else {
-                    Ok(RpcAccess::Revoked)
-                }
-            }
-        };
-    }
-    if let AuthenticatedPrincipal::Paired(device_id) = principal {
-        return Ok(if grants.lan_device_active(device_id)? {
-            RpcAccess::Allowed
-        } else {
-            RpcAccess::Revoked
-        });
-    }
-
-    // Re-read the grant at every inbound RPC boundary. Work already accepted
-    // by the session queue may finish, but a revocation prevents the next RPC.
-    let Some(current_grant) = active_grant_for_connection(principal, attached_session, grants)?
-    else {
-        return Ok(RpcAccess::Revoked);
-    };
-
-    let RpcInputRecord::Command(command) = record else {
-        return Ok(match current_grant.permission {
-            SessionGrantPermission::View => RpcAccess::Forbidden,
-            SessionGrantPermission::Message => match record {
-                RpcInputRecord::InteractionResponse(message)
-                    if matches!(
-                        message.response,
-                        crate::protocol::InteractionResponse::Answer(_)
-                            | crate::protocol::InteractionResponse::Answers(_)
-                    ) =>
-                {
-                    RpcAccess::Allowed
-                }
-                _ => RpcAccess::Forbidden,
-            },
-            SessionGrantPermission::Full => RpcAccess::Allowed,
-        });
-    };
-
-    if matches!(
-        command,
-        RpcCommand::ExportHtml { .. }
-            | RpcCommand::RegisterLocalPlugin { .. }
-            | RpcCommand::UnregisterLocalPlugin { .. }
-            | RpcCommand::GetTeam { .. }
-            | RpcCommand::JoinTeam { .. }
-            | RpcCommand::LeaveTeam { .. }
-            | RpcCommand::GetTeamSession { .. }
-            | RpcCommand::GetSubagents { .. }
-            | RpcCommand::SendTeamMessage { .. }
-            | RpcCommand::NewSession { .. }
-            | RpcCommand::Fork { .. }
-            | RpcCommand::Clone { .. }
-            | RpcCommand::SwitchSession { .. }
-            | RpcCommand::SetPermissionPreset { .. }
-            | RpcCommand::SetPermissions { .. }
-            // The owner's preferences and account quota, which only the owner's own clients reach.
-            | RpcCommand::SetSubagentRoleModel { .. }
-            | RpcCommand::SetTransport { .. }
-            | RpcCommand::SetInstallTelemetry { .. }
-            | RpcCommand::SetCompactionTrigger { .. }
-            | RpcCommand::GetPlanQuota { .. }
-            | RpcCommand::EnableAutomaticTitle { .. }
-            | RpcCommand::SetImageAutoResize {
-                save_default: true,
-                ..
-            }
-            | RpcCommand::SetScopedModels {
-                save_default: true,
-                ..
-            }
-    ) {
-        return Ok(RpcAccess::Forbidden);
-    }
-
-    Ok(match current_grant.permission {
-        SessionGrantPermission::Full => RpcAccess::Allowed,
-        SessionGrantPermission::Message => match command {
-            RpcCommand::GetState { .. }
-            | RpcCommand::GetMessages { .. }
-            | RpcCommand::GetForkMessages { .. }
-            | RpcCommand::GetEntries { .. }
-            | RpcCommand::GetTree { .. }
-            | RpcCommand::GetLastAssistantText { .. }
-            | RpcCommand::GetSessionStats { .. }
-            | RpcCommand::GetCommands { .. }
-            | RpcCommand::GetSubagents { .. }
-            | RpcCommand::Prompt { .. }
-            | RpcCommand::Steer { .. }
-            | RpcCommand::FollowUp { .. } => RpcAccess::Allowed,
-            RpcCommand::ReplyInteraction {
-                response:
-                    crate::protocol::InteractionResponse::Answer(_)
-                    | crate::protocol::InteractionResponse::Answers(_),
-                ..
-            } => RpcAccess::Allowed,
-            _ => RpcAccess::Forbidden,
-        },
-        SessionGrantPermission::View => match command {
-            RpcCommand::GetState { .. }
-            | RpcCommand::GetMessages { .. }
-            | RpcCommand::GetForkMessages { .. }
-            | RpcCommand::GetEntries { .. }
-            | RpcCommand::GetTree { .. }
-            | RpcCommand::GetHtmlPreview { .. }
-            | RpcCommand::GetLastAssistantText { .. }
-            | RpcCommand::GetSessionStats { .. }
-            | RpcCommand::GetCommands { .. }
-            | RpcCommand::GetSubagents { .. } => RpcAccess::Allowed,
-            RpcCommand::Prompt { .. }
-            | RpcCommand::Steer { .. }
-            | RpcCommand::FollowUp { .. }
-            | RpcCommand::Abort { .. }
-            | RpcCommand::ClearQueue { .. }
-            | RpcCommand::SetSteeringMode { .. }
-            | RpcCommand::SetFollowUpMode { .. }
-            | RpcCommand::SetThinkingLevel { .. }
-            | RpcCommand::SetModel { .. }
-            | RpcCommand::CycleModel { .. }
-            | RpcCommand::GetAvailableModels { .. }
-            | RpcCommand::GetScopedModels { .. }
-            | RpcCommand::SetScopedModels { .. }
-            | RpcCommand::GetAvailableThinkingLevels { .. }
-            | RpcCommand::CycleThinkingLevel { .. }
-            | RpcCommand::SetAutoCompaction { .. }
-            | RpcCommand::SetAutoRetry { .. }
-            | RpcCommand::SetImageAutoResize { .. }
-            | RpcCommand::SetSubagentRoleModel { .. }
-            | RpcCommand::SetTransport { .. }
-            | RpcCommand::SetInstallTelemetry { .. }
-            | RpcCommand::SetCompactionTrigger { .. }
-            | RpcCommand::GetPlanQuota { .. }
-            | RpcCommand::EnableAutomaticTitle { .. }
-            | RpcCommand::AbortRetry { .. }
-            | RpcCommand::ReplyInteraction { .. }
-            | RpcCommand::Bash { .. }
-            | RpcCommand::AbortBash { .. }
-            | RpcCommand::ExportHtml { .. }
-            | RpcCommand::SetSessionName { .. }
-            | RpcCommand::SetEntryLabel { .. }
-            | RpcCommand::NavigateTree { .. }
-            | RpcCommand::GetTeam { .. }
-            | RpcCommand::JoinTeam { .. }
-            | RpcCommand::LeaveTeam { .. }
-            | RpcCommand::GetTeamSession { .. }
-            | RpcCommand::GetWorkflows { .. }
-            | RpcCommand::StopWorkflow { .. }
-            | RpcCommand::GetProcesses { .. }
-            | RpcCommand::StopProcess { .. }
-            | RpcCommand::SendTeamMessage { .. }
-            | RpcCommand::SendSubagentMessage { .. }
-            | RpcCommand::StopSubagent { .. }
-            // Like the run snapshots it follows, a run's history needs write
-            // access.
-            | RpcCommand::GetSubagentHistory { .. }
-            | RpcCommand::ReloadWorkspaceResources { .. }
-            | RpcCommand::SetGoal { .. }
-            | RpcCommand::SetPlan { .. }
-            | RpcCommand::SetPermissionPreset { .. }
-            | RpcCommand::SetPermissions { .. }
-            | RpcCommand::Compact { .. }
-            | RpcCommand::NewSession { .. }
-            | RpcCommand::Fork { .. }
-            | RpcCommand::Clone { .. }
-            | RpcCommand::SwitchSession { .. }
-            // Owner-only above; listed here so the grant arms stay exhaustive.
-            | RpcCommand::Checkpoint { .. }
-            | RpcCommand::EnableTerminalTools { .. }
-            | RpcCommand::RegisterLocalPlugin { .. }
-            | RpcCommand::UnregisterLocalPlugin { .. } => RpcAccess::Forbidden,
-        },
-    })
-}
-
-pub(crate) fn active_grant_for_connection(
-    principal: &AuthenticatedPrincipal,
-    attached_session: SessionId,
-    grants: &SessionGrantStore,
-) -> Result<Option<SessionGrant>> {
-    let AuthenticatedPrincipal::Grant {
-        grant: handshake_grant,
-        bearer_token,
-    } = principal
-    else {
-        return Ok(None);
-    };
-
-    let Some(current_grant) = grants.lookup_token(bearer_token)? else {
-        return Ok(None);
-    };
-    if current_grant.id != handshake_grant.id
-        || current_grant.session_id != handshake_grant.session_id
-        || current_grant.permission != handshake_grant.permission
-        || current_grant.session_id != attached_session
-    {
-        return Ok(None);
-    }
-    Ok(Some(current_grant))
-}
-
-pub(crate) fn grant_recheck_delay(principal: &AuthenticatedPrincipal) -> std::time::Duration {
-    let AuthenticatedPrincipal::Grant { grant, .. } = principal else {
-        return std::time::Duration::from_secs(1);
-    };
-    let Some(expires_at_ms) = grant.expires_at_ms else {
-        return std::time::Duration::from_secs(1);
-    };
-    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
-        return std::time::Duration::from_secs(1);
-    };
-    let Ok(now_ms) = u64::try_from(now.as_millis()) else {
-        return std::time::Duration::from_secs(1);
-    };
-    if expires_at_ms <= now_ms {
-        return std::time::Duration::ZERO;
-    }
-
-    // Recheck at the expiry boundary when it is nearby; otherwise the regular
-    // one-second check is already the earliest useful wakeup.
-    let remaining_ms = expires_at_ms.saturating_sub(now_ms);
-    std::time::Duration::from_millis(remaining_ms.min(1_000))
-}
-
 pub(crate) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     // Hash both sides to fixed 32-byte digests before comparing so differing
     // lengths cannot return early and leak the secret's length via timing.
@@ -592,13 +328,6 @@ pub(crate) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
         });
     let length_diff = left.len() ^ right.len();
     (usize::from(std::hint::black_box(digest_diff)) | std::hint::black_box(length_diff)) == 0
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RpcAccess {
-    Allowed,
-    Forbidden,
-    Revoked,
 }
 
 #[cfg(test)]

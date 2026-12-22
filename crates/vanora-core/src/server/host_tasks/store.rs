@@ -17,7 +17,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use crate::runtime::storage::state;
 use crate::server::sync::{CoreDatabase, mutex_lock};
 
-use super::DirectoryIdentity;
+use crate::service::task_directory::DirectoryIdentity;
 
 const TASK_RECORDS: &str = "
 CREATE TEMP VIEW task_records AS

@@ -30,7 +30,8 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 | `crates/vanora/src/cli` | CLI front end: argument parsing, headless modes, and process entry |
 | `crates/vanora-tui/src` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
 | `crates/teahouse` | Teahouse: reusable terminal runtime, streamed transcript, and widgets |
-| `crates/vanora-core/src/server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
+| `crates/vanora-core/src/service` | Session Service: session workers, event journal, approvals, grants; no transport types |
+| `crates/vanora-core/src/server` | Server mode: HTTP/WebSocket API and admission in front of the Session Service, durable runs |
 | `crates/vanora-core/src/remote` | Host discovery, pairing, bidirectional sessions, and task delegation |
 | `crates/vanora-core/src/protocol` | Shared command and durable-run types |
 | `crates/vanora-core/src/browser_use` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |

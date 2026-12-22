@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::server::{
+use crate::service::{
     active_bash, active_run::ActiveRun, compaction_activity::CompactionUpdate,
     rpc_ledger::SessionRuntimeStore, session_worker::session_is_busy, sync::mutex_lock,
 };
@@ -194,7 +194,7 @@ struct EventJournal {
     permission: Option<crate::protocol::PermissionSettings>,
 }
 
-pub(in crate::server) enum ActivityUpdate<'a> {
+pub(in crate::service) enum ActivityUpdate<'a> {
     Unchanged,
     PromptEvent(&'a AgentEvent),
     PromptSettled(SessionRunSummary),
@@ -288,7 +288,7 @@ impl SessionEventHub {
         });
     }
 
-    pub(in crate::server) fn publish_with_activity(
+    pub(in crate::service) fn publish_with_activity(
         &self,
         record: RpcOutputRecord,
         update: ActivityUpdate<'_>,
@@ -420,7 +420,7 @@ impl SessionEventHub {
     ) -> Result<()> {
         if let Some(persistence) = self.persistence.clone() {
             let persisted_run_id = run_id.to_owned();
-            crate::server::store_thread::run(move || {
+            crate::service::store_thread::run(move || {
                 persistence
                     .store
                     .begin_session_run(persistence.session_id, &persisted_run_id)
@@ -444,7 +444,7 @@ impl SessionEventHub {
         let persisted = match self.persistence.clone() {
             Some(persistence) => {
                 let (run_id, outcome) = (summary.run_id.clone(), summary.outcome);
-                crate::server::store_thread::run(move || {
+                crate::service::store_thread::run(move || {
                     persistence
                         .store
                         .complete_session_run(persistence.session_id, &run_id, outcome)

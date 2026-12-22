@@ -7,17 +7,17 @@ use sha2::Sha256;
 use std::{collections::HashMap, sync::Arc, sync::Mutex, time::Instant};
 use tokio::{sync::oneshot, sync::watch};
 
-use crate::server::rpc_request_store::{
+use crate::service::rpc_request_store::{
     ExistingRequestState, PersistentClaim, RPC_REQUEST_LEDGER_CAPACITY, RPC_REQUEST_LEDGER_TTL,
     RpcRequestStore,
 };
-use crate::server::sessions::{
+use crate::service::sessions::{
     HostCoordinationTicket, SessionHandle, WorkerReply, WorkerRequestAuth,
     enqueue_owned_worker_request, enqueue_worker_request,
 };
-use crate::server::sync::mutex_lock;
+use crate::service::sync::mutex_lock;
 
-use crate::server::sessions::receive_worker_reply;
+use crate::service::sessions::receive_worker_reply;
 
 use sha2::Digest;
 
@@ -33,7 +33,7 @@ pub(crate) struct RpcRequestLedger {
 #[derive(Clone)]
 pub(crate) struct SessionRuntimeStore {
     pub(crate) session_id: SessionId,
-    pub(super) store: Arc<RpcRequestStore>,
+    pub(crate) store: Arc<RpcRequestStore>,
 }
 
 #[derive(Default)]
@@ -95,7 +95,7 @@ impl RpcRequestLedger {
             return Ok(RpcRequestClaim::New);
         };
         let persisted_request_id = request_id.to_owned();
-        let persisted = crate::server::store_thread::run(move || {
+        let persisted = crate::service::store_thread::run(move || {
             persistent
                 .store
                 .claim(persistent.session_id, &persisted_request_id, fingerprint)
@@ -226,7 +226,7 @@ impl RpcRequestLedger {
         let result = match self.persistent.clone() {
             Some(persistent) => {
                 let persisted_request_id = request_id.to_owned();
-                let persisted = crate::server::store_thread::run(move || {
+                let persisted = crate::service::store_thread::run(move || {
                     persistent
                         .store
                         .complete(persistent.session_id, &persisted_request_id)

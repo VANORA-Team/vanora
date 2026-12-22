@@ -23,9 +23,9 @@ use ring::{
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time::Instant};
 
-use crate::{
-    remote::lan_discovery::fill_random,
-    runtime::{TaskCompletionOutcome, TaskCompletionSummary},
+use crate::remote::lan_discovery::fill_random;
+pub use crate::service::task_reports::{
+    InputRequestKind, InputRequestReport, TaskCompletionReport, TaskReport, TaskReportSink,
 };
 
 /// Reports wait at most this long and this many deep for Relay to take them.
@@ -38,72 +38,6 @@ const SEAL_CONTEXT: &str = "vanora-task-notification-v1";
 
 /// Reads the signed-in account's device key, if any.
 pub type AccountKeySource = fn() -> Option<[u8; 32]>;
-
-/// One settled run, described for the account's other devices.
-#[derive(Clone, Debug)]
-pub struct TaskCompletionReport {
-    pub session_id: String,
-    pub run_id: String,
-    pub outcome: TaskCompletionOutcome,
-    pub summary: TaskCompletionSummary,
-    pub session_name: Option<String>,
-}
-
-/// What a waiting session needs from the user.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InputRequestKind {
-    /// The model asked a question with `ask`.
-    Question,
-    /// A tool call waits for permission.
-    Approval,
-    /// The agent asks for access that only the owner may grant, such as
-    /// extra sandbox resources.
-    Authorization,
-    /// A plan waits for approval.
-    Plan,
-}
-
-impl InputRequestKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Question => "question",
-            Self::Approval => "approval",
-            Self::Authorization => "authorization",
-            Self::Plan => "plan",
-        }
-    }
-}
-
-/// A session that waits for the user, described for the account's other devices.
-#[derive(Clone, Debug)]
-pub struct InputRequestReport {
-    pub session_id: String,
-    /// The interaction ID that `interaction_request` carries.
-    pub interaction_id: u64,
-    pub kind: InputRequestKind,
-    /// The question, the tool and its command, or the start of the plan.
-    pub request: Option<String>,
-    pub session_name: Option<String>,
-}
-
-/// An event reported to the account's other devices.
-#[derive(Clone, Debug)]
-pub enum TaskReport {
-    Completed(TaskCompletionReport),
-    InputRequired(InputRequestReport),
-}
-
-impl From<TaskCompletionReport> for TaskReport {
-    fn from(report: TaskCompletionReport) -> Self {
-        Self::Completed(report)
-    }
-}
-
-impl From<InputRequestReport> for TaskReport {
-    fn from(report: InputRequestReport) -> Self {
-        Self::InputRequired(report)
-    }
-}
 
 impl TaskReport {
     fn session_id(&self) -> &str {
@@ -273,6 +207,12 @@ impl TaskReports {
             command["sealed"] = Value::String(sealed);
         }
         command
+    }
+}
+
+impl TaskReportSink for TaskReports {
+    fn submit(&self, report: TaskReport) {
+        TaskReports::submit(self, report);
     }
 }
 

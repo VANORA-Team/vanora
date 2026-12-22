@@ -30,13 +30,14 @@ use crate::runtime::{
     ThinkingSelection, parse_image_contents, pi_events::PiJsonEventMapper,
 };
 
-use crate::server::compaction_activity::CompactionEvents;
-use crate::server::sessions::{
+use crate::service::compaction_activity::CompactionEvents;
+use crate::service::sessions::{
     AbortResponses, ActivityUpdate, HostCoordinationTicket, PendingInteractionRouter,
     PendingInteractions, SESSION_WORKER_IDLE_CHECK, SessionEventHub, SessionWorkerRetirement,
     WorkerRequest, WorkerRequestAuth, WorkerRpcRequest,
 };
-use crate::server::sync::{mutex_lock, read_lock};
+use crate::service::sync::{mutex_lock, read_lock};
+use crate::service::task_reports::{TaskCompletionReport, TaskReporter};
 
 use anyhow::Context;
 
@@ -420,14 +421,14 @@ pub(crate) struct SessionWorkerOptions {
     pub(crate) retirement: Option<SessionWorkerRetirement>,
     pub(crate) model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
     pub(crate) host_coordination: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) task_reports: Arc<crate::remote::relay::TaskReports>,
+    pub(crate) task_reports: Arc<TaskReporter>,
     /// Whether clients answer the session's approvals and questions. A
     /// session without an interactive frontend, such as a `vanora -p` run
     /// whose input is not a terminal, fails them closed: the model receives
     /// a tool error instead of waiting for an answer nobody can give.
     pub(crate) interactive: bool,
     /// Whether a client follows runs the session starts by itself, as for a
-    /// finished background process; see [`crate::server::SessionFrontend`].
+    /// finished background process; see [`crate::service::SessionFrontend`].
     pub(crate) background_input: bool,
     /// Whether the session's clients can review sandbox escalations.
     pub(crate) sandbox_review: bool,
@@ -1854,7 +1855,7 @@ struct RunSessionParams<'a> {
     shutdown: &'a mut watch::Receiver<bool>,
     operation_gate: &'a Arc<Semaphore>,
     model_snapshot: &'a RpcModelSnapshot,
-    task_reports: &'a crate::remote::relay::TaskReports,
+    task_reports: &'a TaskReporter,
     /// Direct bash beside the run, for a session that runs it so.
     detached_bash: Option<DetachedBash>,
 }
@@ -2237,7 +2238,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<AfterRun> {
 /// turned task completion notifications off.
 #[allow(clippy::too_many_arguments)]
 fn report_settled_run(
-    task_reports: &crate::remote::relay::TaskReports,
+    task_reports: &TaskReporter,
     agent: &AgentSession,
     session_name: &SessionNameHandle,
     run_id: &str,
@@ -2264,7 +2265,7 @@ fn report_settled_run(
         SessionRunOutcome::Aborted => TaskCompletionOutcome::Aborted,
         SessionRunOutcome::Failed | SessionRunOutcome::Interrupted => TaskCompletionOutcome::Failed,
     };
-    task_reports.submit(crate::remote::relay::TaskCompletionReport {
+    task_reports.submit(TaskCompletionReport {
         session_id: session_name.session_id().to_string(),
         run_id: run_id.to_owned(),
         outcome,
@@ -2830,10 +2831,10 @@ mod permission_preset_tests {
         ApprovalPolicy, GranularApprovalPolicy, PermissionPreset, PermissionSettings, SandboxMode,
     };
 
-    fn test_manager(directory: &std::path::Path) -> crate::server::SessionManager {
-        crate::server::SessionManager::new(
+    fn test_manager(directory: &std::path::Path) -> crate::service::SessionManager {
+        crate::service::SessionManager::new(
             crate::runtime::SessionStore::project(directory),
-            crate::server::sessions::test_config::test_config(
+            crate::service::sessions::test_config::test_config(
                 directory,
                 "gpt-4o-mini",
                 ThinkingSelection::Unspecified,
@@ -2856,7 +2857,7 @@ mod permission_preset_tests {
     }
 
     async fn apply_permissions(
-        session: &crate::server::SessionHandle,
+        session: &crate::service::SessionHandle,
         id: &str,
         preset: Option<PermissionPreset>,
         sandbox_mode: Option<SandboxMode>,
@@ -2893,7 +2894,7 @@ mod permission_preset_tests {
     }
 
     async fn snapshot_permissions(
-        session: &crate::server::SessionHandle,
+        session: &crate::service::SessionHandle,
     ) -> (Option<PermissionPreset>, Option<PermissionSettings>) {
         let snapshot = session.snapshot().await.expect("session snapshot");
         (snapshot.state.permission_preset, snapshot.state.permission)
@@ -3172,7 +3173,7 @@ mod permission_preset_tests {
     #[tokio::test]
     async fn live_set_permissions_rpc_updates_only_the_target_session() {
         let directory = tempfile::tempdir().expect("test directory");
-        let config = crate::server::sessions::test_config::test_config(
+        let config = crate::service::sessions::test_config::test_config(
             directory.path(),
             "gpt-4o-mini",
             ThinkingSelection::Unspecified,
@@ -3266,7 +3267,7 @@ mod permission_preset_tests {
                 crate::protocol::parse_input_record(record.as_bytes()).is_err(),
                 "stdio accepted invalid set_permissions record: {record}"
             );
-            let response = crate::server::remote::parse_websocket_input(record)
+            let response = crate::protocol::commands::parse_websocket_input(record)
                 .expect_err("websocket must reject invalid set_permissions record");
             assert!(!response.success, "{record}: {response:?}");
             assert_eq!(response.command, "parse", "{record}");

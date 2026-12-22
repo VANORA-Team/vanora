@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::runtime::{SessionId, storage::state};
-use crate::server::sync::CoreDatabase;
+use crate::service::sync::CoreDatabase;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -126,7 +126,7 @@ impl SessionGrantStore {
         Self::open_in(CoreDatabase::acquire(path.as_ref())?)
     }
 
-    pub(super) fn open_in(core: CoreDatabase) -> Result<Self> {
+    pub(crate) fn open_in(core: CoreDatabase) -> Result<Self> {
         let connection = state::open(core.path())?;
         Ok(Self {
             connection: Mutex::new(connection),

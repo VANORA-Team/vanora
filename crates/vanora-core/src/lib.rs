@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod remote;
 pub mod runtime;
 pub mod server;
+pub(crate) mod service;
 pub mod wasm_host;
 
 /// Managed-browser backend under its historical module name.

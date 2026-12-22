@@ -1,21 +1,17 @@
-//! Long-lived, transport-independent session workers for Vanora server mode.
+//! The Core's network and local API: HTTP and WebSocket routes, admission and
+//! pairing in front of the Session Service.
 //!
-//! A worker owns exactly one [`crate::runtime::AgentSession`]. Requests for that
-//! session are serialized through its command queue, while runtime events are
-//! broadcast to all connected peers. Network transports authenticate peers
-//! and enforce session grants before calling [`SessionHandle::request`].
+//! Handlers authenticate a peer and enforce its session grants, then call
+//! `crate::service`, which owns sessions, workers and their events. They keep
+//! only what depends on the transport.
 
 mod access;
-mod active_bash;
-mod active_run;
 mod admin;
 mod browser;
 mod capabilities;
 mod commands;
-mod compaction_activity;
 mod diagnostics;
 mod durable;
-mod grants;
 mod host_capacity;
 mod host_tasks;
 mod http;
@@ -23,26 +19,22 @@ mod im_config;
 pub mod ipc;
 mod local_plugin;
 mod pairing;
-mod participants;
 mod plugins_http;
 mod provider_auth;
 mod remote;
-mod rpc_ledger;
-mod rpc_request_store;
 mod session_export;
 mod session_history;
 mod session_list;
 mod session_requests;
 mod session_search;
-mod session_worker;
-mod sessions;
 mod settings;
-mod side_questions;
-mod store_thread;
 mod subagents;
-mod sync;
 mod workspace;
 
+pub use crate::service::{
+    ForkSessionError, SessionFrontend, SessionHandle, SessionLaunch, SessionLauncher,
+    SessionManager, SessionSubscription, SessionSupervisor,
+};
 pub use durable::{
     AGENT_TASK_KIND, DurableManager, DurableSubmission, DurableTaskKind, WAIT_FOR_SIGNAL_TASK_KIND,
 };
@@ -51,14 +43,17 @@ pub use http::{
     ServeOptions, ShutdownTrigger, TlsConfig, serve, serve_inner, serve_lan, serve_tls,
     serve_tls_without_durable, serve_without_durable, validate_owner_token,
 };
-pub use sessions::{
-    ForkSessionError, SessionFrontend, SessionHandle, SessionLaunch, SessionLauncher,
-    SessionManager, SessionSubscription, SessionSupervisor,
-};
 
 /// Stable name for the service that owns session lifecycle, worker access,
 /// command submission, event subscriptions, replay, and resync.
-pub use sessions::SessionManager as SessionService;
+pub use crate::service::SessionManager as SessionService;
+
+/// The Session Service modules the handlers here build on, under the paths
+/// they had before the service was separated from the server.
+pub(crate) use crate::service::{
+    grants, participants, rpc_ledger, rpc_request_store, session_worker, sessions, side_questions,
+    store_thread, sync,
+};
 
 /// Names that sibling modules refer to through `crate::server::`. Re-exporting
 /// them here keeps those paths working after the implementation was split
@@ -69,7 +64,7 @@ pub(crate) use http::{
     fork_session_http_error, forked_session_response, read_http_session_snapshot,
     read_saved_http_session, saved_session_access_error, session_http_error_response,
 };
-pub(crate) use sessions::{EVENT_JOURNAL_MAX_RECORD_BYTES, SessionAccessError, select_fork_target};
+pub(crate) use sessions::{SessionAccessError, select_fork_target};
 
 #[cfg(test)]
 mod tests {
@@ -80,11 +75,11 @@ mod tests {
     use serde_json::json;
     use tokio::sync::{mpsc, watch};
 
+    use crate::protocol::commands::parse_websocket_input;
     use crate::runtime::session_rpc::SessionHistoryFormat;
     use crate::server::http::{SESSION_ERROR_CODE_HEADER, session_access_error_response};
     use crate::server::remote::{
-        SocketOutput, WEBSOCKET_IDLE_TIMEOUT, WEBSOCKET_PING_AFTER, parse_websocket_input,
-        wait_for_websocket_idle,
+        SocketOutput, WEBSOCKET_IDLE_TIMEOUT, WEBSOCKET_PING_AFTER, wait_for_websocket_idle,
     };
     use crate::server::session_worker::compact_result_value;
     use crate::server::sessions::SessionAccessError;

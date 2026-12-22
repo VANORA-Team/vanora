@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use futures_util::future::BoxFuture;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -20,8 +21,14 @@ use crate::protocol::{
 };
 use crate::runtime::CancellationToken;
 use crate::runtime::pi_events::pi_usage;
-use crate::server::SessionHandle;
-use crate::server::remote::SocketOutput;
+use crate::service::SessionHandle;
+
+/// Where one connection's answers go.
+pub(crate) trait SideQuestionOutput: Clone + Send + Sync + 'static {
+    /// Queue `record` for the connection that asked. Resolves to false once
+    /// that connection is closed.
+    fn send(&self, record: RpcOutputRecord) -> BoxFuture<'_, bool>;
+}
 
 /// The side questions one connection has open.
 #[derive(Default)]
@@ -54,7 +61,7 @@ impl ConnectionSideQuestions {
         &mut self,
         request: SideQuestionControlRequest,
         session: &SessionHandle,
-        outbound: &mpsc::Sender<SocketOutput>,
+        outbound: &impl SideQuestionOutput,
     ) -> bool {
         let id = request.id().map(str::to_owned);
         let command = request.command_name();
@@ -111,10 +118,7 @@ impl ConnectionSideQuestions {
                 }
             }
         };
-        outbound
-            .send(SocketOutput::Record(RpcOutputRecord::Response(response)))
-            .await
-            .is_ok()
+        outbound.send(RpcOutputRecord::Response(response)).await
     }
 
     /// Start answering `question` and return its ID. The answer streams to
@@ -124,7 +128,7 @@ impl ConnectionSideQuestions {
         question: String,
         question_id: Option<String>,
         session: &SessionHandle,
-        outbound: &mpsc::Sender<SocketOutput>,
+        outbound: &impl SideQuestionOutput,
     ) -> anyhow::Result<String> {
         let question = question.trim().to_owned();
         anyhow::ensure!(!question.is_empty(), "a side question needs a question");
@@ -148,7 +152,7 @@ impl ConnectionSideQuestions {
         let forward = outbound.clone();
         tokio::spawn(async move {
             while let Some(record) = queued.recv().await {
-                if forward.send(SocketOutput::Record(record)).await.is_err() {
+                if !forward.send(record).await {
                     break;
                 }
             }

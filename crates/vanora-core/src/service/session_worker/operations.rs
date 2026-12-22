@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use uuid::Uuid;
 
-use crate::server::{
+use crate::service::{
     active_bash,
     compaction_activity::CompactionEvents,
     sessions::{

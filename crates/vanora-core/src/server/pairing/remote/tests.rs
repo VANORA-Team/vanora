@@ -125,7 +125,7 @@ impl Core {
             [],
             &database,
             certificate,
-            state.sessions.supervisor.task_reports(),
+            Arc::new(relay::TaskReports::default()),
         )?);
         discovery.refresh_account(Some("alice".into()), Some(KEY));
         state.lan_pairing = Some(discovery);
