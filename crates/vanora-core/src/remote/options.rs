@@ -7,30 +7,8 @@ use std::{
 };
 
 use crate::protocol::lan::is_direct_ip;
+pub use crate::protocol::remote::{Listen, RemoteOptions};
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-
-/// Preferences shared by the remote menu and the Core launcher.
-#[derive(Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RemoteOptions {
-    pub relay_url: Option<String>,
-    pub hostname: Option<String>,
-    #[serde(default)]
-    pub relay_auto_approve_same_account: bool,
-    pub listen: Option<Listen>,
-}
-
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum Listen {
-    Interface {
-        interface: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-        port: u16,
-    },
-    Address(SocketAddr),
-}
 
 impl Listen {
     pub fn port(&self) -> u16 {

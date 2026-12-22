@@ -11,7 +11,9 @@
 
 pub(crate) mod cache;
 pub mod durable;
+pub(crate) mod lock;
 pub mod migration;
+pub(crate) mod schema;
 pub(crate) mod state;
 pub mod transcript;
 

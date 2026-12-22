@@ -43,7 +43,6 @@ use crate::server::{
     session_http_error_response,
     sync::mutex_lock,
 };
-pub(super) use store::SCHEMA;
 use store::{Reservation, SessionLink, Store, now_ms};
 
 const MAX_CONCURRENT_TASKS: usize = 2;

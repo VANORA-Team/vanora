@@ -25,24 +25,6 @@ SELECT *, (submitted_by = 'owner' OR submitted_by GLOB 'device:?*') AS supported
 FROM main.host_tasks;
 ";
 
-pub(in crate::server) const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS host_tasks (
-    id TEXT PRIMARY KEY,
-    fingerprint BLOB NOT NULL,
-    submitted_by TEXT NOT NULL,
-    status TEXT NOT NULL,
-    workspace TEXT NOT NULL,
-    session_id TEXT UNIQUE,
-    updated_at_ms INTEGER NOT NULL,
-    record TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS host_tasks_by_workspace ON host_tasks(workspace, updated_at_ms DESC);
-CREATE TABLE IF NOT EXISTS host_task_directory_identities (
-    task_id TEXT PRIMARY KEY REFERENCES host_tasks(id),
-    identity TEXT NOT NULL
-);
-";
-
 pub(super) struct Store {
     connection: Mutex<Connection>,
     _core: CoreDatabase,

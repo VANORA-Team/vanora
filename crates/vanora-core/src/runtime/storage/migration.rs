@@ -13,10 +13,8 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
+use super::{cache, lock::DatabaseLock, state};
 use crate::runtime::{SessionId, SessionStore, daemon, settings, team, workflow};
-use crate::server::DatabaseLock;
-
-use super::{cache, state};
 
 const LEGACY_DATABASES: &[&str] = &["grants.sqlite", "host-tasks.sqlite", "rpc-requests.sqlite"];
 const LEGACY_PAIRING_TABLES: &[&str] = &[
@@ -314,7 +312,7 @@ fn import_state(directory: &Path, retiring: &mut Vec<PathBuf>) -> Result<()> {
         retiring.extend([hosts, directory.join("paired-hosts.lock")]);
     }
     let relay = directory.join("grants.relay-identity.json");
-    if let Some(identity) = contents::<crate::remote::relay::RelayHostIdentity>(&relay)? {
+    if let Some(identity) = contents::<state::StoredRelayIdentity>(&relay)? {
         let payload = serde_json::to_string(&identity)?;
         transaction.execute(
             "INSERT INTO relay_identity VALUES (1, ?1) ON CONFLICT(id) DO NOTHING",
@@ -769,7 +767,7 @@ fn import_remote_settings(directory: &Path, retiring: &mut Vec<PathBuf>) -> Resu
                 merged.insert(key, value);
             }
             let merged = Value::Object(merged);
-            serde_json::from_value::<crate::remote::RemoteOptions>(merged.clone())?;
+            serde_json::from_value::<crate::protocol::remote::RemoteOptions>(merged.clone())?;
             *current = Some(merged);
             Ok(())
         })?;

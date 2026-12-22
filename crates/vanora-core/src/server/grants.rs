@@ -20,27 +20,6 @@ use uuid::Uuid;
 
 const BEARER_TOKEN_PREFIX: &str = "vgr_";
 
-pub(super) const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS session_grants (
-    grant_id TEXT PRIMARY KEY NOT NULL,
-    session_id TEXT NOT NULL,
-    permission TEXT NOT NULL CHECK (permission IN ('view', 'message', 'full')),
-    token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    revoked_at_ms INTEGER CHECK (revoked_at_ms IS NULL OR revoked_at_ms >= 0),
-    expires_at_ms INTEGER CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0),
-    participant_name TEXT
-);
-CREATE INDEX IF NOT EXISTS session_grants_by_active_session
-    ON session_grants(session_id, created_at_ms, grant_id)
-    WHERE revoked_at_ms IS NULL;
-CREATE TABLE IF NOT EXISTS desktop_shared_sessions (session_id TEXT PRIMARY KEY NOT NULL);
-CREATE INDEX IF NOT EXISTS session_grants_by_full_session
-    ON session_grants(session_id) WHERE permission = 'full';
-CREATE INDEX IF NOT EXISTS session_grants_by_collaborator_session
-    ON session_grants(session_id) WHERE permission IN ('message', 'full');
-"#;
-
 /// Stable identifier for a session grant.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]

@@ -38,27 +38,6 @@ pub(crate) const DEVICE_TOKEN_PREFIX: &str = "vlan_";
 /// Minimum interval between expired pairing invitation DELETE writes triggered
 /// by unauthenticated `/v2/lan/pair` requests.
 const EXPIRED_INVITATION_CLEANUP_DEBOUNCE_MS: i64 = 5_000;
-pub(crate) const SCHEMA_SQL: &str = "
-CREATE TABLE IF NOT EXISTS lan_invitation (
-    slot INTEGER PRIMARY KEY CHECK (slot = 1),
-    code_hash BLOB NOT NULL,
-    expires_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS lan_devices (
-    id TEXT PRIMARY KEY NOT NULL,
-    name TEXT NOT NULL,
-    token_hash BLOB NOT NULL UNIQUE
-);
-CREATE TABLE IF NOT EXISTS relay_paired_devices (
-    device_id TEXT PRIMARY KEY NOT NULL,
-    fingerprint TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS relay_paired_devices_by_fingerprint ON relay_paired_devices(fingerprint);
-CREATE TRIGGER IF NOT EXISTS relay_paired_devices_on_revoke AFTER DELETE ON lan_devices
-BEGIN
-    DELETE FROM relay_paired_devices WHERE device_id=OLD.id;
-END;";
-
 pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
     relay::routes(
         router

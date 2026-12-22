@@ -21,54 +21,11 @@ use sha2::{Digest, Sha256};
 pub(super) const RPC_REQUEST_LEDGER_CAPACITY: usize = 1024;
 pub(super) const RPC_REQUEST_LEDGER_TTL: Duration = Duration::from_secs(15 * 60);
 
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS rpc_requests (
-    session_id TEXT NOT NULL,
-    request_key BLOB NOT NULL CHECK (length(request_key) = 32),
-    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
-    state TEXT NOT NULL CHECK (state IN ('in_flight', 'completed', 'unknown')),
-    updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
-    PRIMARY KEY (session_id, request_key)
-);
-CREATE INDEX IF NOT EXISTS rpc_requests_by_session_state_time
-    ON rpc_requests(session_id, state, updated_at_ms);
-CREATE INDEX IF NOT EXISTS rpc_requests_by_state_time
-    ON rpc_requests(state, updated_at_ms);
-"#;
-
 /// Drop settled claims past the replay window. The schema allows only
 /// `in_flight`, `completed`, and `unknown`; naming the settled states lets the
 /// `(state, updated_at_ms)` index serve the range scan.
 const DELETE_EXPIRED_REQUESTS_SQL: &str =
     "DELETE FROM rpc_requests WHERE state IN ('completed', 'unknown') AND updated_at_ms <= ?1";
-
-const SESSION_RUN_SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS session_runs (
-    session_id TEXT NOT NULL PRIMARY KEY,
-    active_run_id TEXT,
-    last_run_id TEXT,
-    last_outcome TEXT CHECK (last_outcome IN ('completed', 'aborted', 'failed', 'interrupted')),
-    CHECK ((last_run_id IS NULL) = (last_outcome IS NULL))
-);
-"#;
-
-const SESSION_ARCHIVE_SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS session_archives (
-    session_id TEXT NOT NULL PRIMARY KEY,
-    archived_at_ms INTEGER NOT NULL CHECK (archived_at_ms >= 0)
-);
-"#;
-
-const SESSION_REQUEST_SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS session_requests (
-    request_key BLOB NOT NULL PRIMARY KEY CHECK (length(request_key) = 32),
-    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
-    session_id TEXT NOT NULL UNIQUE
-);
-CREATE TABLE IF NOT EXISTS session_request_tombstones (
-    session_id TEXT NOT NULL PRIMARY KEY
-);
-"#;
 
 /// One process-owned SQLite database shared by every session worker.
 ///
@@ -585,13 +542,6 @@ fn with_relaxed_sync<T>(
     Ok(value)
 }
 
-pub(super) fn initialize_schema(connection: &Connection) -> rusqlite::Result<()> {
-    connection.execute_batch(SCHEMA_SQL)?;
-    connection.execute_batch(SESSION_RUN_SCHEMA_SQL)?;
-    connection.execute_batch(SESSION_ARCHIVE_SCHEMA_SQL)?;
-    connection.execute_batch(SESSION_REQUEST_SCHEMA_SQL)
-}
-
 fn now_ms() -> Result<i64> {
     let milliseconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -607,6 +557,7 @@ fn request_ttl_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::storage::schema::{RPC_REQUESTS, SESSION_ARCHIVES, SESSION_RUNS};
 
     #[test]
     fn upgrades_version_one_and_preserves_request_claims() {
@@ -617,7 +568,7 @@ mod tests {
         let fingerprint = [42; 32];
         {
             let connection = Connection::open(&path).unwrap();
-            connection.execute_batch(SCHEMA_SQL).unwrap();
+            connection.execute_batch(RPC_REQUESTS).unwrap();
             connection.pragma_update(None, "user_version", 1).unwrap();
             let request_key: [u8; 32] = Sha256::digest(request_id.as_bytes()).into();
             connection
@@ -659,8 +610,8 @@ mod tests {
         let run_id = "finished-run";
         {
             let connection = Connection::open(&path).unwrap();
-            connection.execute_batch(SCHEMA_SQL).unwrap();
-            connection.execute_batch(SESSION_RUN_SCHEMA_SQL).unwrap();
+            connection.execute_batch(RPC_REQUESTS).unwrap();
+            connection.execute_batch(SESSION_RUNS).unwrap();
             connection.pragma_update(None, "user_version", 2).unwrap();
             let request_key: [u8; 32] = Sha256::digest(request_id.as_bytes()).into();
             connection
@@ -718,11 +669,9 @@ mod tests {
         let archived_at = 123;
         {
             let connection = Connection::open(&path).unwrap();
-            connection.execute_batch(SCHEMA_SQL).unwrap();
-            connection.execute_batch(SESSION_RUN_SCHEMA_SQL).unwrap();
-            connection
-                .execute_batch(SESSION_ARCHIVE_SCHEMA_SQL)
-                .unwrap();
+            connection.execute_batch(RPC_REQUESTS).unwrap();
+            connection.execute_batch(SESSION_RUNS).unwrap();
+            connection.execute_batch(SESSION_ARCHIVES).unwrap();
             connection.pragma_update(None, "user_version", 3).unwrap();
             let request_key: [u8; 32] = Sha256::digest(request_id.as_bytes()).into();
             let session_id = session_id.to_string();

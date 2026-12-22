@@ -9,6 +9,14 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+
+use super::schema;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct StoredRelayIdentity {
+    pub(crate) device_seed: [u8; 32],
+}
 
 const VERSION: i64 = 2;
 
@@ -87,10 +95,10 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     match version(&transaction)? {
         0 => {
             transaction.execute_batch(SCHEMA)?;
-            crate::server::initialize_state_schema(&transaction)?;
+            schema::initialize(&transaction)?;
         }
         // Only later v1 databases included the Relay allowlist used by both pairing routes.
-        1 => transaction.execute_batch(crate::server::PAIRING_SCHEMA_SQL)?,
+        1 => transaction.execute_batch(schema::PAIRING)?,
         VERSION => {
             transaction.commit()?;
             return Ok(connection);

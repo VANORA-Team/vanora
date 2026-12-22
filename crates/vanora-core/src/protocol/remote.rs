@@ -6,6 +6,29 @@
 //! upgraded independently.
 
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+
+/// Preferences shared by the remote menu and the Core launcher.
+#[derive(Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RemoteOptions {
+    pub relay_url: Option<String>,
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub relay_auto_approve_same_account: bool,
+    pub listen: Option<Listen>,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Listen {
+    Interface {
+        interface: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        port: u16,
+    },
+    Address(SocketAddr),
+}
 
 /// The WebSocket subprotocol used by Core session streams.
 pub const CORE_WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";

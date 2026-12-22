@@ -101,32 +101,31 @@ pub(crate) fn tunnel_finished(local: SocketAddr, peer: SocketAddr) -> Option<Arc
         .cloned()
 }
 
+use crate::runtime::storage::state::StoredRelayIdentity;
+
 #[derive(Clone, Deserialize, Serialize)]
-pub struct RelayHostIdentity {
-    device_seed: [u8; 32],
-}
+#[serde(transparent)]
+pub struct RelayHostIdentity(StoredRelayIdentity);
 
 impl RelayHostIdentity {
     pub fn generate() -> Result<Self> {
-        Ok(Self {
-            device_seed: random_bytes()?,
-        })
+        Ok(Self::from_seed(random_bytes()?))
     }
 
     pub fn from_seed(device_seed: [u8; 32]) -> Self {
-        Self { device_seed }
+        Self(StoredRelayIdentity { device_seed })
     }
 
     pub(crate) fn seed(&self) -> [u8; 32] {
-        self.device_seed
+        self.0.device_seed
     }
 
     pub(crate) fn host_id(&self) -> Result<String> {
-        Ok(fingerprint(&signing_key(&self.device_seed)?))
+        Ok(fingerprint(&signing_key(&self.0.device_seed)?))
     }
 
     pub(super) fn sign_disabled(&self, headers: &mut HeaderMap) -> Result<()> {
-        let key = signing_key(&self.device_seed)?;
+        let key = signing_key(&self.0.device_seed)?;
         host_proof(headers, &key, &fingerprint(&key), "remote-disabled-v1")
     }
 }
@@ -189,7 +188,7 @@ impl RelayHost {
         certificate: String,
         reports: Arc<TaskReports>,
     ) -> Result<Self> {
-        let endpoint = Endpoint::new(&settings, &identity.device_seed, resolve_account_token)?;
+        let endpoint = Endpoint::new(&settings, &identity.seed(), resolve_account_token)?;
         let metadata = DeviceMetadata { name, certificate };
         Self::start_on(settings, endpoint, metadata, local, allow_device, reports).await
     }
