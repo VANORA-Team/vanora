@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod ansi;
+pub mod api;
 pub mod browser_use;
 pub mod computer_use;
 pub mod im;

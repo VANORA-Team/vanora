@@ -31,11 +31,11 @@ use crate::server::diagnostics::WsQueueMetrics;
 use crate::server::grants::{SessionGrantId, SessionGrantPermission, SessionGrantStore};
 use crate::server::participants::{ParticipantLease, resolve_connection_author};
 use crate::server::sessions::{
-    HostCoordinationTicket, PublishedRecord, PublishedSessionEvent, SessionHandle, SessionManager,
+    HostCoordinationTicket, PublishedRecord, PublishedSessionEvent, SessionHandle,
     SessionSubscription, SharedEvent, WorkerRequestAuth, fork_rpc_response,
     fork_session_error_text,
 };
-use crate::server::{ServerState, SessionHttpError, authenticate};
+use crate::server::{ServerState, SessionHttpError, SessionService, authenticate};
 
 use crate::server::http::attach_http_session;
 use crate::server::rpc_ledger::{enqueue_socket_request, resolve_socket_reply};
@@ -56,7 +56,7 @@ const SUBAGENT_METADATA_BYTES: usize = 256;
 const SUBAGENT_DETAIL_BYTES: usize = 1_024;
 /// What an agent wrote is what its detail view shows, so it keeps more.
 const SUBAGENT_OUTPUT_BYTES: usize = 4_096;
-const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
+const WEBSOCKET_SUBPROTOCOL: &str = crate::protocol::remote::CORE_WEBSOCKET_SUBPROTOCOL;
 pub(crate) const WEBSOCKET_PING_AFTER: Duration = Duration::from_secs(15);
 pub(crate) const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -654,7 +654,7 @@ fn bounded_subagent_runs(
 async fn websocket_connection(
     socket: WebSocket,
     session: SessionHandle,
-    (sessions, host_tasks): (SessionManager, crate::server::host_tasks::HostTasks),
+    (sessions, host_tasks): (SessionService, crate::server::host_tasks::HostTasks),
     grants: Arc<SessionGrantStore>,
     principal: AuthenticatedPrincipal,
     author: crate::protocol::MessageAuthor,
@@ -1223,7 +1223,7 @@ async fn dispatch_requests(
     mut requests: mpsc::Receiver<SocketInput>,
     mut session: SessionHandle,
     outbound: SocketOutbound,
-    sessions: SessionManager,
+    sessions: SessionService,
     host_tasks: crate::server::host_tasks::HostTasks,
     subscription_switches: mpsc::Sender<SubscriptionSwitch>,
     access: SocketDispatchAccess,
@@ -1923,7 +1923,7 @@ mod tests {
                 json!({"type": "user", "payload": "export test"}),
             )
             .unwrap();
-        let sessions = SessionManager::new(
+        let sessions = SessionService::new(
             store,
             crate::server::sessions::test_config::test_config(
                 workspace,

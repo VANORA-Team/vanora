@@ -47,7 +47,7 @@ use super::{
 };
 use crate::remote::{build_websocket_tls_config, lan_discovery::fill_random};
 
-const SUBPROTOCOL: &str = "vanora.relay.v1";
+const SUBPROTOCOL: &str = crate::protocol::remote::RELAY_WEBSOCKET_SUBPROTOCOL;
 const TLS_CHUNK: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

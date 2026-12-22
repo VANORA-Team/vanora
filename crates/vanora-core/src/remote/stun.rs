@@ -62,7 +62,7 @@ fn mapped(frame: &[u8], request: &[u8; 20]) -> Option<SocketAddr> {
 
 pub(crate) async fn discover(v6: bool) -> Result<(std::net::UdpSocket, SocketAddr)> {
     let socket = UdpSocket::bind(if v6 { "[::]:0" } else { "0.0.0.0:0" }).await?;
-    let server = lookup_host(("stun.cloudflare.com", 3478))
+    let server = lookup_host(crate::protocol::remote::DEFAULT_STUN_SERVER)
         .await?
         .find(|a| a.is_ipv6() == v6 && public(*a))
         .context("STUN address unavailable")?;

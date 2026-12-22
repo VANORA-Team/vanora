@@ -1,9 +1,5 @@
 //! Short-lived, mutually authenticated QUIC routes for Vanora Core.
 
-#[cfg(target_os = "android")]
-mod android;
-mod stun;
-
 use std::{
     net::{SocketAddr, UdpSocket},
     sync::Arc,
@@ -23,8 +19,10 @@ use tokio::{
     time::timeout,
 };
 
+use super::stun;
+
 const NAME: &str = "peer.vanora.invalid";
-const PROTOCOL: &[u8] = b"vanora.peer.v1";
+const PROTOCOL: &[u8] = crate::protocol::remote::P2P_ALPN;
 const MAX_STREAMS: usize = 32;
 
 /// Exchanged over the already authenticated and certificate-pinned Core channel.
@@ -82,9 +80,7 @@ fn transport() -> Arc<TransportConfig> {
         .max_concurrent_bidi_streams((MAX_STREAMS as u32).into())
         .max_concurrent_uni_streams(1_u32.into())
         .keep_alive_interval(Some(Duration::from_secs(8)))
-        .max_idle_timeout(Some(
-            Duration::from_secs(25).try_into().expect("valid timeout"),
-        ));
+        .max_idle_timeout(Duration::from_secs(25).try_into().ok());
     Arc::new(config)
 }
 

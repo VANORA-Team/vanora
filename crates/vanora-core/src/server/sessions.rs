@@ -3247,10 +3247,19 @@ mod tests {
             Arc::new(PromptTemplates::default()),
             Arc::new(SkillCatalog::default()),
         );
-        let session = manager.create_session().expect("create lazy session");
+        let client = crate::api::DirectCoreClient::new(manager.clone());
+        let session = client.create_session().expect("create lazy session");
         let id = session.session_id();
         assert!(!manager.store.session_path(id).exists());
-        let subscription = session.subscribe();
+        let subscription = client.subscribe(&session);
+        let response = client
+            .submit(
+                &session,
+                RpcInputRecord::Command(RpcCommand::GetState { id: None }),
+            )
+            .await
+            .expect("submit through direct Core client");
+        assert!(matches!(response, Some(RpcOutputRecord::Response(response)) if response.success));
         drop(session);
 
         advance_past_idle_timeout().await;

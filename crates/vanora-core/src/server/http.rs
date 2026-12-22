@@ -34,10 +34,8 @@ use crate::server::durable::DurableManager;
 use crate::server::grants::{
     SessionGrant, SessionGrantId, SessionGrantPermission, SessionGrantStore,
 };
-use crate::server::sessions::{
-    ForkSessionError, SessionHandle, SessionImportError, SessionManager,
-};
-use crate::server::{SessionAccessError, authenticate};
+use crate::server::sessions::{ForkSessionError, SessionHandle, SessionImportError};
+use crate::server::{SessionAccessError, SessionService, authenticate};
 
 use crate::server::access::{
     access_info, create_session_grant, list_session_grants, revoke_session_grant,
@@ -109,7 +107,7 @@ pub(crate) fn session_http_error_response(
 #[derive(Clone)]
 pub(crate) struct ServerState {
     pub(crate) im: Option<Arc<crate::im::managed::ManagedIm>>,
-    pub(crate) sessions: SessionManager,
+    pub(crate) sessions: SessionService,
     pub(crate) host_tasks: crate::server::host_tasks::HostTasks,
     pub(crate) durable: Option<DurableManager>,
     pub(crate) owner_token: Arc<str>,
@@ -134,7 +132,7 @@ impl ServerState {
 
 #[cfg(test)]
 pub(crate) fn lan_state_for_test(
-    sessions: SessionManager,
+    sessions: SessionService,
     grants_database: &std::path::Path,
 ) -> Result<ServerState> {
     let core = sessions.supervisor.core_database(grants_database)?;
@@ -196,7 +194,7 @@ impl TlsConfig {
 /// WebSocket upgrades are rejected; native peers negotiate `vanora.v4`.
 pub async fn serve(
     listener: TcpListener,
-    sessions: SessionManager,
+    sessions: SessionService,
     durable: DurableManager,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
@@ -218,7 +216,7 @@ pub async fn serve(
 /// store cannot be opened. Session APIs continue to work normally.
 pub async fn serve_without_durable(
     listener: TcpListener,
-    sessions: SessionManager,
+    sessions: SessionService,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
 ) -> Result<()> {
@@ -239,7 +237,7 @@ pub async fn serve_without_durable(
 /// listener is rejected unless this TLS configuration is supplied.
 pub async fn serve_tls(
     listener: TcpListener,
-    sessions: SessionManager,
+    sessions: SessionService,
     durable: DurableManager,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
@@ -262,7 +260,7 @@ pub async fn serve_tls(
 /// Run the HTTPS/WebSocket server without Durable task routes or its scheduler.
 pub async fn serve_tls_without_durable(
     listener: TcpListener,
-    sessions: SessionManager,
+    sessions: SessionService,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
     tls: TlsConfig,
@@ -284,7 +282,7 @@ pub async fn serve_tls_without_durable(
 /// Run Core with device pairing over direct TLS or Relay.
 pub async fn serve_lan(
     listener: TcpListener,
-    sessions: SessionManager,
+    sessions: SessionService,
     durable: Option<DurableManager>,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
@@ -334,7 +332,7 @@ pub struct ServeOptions {
 /// tests call this to exercise the same startup path.
 pub async fn serve_inner(
     listener: TcpListener,
-    sessions: SessionManager,
+    sessions: SessionService,
     durable: Option<DurableManager>,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
@@ -1762,7 +1760,7 @@ fn cached_saved_snapshot(
 }
 
 pub(crate) fn ensure_active_saved_session(
-    sessions: &SessionManager,
+    sessions: &SessionService,
     session_id: SessionId,
 ) -> Result<(), SessionHttpError> {
     match sessions.archived_at(session_id) {
@@ -1811,7 +1809,7 @@ pub(crate) fn recheck_session_grant(
 }
 
 pub(crate) fn ensure_session_exists(
-    sessions: &SessionManager,
+    sessions: &SessionService,
     session_id: SessionId,
 ) -> Result<(), StatusCode> {
     if sessions

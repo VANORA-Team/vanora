@@ -141,6 +141,7 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
                 let switches = RemoteSwitches {
                     enabled: true,
                     relay: args.relay,
+                    p2p: false,
                 };
                 configure_remote(&path, switches, *args, Restart::Cli).await?;
             } else {

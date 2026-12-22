@@ -56,6 +56,10 @@ pub use sessions::{
     SessionManager, SessionSubscription, SessionSupervisor,
 };
 
+/// Stable name for the service that owns session lifecycle, worker access,
+/// command submission, event subscriptions, replay, and resync.
+pub use sessions::SessionManager as SessionService;
+
 /// Names that sibling modules refer to through `crate::server::`. Re-exporting
 /// them here keeps those paths working after the implementation was split
 /// across modules.

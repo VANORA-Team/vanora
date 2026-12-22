@@ -13,6 +13,8 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::remote::RemoteSettingsStatus;
+
 use super::{
     RemotePeer, RemoteServerHttpError, http_client_builder, read_json_with_limit,
     relay::{RelayHostIdentity, RelaySettings},
@@ -23,6 +25,8 @@ pub(crate) mod proof;
 
 pub use directory::{Device, discover_devices, pair_device, saved_devices};
 use proof::{Authentication, Challenge, ChallengeRequest, DeviceInfo, Session};
+
+pub use crate::protocol::remote::RemoteSwitches;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostTransport {
@@ -53,12 +57,6 @@ pub enum PairingInvite {
         admin: super::RemotePeer,
     },
     Lan(super::LanPairingInvitation),
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RemoteSwitches {
-    pub enabled: bool,
-    pub relay: bool,
 }
 
 impl RemoteSwitches {
@@ -228,6 +226,15 @@ pub(crate) async fn authenticate(
 }
 
 impl RemotePeer {
+    /// Read the Core's Remote settings and transport status.
+    ///
+    /// The decoder is forward-compatible. Older Cores may omit newer status
+    /// fields and newer Cores may return fields an older client does not know.
+    pub async fn remote_settings(&self) -> Result<RemoteSettingsStatus> {
+        let url = self.endpoint(&["v2", "remote", "settings"])?;
+        self.get_json(self.http.get(url)).await
+    }
+
     /// Check whether a failed switch update reached a Core predating the Remote API.
     pub async fn legacy_remote_settings(&self, error: &anyhow::Error) -> bool {
         let not_found = |error: &anyhow::Error| {

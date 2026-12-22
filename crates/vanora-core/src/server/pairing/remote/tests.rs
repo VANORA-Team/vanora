@@ -172,9 +172,28 @@ impl Core {
                 switches: RemoteSwitches {
                     enabled: true,
                     relay: settings.is_some(),
+                    p2p: false,
                 },
                 name: "office".into(),
                 settings,
+            }),
+        )?;
+        self.discovery()
+            .refresh_account(Some("alice".into()), Some(KEY));
+        Ok(())
+    }
+
+    fn enable_p2p(&self, settings: RelaySettings) -> Result<()> {
+        self.discovery().configure(
+            &self.state.grants,
+            Some(RemoteUpdate {
+                switches: RemoteSwitches {
+                    enabled: true,
+                    relay: true,
+                    p2p: true,
+                },
+                name: "office".into(),
+                settings: Some(settings),
             }),
         )?;
         self.discovery()
@@ -329,7 +348,7 @@ async fn ordinary_session_creation_does_not_enable_or_trigger_pairing() -> Resul
 async fn peer_signaling_requires_current_account_and_rejects_private_candidates() -> Result<()> {
     let core = Core::start().await?;
     let discovery = core.discovery();
-    core.enable(Some(RelaySettings::official()?))?;
+    core.enable_p2p(RelaySettings::official()?)?;
     let revision = mutex_lock(&discovery.remote.current).revision;
     discovery.finish_restore(revision);
     let info = devices::device_info(&core.direct("probe")?).await?;
@@ -394,7 +413,7 @@ async fn peer_signaling_requires_current_account_and_rejects_private_candidates(
 async fn peer_quic_forwards_pinned_core_tls_and_closes_on_logout() -> Result<()> {
     let core = Core::start().await?;
     let discovery = core.discovery();
-    core.enable(Some(RelaySettings::official()?))?;
+    core.enable_p2p(RelaySettings::official()?)?;
     let revision = mutex_lock(&discovery.remote.current).revision;
     discovery.finish_restore(revision);
     let info = devices::device_info(&core.direct("probe")?).await?;
@@ -428,7 +447,7 @@ async fn peer_quic_forwards_pinned_core_tls_and_closes_on_logout() -> Result<()>
         .error_for_status()?
         .json()
         .await?;
-    let phone = vanora_peer::Prepared::discover()
+    let phone = crate::remote::p2p::Prepared::discover()
         .await
         .context("controller STUN")?;
     let initial = core.direct(&token.bearer_token)?;
@@ -447,7 +466,7 @@ async fn peer_quic_forwards_pinned_core_tls_and_closes_on_logout() -> Result<()>
     let channel = phone.connect(response).await.context("UDP path")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("https://{}", listener.local_addr()?);
-    let forwarding = tokio::spawn(vanora_peer::forward(channel, listener));
+    let forwarding = tokio::spawn(crate::remote::p2p::forward(channel, listener));
     let peer =
         RemoteServerClient::with_core_pairing_certificate(&endpoint, "probe", &info.certificate)?;
     let owner =
@@ -618,10 +637,9 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
     .await?;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
-    assert_eq!(body["protocolVersion"], crate::protocol::PROTOCOL_VERSION);
     assert_eq!(
         body["switches"],
-        serde_json::json!({"enabled": false, "relay": false})
+        serde_json::json!({"enabled": false, "relay": false, "p2p": false})
     );
     assert_eq!(body["name"], "office");
     assert_eq!(body["relayUrl"], serde_json::Value::Null);
@@ -635,6 +653,16 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
     assert_eq!(body["revision"], 1);
     assert_eq!(body["restoring"], false);
     assert_eq!(body["state"], "disabled");
+    assert_eq!(body["p2p"]["enabled"], false);
+    assert_eq!(body["p2p"]["active"], false);
+    assert_eq!(body["p2p"]["available"], false);
+    assert_eq!(body["p2p"]["reason"], "disabled");
+    assert_eq!(body["fallback"]["available"], false);
+    assert_eq!(
+        body["stun"]["servers"][0],
+        crate::protocol::remote::DEFAULT_STUN_SERVER
+    );
+    assert_eq!(body["protocolVersion"], crate::protocol::PROTOCOL_VERSION);
 
     // Enabling LAN-only Remote updates the revision and host name.
     let response = put(serde_json::json!({
@@ -648,7 +676,7 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
     let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
     assert_eq!(
         body["switches"],
-        serde_json::json!({"enabled": true, "relay": false})
+        serde_json::json!({"enabled": true, "relay": false, "p2p": false})
     );
     assert_eq!(body["name"], "office-lan");
     assert_eq!(body["relayUrl"], serde_json::Value::Null);
@@ -660,7 +688,7 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
     // A static Relay token is marked as configured but never returned.
     let token = "secret-static-relay-token-0123456789abcdef";
     let response = put(serde_json::json!({
-        "switches": {"enabled": true, "relay": true},
+        "switches": {"enabled": true, "relay": true, "p2p": true},
         "name": "office",
         "settings": {"url": "ws://127.0.0.1:41234", "token": token},
     }))
@@ -670,7 +698,7 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
     let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
     assert_eq!(
         body["switches"],
-        serde_json::json!({"enabled": true, "relay": true})
+        serde_json::json!({"enabled": true, "relay": true, "p2p": true})
     );
     assert_eq!(body["name"], "office");
     assert_eq!(body["relayUrl"], "ws://127.0.0.1:41234/");
@@ -685,6 +713,8 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
     assert_eq!(body["revision"], 3);
     assert_eq!(body["restoring"], false);
     assert_eq!(body["state"], "enabled");
+    assert_eq!(body["switches"]["p2p"], true);
+    assert_eq!(body["p2p"]["enabled"], true);
 
     // The official account Relay reports the restoring state until its host
     // finishes reconnecting.
@@ -720,7 +750,7 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
     let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
     assert_eq!(
         body["switches"],
-        serde_json::json!({"enabled": false, "relay": false})
+        serde_json::json!({"enabled": false, "relay": false, "p2p": false})
     );
     assert_eq!(body["name"], "office");
     assert_eq!(body["relayUrl"], serde_json::Value::Null);

@@ -56,10 +56,12 @@ mod lan;
 pub use lan::validate_pairing_name;
 mod lan_discovery;
 pub mod options;
+pub mod p2p;
 mod paired_hosts;
 mod pairing_qr;
 mod provider_auth;
 pub mod relay;
+pub(crate) mod stun;
 mod workspace;
 pub use lan::{LanHostCredentials, LanInvitation, LanPairingInvitation};
 pub use lan_discovery::LanPairingCode;
@@ -280,7 +282,7 @@ fn websocket_connect_error(error: WebSocketError) -> anyhow::Error {
     }
 }
 
-const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
+const WEBSOCKET_SUBPROTOCOL: &str = crate::protocol::remote::CORE_WEBSOCKET_SUBPROTOCOL;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);

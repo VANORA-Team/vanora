@@ -51,6 +51,7 @@ pub use participants::{
 };
 pub use subagent_catalog::{ResolvedSubagentModelInfo, SubagentRoleInfo, SubagentsCatalog};
 pub mod provider_auth;
+pub mod remote;
 pub mod session_search;
 pub mod subagent_catalog;
 pub mod workspace;

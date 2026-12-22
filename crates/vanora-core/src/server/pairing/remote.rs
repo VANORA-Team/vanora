@@ -33,6 +33,10 @@ use crate::client::{
     relay::{RelayAccountToken, RelayHost, RelayHostIdentity, RelayRemoteDisabled, RelaySettings},
     validate_pairing_name,
 };
+use crate::protocol::remote::{
+    ConnectionStatus, CoreDefaultsStatus, FallbackStatus, P2pStatus, RelayStatus,
+    RemoteSettingsStatus, StunStatus,
+};
 use crate::server::access::authenticate_host;
 
 #[cfg(test)]
@@ -53,6 +57,7 @@ pub(super) struct Remote {
 
 struct Current {
     enabled: bool,
+    p2p: bool,
     restoring: bool,
     revision: u64,
     info: DeviceInfo,
@@ -166,6 +171,7 @@ impl Remote {
             peer_slots: Arc::new(Semaphore::new(8)),
             current: Mutex::new(Current {
                 enabled,
+                p2p: profile.switches.p2p,
                 restoring: relay
                     .as_ref()
                     .is_some_and(RelaySettings::uses_vanora_account),
@@ -509,7 +515,11 @@ impl PairingDiscovery {
         {
             return Err(error);
         }
-        if settings != current.relay || info.name != current.info.name || !switches.enabled {
+        if settings != current.relay
+            || info.name != current.info.name
+            || switches.p2p != current.p2p
+            || !switches.enabled
+        {
             current.revision += 1;
             current.peers.send_replace(());
             current.restoring = settings
@@ -525,6 +535,7 @@ impl PairingDiscovery {
             );
         }
         current.enabled = switches.enabled;
+        current.p2p = switches.p2p;
         current.info = info;
         current.relay = settings;
         if !switches.enabled {
@@ -564,15 +575,27 @@ pub(crate) fn routes(router: Router<ServerState>, state: &ServerState) -> Router
     router
         .merge(
             Router::new()
-                .route("/v2/remote/device", get(device))
-                .route("/v2/remote/challenge", post(challenge))
-                .route("/v2/remote/authenticate", post(authenticate))
-                .route("/v2/remote/peer", post(peer_offer))
-                .route("/v2/remote/settings", get(get_settings).put(settings))
-                .route("/v2/remote/disable", post(disable))
-                .route("/v2/remote/paired-hosts", get(paired_hosts))
+                .route(crate::protocol::remote::REMOTE_DEVICE_PATH, get(device))
                 .route(
-                    "/v2/remote/paired-hosts/{id}",
+                    crate::protocol::remote::REMOTE_CHALLENGE_PATH,
+                    post(challenge),
+                )
+                .route(
+                    crate::protocol::remote::REMOTE_AUTHENTICATE_PATH,
+                    post(authenticate),
+                )
+                .route(crate::protocol::remote::REMOTE_PEER_PATH, post(peer_offer))
+                .route(
+                    crate::protocol::remote::REMOTE_SETTINGS_PATH,
+                    get(get_settings).put(settings),
+                )
+                .route(crate::protocol::remote::REMOTE_DISABLE_PATH, post(disable))
+                .route(
+                    crate::protocol::remote::REMOTE_PAIRED_HOSTS_PATH,
+                    get(paired_hosts),
+                )
+                .route(
+                    crate::protocol::remote::REMOTE_PAIRED_HOST_BY_ID_PATH,
                     axum::routing::delete(forget_paired_host),
                 )
                 .layer(DefaultBodyLimit::max(16 * 1024)),
@@ -728,13 +751,14 @@ struct AccountPeer(watch::Receiver<()>);
 async fn peer_offer(
     State(state): State<ServerState>,
     account: Option<Extension<AccountPeer>>,
-    Json(offer): Json<vanora_peer::Description>,
-) -> Result<PrivateJson<vanora_peer::Description>, StatusCode> {
+    Json(offer): Json<crate::remote::p2p::Description>,
+) -> Result<PrivateJson<crate::remote::p2p::Description>, StatusCode> {
     let Extension(AccountPeer(mut account)) = account.ok_or(StatusCode::FORBIDDEN)?;
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
     let mut peers = {
         let current = mutex_lock(&discovery.remote.current);
         if !current.enabled
+            || !current.p2p
             || current.restoring
             || !current
                 .relay
@@ -756,7 +780,7 @@ async fn peer_offer(
         biased;
         _ = account.changed() => return Err(StatusCode::UNAUTHORIZED),
         _ = peers.changed() => return Err(StatusCode::FORBIDDEN),
-        result = vanora_peer::Prepared::discover() => result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        result = crate::remote::p2p::Prepared::discover() => result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     };
     let answer = prepared.description();
     let target = discovery.address;
@@ -770,7 +794,12 @@ async fn peer_offer(
             _ = tokio::time::sleep(SESSION_TTL) => {}
             _ = async {
                 if let Ok(connection) = prepared.accept(offer).await {
-                    let _ = vanora_peer::serve(connection, target, crate::client::relay::Tunnel::register).await;
+                    let _ = crate::remote::p2p::serve(
+                        connection,
+                        target,
+                        crate::remote::relay::Tunnel::register,
+                    )
+                    .await;
                 }
             } => {}
         }
@@ -794,25 +823,16 @@ async fn get_settings(
         .as_ref()
         .map(|settings| {
             let static_token = !settings.uses_vanora_account();
-            serde_json::json!({
-                "configured": true,
-                "url": settings.url(),
-                "usesVanoraAccount": !static_token,
-                "tokenConfigured": static_token,
-                "token": static_token.then_some("<redacted>"),
-                "redacted": true,
-            })
+            RelayStatus {
+                configured: true,
+                url: Some(settings.url().to_owned()),
+                uses_vanora_account: !static_token,
+                token_configured: static_token,
+                token: static_token.then_some("<redacted>".to_owned()),
+                redacted: true,
+            }
         })
-        .unwrap_or_else(|| {
-            serde_json::json!({
-                "configured": false,
-                "url": null,
-                "usesVanoraAccount": false,
-                "tokenConfigured": false,
-                "token": null,
-                "redacted": true,
-            })
-        });
+        .unwrap_or_default();
     let state_label = if !current.enabled {
         "disabled"
     } else if current.restoring {
@@ -820,32 +840,84 @@ async fn get_settings(
     } else {
         "enabled"
     };
-    Ok(private(serde_json::json!({
-        "protocolVersion": crate::protocol::PROTOCOL_VERSION,
-        "switches": {
-            "enabled": current.enabled,
-            "relay": relay_enabled,
+    let p2p_connections = discovery.remote.peer_slots.available_permits();
+    let p2p_connections = 8usize.saturating_sub(p2p_connections);
+    let p2p_reason = if !current.p2p {
+        Some("disabled".to_owned())
+    } else if !relay_enabled {
+        Some("relay-disabled".to_owned())
+    } else if current.restoring {
+        Some("relay-restoring".to_owned())
+    } else {
+        None
+    };
+    let status = RemoteSettingsStatus {
+        switches: crate::protocol::remote::RemoteSwitches {
+            enabled: current.enabled,
+            relay: relay_enabled,
+            p2p: current.p2p,
         },
-        "name": current.info.name,
-        "relayUrl": current.info.relay_url,
-        "relayConfigured": relay_enabled,
-        "relay": relay,
-        "revision": current.revision,
-        "restoring": current.restoring,
-        "state": state_label,
-    })))
+        name: current.info.name.clone(),
+        relay_url: current.info.relay_url.clone(),
+        relay_configured: relay_enabled,
+        relay,
+        revision: current.revision,
+        restoring: current.restoring,
+        state: state_label.to_owned(),
+        stun: StunStatus::default(),
+        p2p: P2pStatus {
+            enabled: current.p2p,
+            active: p2p_connections > 0,
+            available: current.p2p
+                && relay_enabled
+                && !current.restoring
+                && current
+                    .relay
+                    .as_ref()
+                    .is_some_and(RelaySettings::uses_vanora_account)
+                && current.account.key.is_some(),
+            connections: p2p_connections,
+            reason: p2p_reason,
+        },
+        fallback: FallbackStatus {
+            available: relay_enabled,
+            active: relay_enabled && current.p2p && p2p_connections == 0,
+            transport: relay_enabled.then(|| "relay-tunnel".to_owned()),
+        },
+        connections: ConnectionStatus {
+            current: current.connections.receiver_count()
+                + current.account.connections.receiver_count(),
+        },
+        core_defaults: CoreDefaultsStatus::default(),
+    };
+    let mut value = serde_json::to_value(status).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "protocolVersion".to_owned(),
+            serde_json::json!(crate::protocol::PROTOCOL_VERSION),
+        );
+    }
+    Ok(private(value))
 }
 
 async fn settings(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(mut update): Json<RemoteUpdate>,
+    Json(value): Json<serde_json::Value>,
 ) -> Result<StatusCode, StatusCode> {
     authorize(&headers, &state.owner_token)?;
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    let p2p_provided = value.pointer("/switches/p2p").is_some();
+    let mut update: RemoteUpdate =
+        serde_json::from_value(value).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !p2p_provided {
+        let current_p2p = mutex_lock(&discovery.remote.current).p2p;
+        update.switches.p2p = current_p2p && update.switches.enabled && update.switches.relay;
+    }
     validate_pairing_name(&update.name).map_err(|_| StatusCode::BAD_REQUEST)?;
     if (!update.switches.enabled && update.switches.relay)
         || update.switches.relay != update.settings.is_some()
+        || (update.switches.p2p && (!update.switches.enabled || !update.switches.relay))
     {
         return Err(StatusCode::BAD_REQUEST);
     }

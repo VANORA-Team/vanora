@@ -4,15 +4,14 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 
 use serde::Deserialize;
 use url::{Host, Url};
+use vanora_core::api::RemoteSwitches;
 use vanora_core::protocol::lan::INVITE_TTL_SECONDS;
 use vanora_core::protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
 pub(crate) use vanora_core::remote::PairedHost;
 use vanora_core::remote::devices::{Device, pair_device, saved_devices};
 pub use vanora_core::remote::{HostTransport, PairingInvite};
 use vanora_core::remote::{
-    RemoteServerHttpError,
-    devices::RemoteSwitches,
-    forget_paired_host, read_paired_hosts,
+    RemoteServerHttpError, forget_paired_host, read_paired_hosts,
     relay::{RelayPairingDecision, RelayPendingDevice},
 };
 
@@ -280,6 +279,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
                 return Some(Action::SetRemoteSwitches(RemoteSwitches {
                     enabled: !switches.enabled,
                     relay: false,
+                    p2p: false,
                 }));
             }
             KeyCode::Enter if *selected == 1 => {
@@ -287,6 +287,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
                     return Some(Action::SetRemoteSwitches(RemoteSwitches {
                         enabled: true,
                         relay: !switches.relay,
+                        p2p: switches.p2p && !switches.relay,
                     }));
                 }
                 app.set_flash("Turn on Remote first", Duration::from_secs(3));
@@ -2052,7 +2053,8 @@ mod tests {
             handle_picker_key(&mut app, enter),
             Some(Action::SetRemoteSwitches(RemoteSwitches {
                 enabled: true,
-                relay: false
+                relay: false,
+                p2p: false,
             }))
         ));
         handle_picker_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -2065,13 +2067,15 @@ mod tests {
             switches: RemoteSwitches {
                 enabled: true,
                 relay: false,
+                p2p: false,
             },
         });
         assert!(matches!(
             handle_picker_key(&mut app, enter),
             Some(Action::SetRemoteSwitches(RemoteSwitches {
                 enabled: true,
-                relay: true
+                relay: true,
+                p2p: false,
             }))
         ));
         app.host_picker = Some(HostPicker::RemoteMenu {
@@ -2079,13 +2083,15 @@ mod tests {
             switches: RemoteSwitches {
                 enabled: true,
                 relay: true,
+                p2p: false,
             },
         });
         assert!(matches!(
             handle_picker_key(&mut app, enter),
             Some(Action::SetRemoteSwitches(RemoteSwitches {
                 enabled: false,
-                relay: false
+                relay: false,
+                p2p: false,
             }))
         ));
     }
@@ -2102,7 +2108,11 @@ mod tests {
         ] {
             app.host_picker = Some(HostPicker::RemoteMenu {
                 selected: REMOTE_PAIR,
-                switches: RemoteSwitches { enabled, relay },
+                switches: RemoteSwitches {
+                    enabled,
+                    relay,
+                    ..RemoteSwitches::default()
+                },
             });
             let menu = render_picker(&app, 80, 10);
             assert_eq!(menu.lines[2 + REMOTE_PAIR].to_string(), "› Pair a device…");
