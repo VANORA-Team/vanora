@@ -404,5 +404,8 @@ pub trait ToolFileSystem: Send + Sync {
     }
 
     /// Format a resolved path for a tool result.
+    ///
+    /// Models copy results into later calls, so resolving the returned text
+    /// against the same `root` must lead back to `path`.
     fn display_path(&self, root: &ToolPath, path: &ToolPath) -> String;
 }

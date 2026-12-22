@@ -981,11 +981,26 @@ impl ToolFileSystem for LocalToolFileSystem {
         let path = local_path(path);
         // A canonical Windows root keeps its `\\?\` prefix, which paths from
         // other sources (such as LSP file URIs) do not carry.
-        path.strip_prefix(&root)
+        let Ok(relative) = path
+            .strip_prefix(&root)
             .or_else(|_| dunce::simplified(&path).strip_prefix(dunce::simplified(&root)))
-            .unwrap_or(&path)
-            .display()
-            .to_string()
+        else {
+            return dunce::simplified(&path).display().to_string();
+        };
+        let relative = relative.display().to_string();
+        // `/` works in every tool and shell on Windows, and needs no escaping
+        // in JSON arguments. On Unix a backslash belongs to the file name.
+        #[cfg(windows)]
+        let relative = relative.replace('\\', "/");
+        if relative.is_empty() {
+            ".".to_owned()
+        } else if relative.starts_with(['@', '~']) {
+            // Path resolution strips a leading `@` and expands `~`, so these
+            // names only resolve to themselves behind an explicit `./`.
+            format!("./{relative}")
+        } else {
+            relative
+        }
     }
 }
 

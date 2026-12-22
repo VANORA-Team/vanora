@@ -1597,6 +1597,60 @@ async fn grep_skips_an_overlong_line_and_continues() -> Result<()> {
     Ok(())
 }
 
+/// Models copy a search result into the next call, which resolves it from the
+/// working directory and not from the folder that was searched.
+#[tokio::test]
+async fn search_results_can_be_passed_to_read() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let base = dunce::canonicalize(directory.path())?;
+    let root = base.join("workspace");
+    let library = base.join("library");
+    let outside_file = library.join("nested").join("lib.rs");
+    for file in [
+        root.join("crates/app-core/src/runtime/tools/read.rs"),
+        root.join("@types/index.rs"),
+        outside_file.clone(),
+    ] {
+        fs::create_dir_all(file.parent().context("fixture parent")?)?;
+        fs::write(file, "needle\n")?;
+    }
+    let workspace = ToolWorkspace::local(&root)?;
+    workspace.set_file_access(true, false);
+    let cancellation = CancellationToken::new();
+
+    let library = library.to_string_lossy();
+    let outside_file = outside_file.to_string_lossy();
+    for (folder, glob, expected) in [
+        (
+            "crates/app-core/src/runtime",
+            "tools/*.rs",
+            "crates/app-core/src/runtime/tools/read.rs",
+        ),
+        // `read` strips a leading `@`, so the name needs an explicit `./`.
+        (".", "@types/*.rs", "./@types/index.rs"),
+        (&library, "nested/*.rs", &outside_file),
+    ] {
+        let found = find_files(
+            &json!({"pattern": glob, "path": folder}),
+            &workspace,
+            &cancellation,
+        )
+        .await?;
+        assert_eq!(found, expected);
+        let read = read_file(&json!({"path": found}), &workspace, None, &cancellation).await?;
+        assert_eq!(read.content, "needle\n");
+
+        for input in [
+            json!({"pattern": "needle", "path": folder, "glob": glob}),
+            json!({"pattern": "needle", "path": expected}),
+        ] {
+            let (matches, _) = grep_files(&input, &workspace, &cancellation).await?;
+            assert_eq!(matches, format!("{expected}:1: needle"), "{input}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn ls_not_a_directory_error_uses_the_resolved_path() -> Result<()> {
     let directory = tempfile::tempdir()?;

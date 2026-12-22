@@ -71,10 +71,16 @@ pub(super) async fn find_files(
 
     let result_limit_reached = walk.visitor_stopped;
     let scan_truncated = walk.truncated;
+    // The glob matches below the search folder, but results are spelled for the
+    // other file tools, which resolve paths from the working directory.
     let results = walk
         .entries
-        .into_iter()
-        .map(|entry| entry.relative_path)
+        .iter()
+        .map(|entry| {
+            workspace
+                .file_system
+                .display_path(&workspace.root, &entry.path)
+        })
         .collect::<Vec<_>>();
     let total_bytes = results
         .iter()

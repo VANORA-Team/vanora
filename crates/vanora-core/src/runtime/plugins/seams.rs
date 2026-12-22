@@ -423,8 +423,10 @@ impl ToolFileSystem for PluginToolFileSystem {
     fn display_path(&self, root: &ToolPath, path: &ToolPath) -> String {
         let root_str = root.as_str().trim_end_matches('/');
         let path_str = path.as_str();
+        // Only a whole component ends the root: `/repo-old` is not below `/repo`.
         if !root_str.is_empty()
             && let Some(stripped) = path_str.strip_prefix(root_str)
+            && stripped.starts_with('/')
         {
             let trimmed = stripped.trim_start_matches('/');
             if !trimmed.is_empty() {

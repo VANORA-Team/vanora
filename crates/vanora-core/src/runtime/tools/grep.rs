@@ -109,9 +109,14 @@ pub(super) async fn grep_files(
                         glob.matcher.is_match(candidate) != glob.negated
                     });
                     if matches_glob {
+                        // The glob matches below the search folder, but results
+                        // are spelled for the other file tools, which resolve
+                        // paths from the working directory.
                         GrepWalkEvent::File {
+                            display: workspace
+                                .file_system
+                                .display_path(&workspace.root, &entry.path),
                             path: entry.path,
-                            display: entry.relative_path,
                         }
                     } else {
                         GrepWalkEvent::Skip
@@ -127,20 +132,16 @@ pub(super) async fn grep_files(
         let display = workspace
             .file_system
             .display_path(&workspace.root, &search_path);
-        let basename = display
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&display)
-            .to_owned();
+        let basename = display.rsplit(['/', '\\']).next().unwrap_or(&display);
         let event = if glob
             .as_ref()
-            .is_some_and(|glob| glob.matcher.is_match(&basename) == glob.negated)
+            .is_some_and(|glob| glob.matcher.is_match(basename) == glob.negated)
         {
             GrepWalkEvent::Skip
         } else {
             GrepWalkEvent::File {
                 path: search_path,
-                display: basename,
+                display,
             }
         };
         Box::pin(stream::iter(vec![

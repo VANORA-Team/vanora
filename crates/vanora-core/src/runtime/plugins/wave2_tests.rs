@@ -934,6 +934,15 @@ async fn workspace_backend_command_executor_model_provider_webhook_and_context_i
         .await
         .expect("resolve_existing");
     assert_eq!(resolved.as_str(), "/virtual/repo/README.md");
+    // Search results are spelled this way and passed back to the backend, so a
+    // sibling that only shares the root's text must keep its whole path.
+    for (path, expected) in [
+        ("/virtual/repo/README.md", "README.md"),
+        ("/virtual/repo-old/README.md", "/virtual/repo-old/README.md"),
+    ] {
+        let root = ToolPath::new("/virtual/repo");
+        assert_eq!(vfs.display_path(&root, &ToolPath::new(path)), expected);
+    }
     let text = vfs.read_text(&resolved).await.expect("read_text");
     assert_eq!(text, "# Virtual Workspace");
     vfs.write(&resolved, b"updated".to_vec())
