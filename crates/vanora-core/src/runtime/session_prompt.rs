@@ -614,6 +614,7 @@ impl AgentSession {
                         &self.read_snapshot,
                         &message,
                         &entry_ids,
+                        None,
                     )?;
                     self.messages.push(message.clone());
                     self.invalidate_context_usage();
@@ -961,8 +962,16 @@ impl AgentSession {
                 .filter(|_| *session_search_enabled)
                 .map(|persistence| (&persistence.store, persistence.id));
             let read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>> = read_snapshot;
-            let initial_message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
+            let (initial_message_entry_ids, mut recorded_permissions) =
+                active_conversation(persistence, read_snapshot)?;
             let session_message_entry_ids = Mutex::new(initial_message_entry_ids);
+            // What the model knows comes from the active branch each time, so
+            // a resumed, forked or reloaded conversation notices a change too.
+            let announced_permissions = Arc::clone(&self.mid_convo_state.announced_permissions);
+            announced_permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone_from(&recorded_permissions);
             let mut persist = |message: &model::Message| -> Result<()> {
                 let mut entry_ids = session_message_entry_ids
                     .lock()
@@ -975,7 +984,22 @@ impl AgentSession {
                     });
                     append_session_entry_with_trigger(persistence, read_snapshot, "message", data, true)?
                 } else {
-                    append_conversation_message(persistence, read_snapshot, message, &entry_ids)?
+                    let announced = announced_permissions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                        .filter(|announced| recorded_permissions.as_ref() != Some(announced));
+                    let entry = append_conversation_message(
+                        persistence,
+                        read_snapshot,
+                        message,
+                        &entry_ids,
+                        announced.as_ref(),
+                    )?;
+                    if entry.data.get(ANNOUNCED_PERMISSIONS_FIELD).is_some() {
+                        recorded_permissions = announced;
+                    }
+                    entry
                 };
                 entry_ids.push(entry.id);
                 Ok(())
@@ -1627,6 +1651,7 @@ impl AgentSession {
                     read_snapshot,
                     message,
                     &message_entry_ids,
+                    None,
                 )?;
                 Ok(())
             };

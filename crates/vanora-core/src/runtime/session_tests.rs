@@ -2430,6 +2430,7 @@ mod session_initialization_tests {
             &session.read_snapshot,
             &model::Message::User("First message on the branch".to_owned()),
             &[],
+            None,
         )?;
         let saved = store.load(result.session_id)?;
         assert_eq!(saved.display_name(), Some("Draft branch"));
@@ -3153,6 +3154,151 @@ mod session_initialization_tests {
         assert!(section(5).contains("checkout"), "{}", section(5));
         assert_eq!(system_message(&requests[1]), system_message(&requests[2]));
         assert_eq!(requests[1]["tools"], requests[2]["tools"]);
+        Ok(())
+    }
+
+    // Old refusals stay in the history that every request repeats, so only a
+    // sequence of requests shows that a change is announced once, that it
+    // follows them without moving them, and that a resumed session knows it.
+    #[tokio::test]
+    async fn a_permission_change_is_announced_once_after_the_refusals_it_ends() -> Result<()> {
+        use crate::runtime::permissions::{ApprovalPolicy, PermissionAxes};
+        use crate::runtime::{
+            InteractionClient, InteractionEvent, InteractionResponse, PermissionDecision,
+        };
+
+        fn notices(request: &Value) -> Vec<usize> {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| {
+                    message["role"] != "system"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("Permissions changed"))
+                })
+                .map(|(index, _)| index)
+                .collect()
+        }
+
+        let directory = tempfile::tempdir()?;
+        let done = || completion(json!({"content":"Done"}));
+        let (config, transport) = tool_config(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool("mode", "write", json!({"path":"a.txt", "content":"a"})),
+                call_tool(
+                    "user",
+                    "bash",
+                    json!({"command":"echo outside", "sandboxPermissions":"require_escalated",
+                        "justification":"Leave the sandbox"}),
+                ),
+                done(),
+                done(),
+                done(),
+                call_tool("list", "find", json!({"pattern":"*.txt"})),
+                done(),
+                done(),
+                done(),
+            ],
+        )?;
+        let store = SessionStore::project(directory.path());
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        let id = session.session_id().context("saved session")?;
+        let mut shown = Vec::new();
+        let mut sink = |event| {
+            if let AgentEvent::MessageStart { message } | AgentEvent::MessageEnd { message } = event
+            {
+                shown.push(message.to_string());
+            }
+            Ok(())
+        };
+
+        // The mode refuses one call and the user refuses the other.
+        confine(&mut session, PermissionPreset::ReadOnly);
+        let (client, mut receiver) = InteractionClient::channel();
+        session.set_interaction_client(client);
+        let deny = async {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("missing escalation request");
+            };
+            request.respond(InteractionResponse::Permission(PermissionDecision::Deny))
+        };
+        tokio::try_join!(session.prompt("Write a file".into(), &mut sink), deny)?;
+        let refused = transport.request_body(2);
+        assert!(notices(&refused).is_empty(), "{refused}");
+
+        // Only the permissions the next request finds matter.
+        confine(&mut session, PermissionPreset::AskForApproval);
+        session.set_permission_preset(PermissionPreset::FullAccess)?;
+        session.prompt("Try again".into(), &mut sink).await?;
+        session.set_permission_preset(PermissionPreset::FullAccess)?;
+        session.prompt("And again".into(), &mut sink).await?;
+        let changed = transport.request_body(3);
+        let unchanged = transport.request_body(4);
+        let history = refused["messages"].as_array().unwrap();
+        let after_change = changed["messages"].as_array().unwrap();
+        // Everything after the system prompt keeps its place, the refusals
+        // included. Then come the answer, the notice and the new prompt.
+        assert_eq!(after_change[1..history.len()], history[1..]);
+        assert_eq!(after_change.len(), history.len() + 3);
+        assert_eq!(notices(&changed), [history.len() + 1]);
+        assert_eq!(after_change.last().unwrap()["content"], "Try again");
+        let notice = after_change[history.len() + 1]["content"].as_str().unwrap();
+        assert!(notice.contains("`danger-full-access`"), "{notice}");
+        assert!(
+            notice.contains("Refusals by the user still hold"),
+            "{notice}"
+        );
+        assert_eq!(notices(&unchanged), notices(&changed));
+
+        // A change during a run waits for the results of the calls in progress.
+        let control = session.begin_live_permissions();
+        session
+            .prompt("List the files".into(), &mut |event| {
+                if matches!(event, AgentEvent::ToolCallEnd { .. }) {
+                    for auto_review in [false, true] {
+                        control.update(|axes| PermissionAxes {
+                            approval: ApprovalPolicy::OnRequest,
+                            auto_review,
+                            ..axes
+                        })?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        session.finish_live_permissions();
+        let during = transport.request_body(6);
+        let last = during["messages"].as_array().unwrap().len() - 1;
+        assert_eq!(during["messages"][last - 1]["role"], "tool", "{during}");
+        assert_eq!(notices(&during), [history.len() + 1, last]);
+
+        // A resumed session compares with what the saved requests were told.
+        drop(session);
+        let mut resumed = AgentSession::resume(config, store.clone(), id)?;
+        resumed.prompt("Continue".into(), &mut sink).await?;
+        assert_eq!(notices(&transport.request_body(7)), notices(&during));
+        confine(&mut resumed, PermissionPreset::ReadOnly);
+        resumed.prompt("Finish".into(), &mut sink).await?;
+        assert_eq!(notices(&transport.request_body(8)).len(), 3);
+
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text.contains("Permissions changed")),
+            "{shown:?}"
+        );
+        let saved = store.load(id)?;
+        let mut hidden = saved
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "custom_message")
+            .map(|entry| &entry.data["display"]);
+        assert!(hidden.all(|display| display == false));
         Ok(())
     }
 

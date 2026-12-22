@@ -336,7 +336,10 @@ When a command has a known resource requirement beyond its current access,
 the agent should request approval before the first attempt. If a sandbox
 restriction becomes apparent during execution, the agent can request the
 required resource before retrying. A refusal by the owner, reviewer or host
-policy ends attempts at that operation.
+policy ends attempts at that operation while it is in force. When the
+session's permissions change, the agent is told with its next request that
+refusals caused by the previous permissions no longer apply. Refusals by the
+owner still hold.
 
 For ordinary workspace commands, only `command` is required. Omit the
 permission fields to use the session defaults. Both `require_escalated` and

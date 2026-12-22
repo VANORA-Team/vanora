@@ -475,6 +475,12 @@ async fn a_failed_batch_member_resumes_from_its_checkpoint_while_a_sibling_runs(
                 conversation.contains("evidence saved before failure"),
                 "{conversation}"
             );
+            // The saved conversation ran under the permissions of the first run.
+            assert_eq!(
+                conversation.matches("Permissions changed").count(),
+                1,
+                "{conversation}"
+            );
             agent_response(
                 json!({"type":"text", "text":"Recovered from saved evidence"}),
                 "end_turn",
@@ -494,11 +500,13 @@ async fn a_failed_batch_member_resumes_from_its_checkpoint_while_a_sibling_runs(
     let workspace = ToolWorkspace::local(root)?;
     let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
     let config = sync_test_config(root, transport);
-    let permissions = SessionPermissions::from_axes(
-        crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
-        PermissionRules::empty(),
-        false,
-    );
+    // The user changes the session's permissions before the retry.
+    let permissions = {
+        use crate::runtime::permissions::PermissionPreset;
+        [PermissionPreset::FullAccess, PermissionPreset::ReadOnly].map(|preset| {
+            SessionPermissions::from_axes(preset.axes(), PermissionRules::empty(), false)
+        })
+    };
     let store = root.join("tasks.json");
     let manager = BackgroundSubagentManager::with_persistence(store.clone());
     let cancellation = CancellationToken::new();
@@ -509,7 +517,7 @@ async fn a_failed_batch_member_resumes_from_its_checkpoint_while_a_sibling_runs(
             root,
             &workspace,
             &executor,
-            ChildPermission::inherit(&permissions),
+            ChildPermission::inherit(&permissions[usize::from(retrying.load(Ordering::Relaxed))]),
             None,
             &mut HashSet::new(),
             &config,

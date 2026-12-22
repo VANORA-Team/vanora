@@ -364,35 +364,50 @@ pub(crate) fn empty_session_snapshot(
     }
 }
 
+/// Field of a response or notification entry that records the permissions the
+/// model knows from that point on. Responses say what their request was told
+/// and a permission notice says what it announced, so the active branch still
+/// answers the question after a resume, a fork or a compaction.
+pub(crate) const ANNOUNCED_PERMISSIONS_FIELD: &str = "vanoraPermissions";
+
 /// Append a conversation message to the active branch. Compaction checkpoint
 /// envelopes and runtime notifications use Pi's `compaction` and
-/// `custom_message` entries.
+/// `custom_message` entries. `announced` is recorded with the message if its
+/// kind can carry it.
 pub(crate) fn append_conversation_message(
     persistence: Option<&Persistence>,
     read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
     message: &model::Message,
     message_entry_ids: &[EntryId],
+    announced: Option<&agent::AnnouncedPermissions>,
 ) -> Result<crate::runtime::storage::transcript::SessionEntry> {
     if let Some(data) = agent::compaction_entry_data(message, message_entry_ids) {
         return append_session_entry(persistence, read_snapshot, COMPACTION_ENTRY_KIND, data);
     }
-    if let model::Message::Notification { text, .. } = message {
-        return append_session_entry(
-            persistence,
-            read_snapshot,
+    let (kind, mut data) = match message {
+        model::Message::Notification { text, display, .. } => (
             "custom_message",
             serde_json::json!({
                 "customType": crate::runtime::RUNTIME_NOTIFICATION_TYPE,
                 "content": text,
-                "display": true,
+                "display": display,
             }),
-        );
+        ),
+        _ => ("message", serde_json::to_value(message)?),
+    };
+    if let Some(announced) = announced
+        && matches!(
+            message,
+            model::Message::Assistant { .. } | model::Message::Notification { .. }
+        )
+    {
+        data[ANNOUNCED_PERMISSIONS_FIELD] = serde_json::to_value(announced)?;
     }
     append_session_entry_with_trigger(
         persistence,
         read_snapshot,
-        "message",
-        serde_json::to_value(message)?,
+        kind,
+        data,
         message.starts_conversation(),
     )
 }
@@ -464,6 +479,7 @@ pub(crate) fn decode_runtime_notification(entry: &SessionEntry) -> Result<model:
     Ok(model::Message::Notification {
         text: text.to_owned(),
         timestamp: entry.created_at_ms,
+        display: entry.data["display"] != false,
     })
 }
 
@@ -471,26 +487,39 @@ pub(crate) fn active_message_entry_ids(
     persistence: Option<&Persistence>,
     read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
 ) -> Result<Vec<EntryId>> {
-    let entry_ids = if let Some(persistence) = persistence {
-        let snapshot = persistence.snapshot(read_snapshot)?;
-        snapshot
-            .active_branch()?
+    Ok(active_conversation(persistence, read_snapshot)?.0)
+}
+
+/// The message entries of the active branch, and the permissions the model was
+/// last told about there. The latter is `None` for a branch without a response
+/// and for one written before responses recorded them.
+pub(crate) fn active_conversation(
+    persistence: Option<&Persistence>,
+    read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
+) -> Result<(Vec<EntryId>, Option<agent::AnnouncedPermissions>)> {
+    let read = |snapshot: &SessionSnapshot| -> Result<_> {
+        let branch = snapshot.active_branch()?;
+        let announced = branch
+            .iter()
+            .rev()
+            .find_map(|entry| entry.data.get(ANNOUNCED_PERMISSIONS_FIELD))
+            .and_then(|value| agent::AnnouncedPermissions::deserialize(value).ok());
+        let entry_ids = branch
             .into_iter()
             .filter(|entry| is_projected_message_entry(entry))
             .map(|entry| entry.id)
-            .collect()
-    } else {
-        let snapshot = read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot
-            .active_branch()?
-            .into_iter()
-            .filter(|entry| is_projected_message_entry(entry))
-            .map(|entry| entry.id)
-            .collect()
+            .collect();
+        Ok((entry_ids, announced))
     };
-    Ok(entry_ids)
+    if let Some(persistence) = persistence {
+        read(&persistence.snapshot(read_snapshot)?)
+    } else {
+        read(
+            &read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
 }
 
 pub(crate) type DecodedPersistedSession = (

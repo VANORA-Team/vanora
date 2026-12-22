@@ -1207,9 +1207,12 @@ fn replace_projected_message_text(message: &Message, replacement: &str) -> Messa
             text,
             timestamp: *timestamp,
         },
-        Message::Notification { timestamp, .. } => Message::Notification {
+        Message::Notification {
+            timestamp, display, ..
+        } => Message::Notification {
             text,
             timestamp: *timestamp,
+            display: *display,
         },
         Message::Assistant {
             tool_calls,

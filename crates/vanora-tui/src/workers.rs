@@ -3484,7 +3484,8 @@ pub(crate) fn remote_page_messages(entries: &[serde_json::Value]) -> Vec<serde_j
             match entry["kind"].as_str()? {
                 "message" => Some(data.clone()),
                 "custom_message"
-                    if data["customType"] == vanora_core::runtime::RUNTIME_NOTIFICATION_TYPE =>
+                    if data["customType"] == vanora_core::runtime::RUNTIME_NOTIFICATION_TYPE
+                        && data["display"] != false =>
                 {
                     Some(json!({"type": "notification", "payload": {"text": data["content"]}}))
                 }

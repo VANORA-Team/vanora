@@ -14,7 +14,7 @@ pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = concat!(
     "and fails for the same reason when only the fix is removed. For any change, report the outcome, the evidence observed and any verification still missing. ",
     "Relative paths resolve from the working directory, where shell commands also start. ",
     "Track the user's outstanding requests across turns. If the user, a reviewer, or host policy ",
-    "refuses an operation, stop attempting that operation, including through other tools.",
+    "refuses an operation, stop attempting that operation, including through other tools, while that refusal is in force.",
 );
 
 /// Persistent turns can use additional time without changing scope or permissions.
@@ -152,7 +152,7 @@ fn append_shell_approval_guidance(prompt: &mut String, tools: &RequestTools) {
          with signs of sandbox restrictions, such as a failure to access an outside path, resolve a host, or \
          reach a dependency registry, identify the access it needs and request approval through the tool \
          before retrying. Shell output such as `Permission denied` can indicate sandbox confinement. \
-         Stop attempting the operation if the user, a reviewer, or host policy refuses it.",
+         Stop attempting the operation while a refusal by the user, a reviewer, or host policy is in force.",
     );
 }
 

@@ -4397,9 +4397,21 @@ async fn run_child_agent(
     let mut child_mid_convo = crate::runtime::agent::MidConvoState::default();
     let mut child_mcp = McpClientManager::empty(child_root.to_path_buf());
     let persist_step = step.cloned();
+    // A resumed child keeps the refusals of its earlier run, so it is told if
+    // the session's permissions have changed since.
+    let announced_permissions = Arc::clone(&child_mid_convo.announced_permissions);
+    *announced_permissions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        step.and_then(crate::runtime::subagent_runtime::StepProgress::announced_permissions);
     let mut persist_child_message = move |message: &crate::runtime::model::Message| -> Result<()> {
         if let Some(step) = &persist_step {
             step.record_message(message);
+            let announced = announced_permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            step.record_permissions(announced);
         }
         Ok(())
     };

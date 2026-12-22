@@ -21,7 +21,7 @@ pub(crate) use context::{
     CompactionSettings, compact_manually, compaction_entry_data, compaction_entry_message,
     context_checkpoint_index, context_projection, request_context_messages,
 };
-pub(crate) use environment::Environment;
+pub(crate) use environment::{AnnouncedPermissions, AnnouncedState, Environment};
 pub(crate) use retry::{RetryPolicy, is_permanent_provider_limit_error};
 pub(crate) use system_prompt::{
     DEFAULT_SYSTEM_PROMPT, PERSISTENT_INSTRUCTIONS, append_model_identity, build_system_prompt,
@@ -36,6 +36,7 @@ use context::{
     compaction_lifecycle_event_to_agent_event, is_context_overflow_error, is_recoverable_length,
     reported_context_usage_exceeds_window,
 };
+use environment::permission_notice;
 use parallel_tools::execute_parallel_tool_batch;
 use retry::{
     RetryResponseObserver, emit_retry_aborted, emit_retry_exhausted, emit_retry_start,
@@ -91,6 +92,22 @@ use crate::runtime::{
 pub(crate) struct MidConvoState {
     identity: Option<(String, String, String)>,
     pub(crate) tools: Vec<Value>,
+    /// The caller restores this from the saved conversation before a pass.
+    pub(crate) announced_permissions: AnnouncedState,
+}
+
+/// Append a notice if the permissions changed since the model's last request.
+fn announce_permissions(
+    state: &MidConvoState,
+    permissions: &SessionPermissions,
+    executor: &dyn ToolCommandExecutor,
+    messages: &mut Vec<Message>,
+    persist: &mut (dyn FnMut(&Message) -> Result<()> + Send),
+) -> Result<()> {
+    match permission_notice(&state.announced_permissions, permissions, executor) {
+        Some(notice) => append_message(messages, notice, persist),
+        None => Ok(()),
+    }
 }
 
 /// Compare the current tool loadout with the previous declaration and
@@ -847,6 +864,27 @@ async fn run_prompt_body(
     let mut retry_attempt = 0_u32;
     let mut overflow_recovery_attempted = false;
     if let Some(prompt) = prompt {
+        // The prompt that opens the pass stays the last message, so a change
+        // made since the previous pass is announced before it.
+        if plugin_takeover.is_none() {
+            if let Some(settings) = session_permissions.as_mut() {
+                settings.refresh(
+                    permissions,
+                    session_allowed_tools,
+                    tool_dir,
+                    tool_workspace,
+                    command_executor,
+                    false,
+                );
+            }
+            announce_permissions(
+                mid_convo_state,
+                permissions,
+                command_executor.as_ref(),
+                messages,
+                persist,
+            )?;
+        }
         let message = prompt.into_message_with_class(initial_room_class);
         append_message(messages, message.clone(), persist)?;
         pending_wire_messages.push(message);
@@ -991,6 +1029,17 @@ async fn run_prompt_body(
                 *settings.resource_turn = Some(permissions.resources.begin_turn());
                 settings.publish(permissions);
             }
+        }
+        // A request follows from here on. The results of the previous calls
+        // are all in place, and the input this turn adds comes after the notice.
+        if plugin_takeover.is_none() {
+            announce_permissions(
+                mid_convo_state,
+                permissions,
+                command_executor.as_ref(),
+                messages,
+                persist,
+            )?;
             for message in queued_for_turn.drain(..) {
                 let room_class = (message.intent == crate::protocol::MessageIntent::ChatOnly)
                     .then_some(crate::protocol::RoomMessageClass::Chitchat);
@@ -1089,6 +1138,7 @@ async fn run_prompt_body(
                 let message = Message::Notification {
                     text,
                     timestamp: unix_timestamp_ms(),
+                    display: true,
                 };
                 append_message(messages, message.clone(), persist)?;
                 emit_message_start_end(&message, sink)?;

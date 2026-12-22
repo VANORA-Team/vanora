@@ -250,6 +250,7 @@ impl UserInput {
             UserInputKind::Notification => Message::Notification {
                 text: self.text,
                 timestamp,
+                display: true,
             },
             UserInputKind::User if self.images.is_empty() => Message::UserAt {
                 text: self.text,
@@ -307,6 +308,9 @@ pub(crate) enum Message {
     Notification {
         text: String,
         timestamp: u64,
+        /// Whether clients show it. The model reads it either way.
+        #[serde(default = "shown", skip_serializing_if = "is_shown")]
+        display: bool,
     },
     Assistant {
         text: String,
@@ -331,6 +335,14 @@ pub(crate) enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay: Option<PiToolResultMessage>,
     },
+}
+
+fn shown() -> bool {
+    true
+}
+
+fn is_shown(display: &bool) -> bool {
+    *display
 }
 
 /// Persisted entry marker for an RPC bash result recorded as synthetic user text.
@@ -516,12 +528,13 @@ impl Message {
             Self::Notification {
                 text,
                 timestamp: recorded,
+                display,
             } => {
                 return Ok(serde_json::json!({
                     "role": "custom",
                     "customType": RUNTIME_NOTIFICATION_TYPE,
                     "content": text,
-                    "display": true,
+                    "display": display,
                     "timestamp": recorded,
                 }));
             }

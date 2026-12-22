@@ -366,6 +366,9 @@ pub(crate) struct SubagentStepCheckpoint {
     pub completed_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_value: Option<serde_json::Value>,
+    /// The permissions `messages` was told about, so a resumed step notices a change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_permissions: Option<crate::runtime::agent::AnnouncedPermissions>,
 }
 
 /// Full resumable checkpoint for a subagent run, kept in memory and mirrored to
@@ -2281,6 +2284,26 @@ impl StepProgress {
             checkpoint.steps[self.index].messages.push(message.clone());
             checkpoint.record_progress(self.index, &progress);
         });
+    }
+
+    /// The permissions this step's conversation was last told about.
+    pub(crate) fn announced_permissions(
+        &self,
+    ) -> Option<crate::runtime::agent::AnnouncedPermissions> {
+        lock(&self.run.checkpoint).steps[self.index]
+            .announced_permissions
+            .clone()
+    }
+
+    pub(crate) fn record_permissions(
+        &self,
+        announced: Option<crate::runtime::agent::AnnouncedPermissions>,
+    ) {
+        if self.announced_permissions() != announced {
+            self.run.update_checkpoint(|checkpoint| {
+                checkpoint.steps[self.index].announced_permissions = announced;
+            });
+        }
     }
 
     pub(crate) fn preparing(&self, activity: &str) {

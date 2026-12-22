@@ -964,7 +964,9 @@ fn pi_context(
             Message::UserAt {
                 text, timestamp, ..
             }
-            | Message::Notification { text, timestamp } => {
+            | Message::Notification {
+                text, timestamp, ..
+            } => {
                 close_pending_tool_calls(
                     &mut transcript,
                     &mut pending_tool_calls,

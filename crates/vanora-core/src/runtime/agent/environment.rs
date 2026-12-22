@@ -1,17 +1,28 @@
 //! What the model is told about where its tools and commands run.
+//!
+//! Every request's system prompt has an environment section. It replaces the
+//! previous one, while the conversation keeps what the previous permissions
+//! refused, so a change between two requests also adds a notice there.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use agent_sandbox::NetworkMode;
+use serde::{Deserialize, Serialize};
 
+use super::unix_timestamp_ms;
 use crate::runtime::{
-    permissions::{SandboxMode, SessionPermissions},
+    model::Message,
+    permissions::{ApprovalPolicy, SandboxMode, SessionPermissions},
     tool_command::{CommandConfinement, ToolCommandExecutor},
     tool_fs::{ToolPath, ToolWorkspace},
 };
 
 /// How the session's ordinary shell commands run.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 enum CommandAccess {
     /// The required sandbox is unavailable, so no command runs.
     Refused,
@@ -40,6 +51,90 @@ fn network_state(network: NetworkMode) -> &'static str {
         NetworkMode::ProxyOnly => "limited to allowed hosts",
         NetworkMode::Unrestricted => "available",
     }
+}
+
+/// The permissions a request runs under, as far as they decide which calls are
+/// refused. A grant is not part of them: the model asked for it and has seen
+/// the answer.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AnnouncedPermissions {
+    sandbox_mode: SandboxMode,
+    approval: ApprovalPolicy,
+    auto_review: bool,
+    plan: bool,
+    commands: CommandAccess,
+}
+
+impl AnnouncedPermissions {
+    fn current(permissions: &SessionPermissions, executor: &dyn ToolCommandExecutor) -> Self {
+        let axes = permissions.effective_axes();
+        Self {
+            sandbox_mode: axes.sandbox_mode,
+            approval: axes.approval,
+            auto_review: axes.auto_review,
+            plan: permissions.plan.is_active(),
+            commands: CommandAccess::current(permissions, executor),
+        }
+    }
+
+    fn notice(&self) -> String {
+        let plan = if self.plan { " (plan mode)" } else { "" };
+        let review = if self.auto_review {
+            " with automatic review"
+        } else {
+            ""
+        };
+        let commands = match self.commands {
+            CommandAccess::Refused => {
+                "Commands are refused, because the required sandbox is unavailable.".to_owned()
+            }
+            CommandAccess::Unconfined => "Commands run without a sandbox.".to_owned(),
+            CommandAccess::Sandboxed(None) => "Commands run in the sandbox.".to_owned(),
+            CommandAccess::Sandboxed(Some(network)) => {
+                format!(
+                    "Commands run in the sandbox, network {}.",
+                    network_state(network)
+                )
+            }
+        };
+        format!(
+            "Permissions changed: the sandbox mode is now `{}`{plan} and the approval policy is `{}`{review}. \
+             {commands} Refusals caused by the previous permissions no longer apply. Refusals by the user still hold.",
+            self.sandbox_mode, self.approval
+        )
+    }
+}
+
+/// The permissions the model knows in one conversation, shared with the
+/// callback that saves its messages. `None` until its first request.
+pub(crate) type AnnouncedState = Arc<Mutex<Option<AnnouncedPermissions>>>;
+
+/// Record what the next request tells the model, and return a notice if its
+/// earlier requests ran under other permissions.
+///
+/// Comparing with the last request, not with each setting, reports several
+/// changes once and a change that was undone not at all. The notice is a new
+/// message at the end, so the history before it and the provider's cache of it
+/// stay valid, and a runtime notification, which every provider accepts there.
+/// Clients do not show it: they show the setting itself.
+pub(super) fn permission_notice(
+    state: &AnnouncedState,
+    permissions: &SessionPermissions,
+    executor: &dyn ToolCommandExecutor,
+) -> Option<Message> {
+    let current = AnnouncedPermissions::current(permissions, executor);
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let changed = state.as_ref().is_some_and(|known| *known != current);
+    let notice = changed.then(|| Message::Notification {
+        text: current.notice(),
+        timestamp: unix_timestamp_ms(),
+        display: false,
+    });
+    *state = Some(current);
+    notice
 }
 
 /// A path on one line, without the verbatim prefix that canonical Windows

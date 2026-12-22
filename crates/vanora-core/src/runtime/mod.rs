@@ -197,9 +197,10 @@ pub use notification::{
 };
 pub use path_completion::complete_workspace_paths;
 pub(crate) use persistence::{
-    Persistence, active_message_entry_ids, append_conversation_message, append_session_entry,
-    append_session_entry_with_trigger, apply_session_working_directory, decode_persisted_session,
-    empty_session_snapshot, session_metadata,
+    ANNOUNCED_PERMISSIONS_FIELD, Persistence, active_conversation, active_message_entry_ids,
+    append_conversation_message, append_session_entry, append_session_entry_with_trigger,
+    apply_session_working_directory, decode_persisted_session, empty_session_snapshot,
+    session_metadata,
 };
 pub use persistence::{
     pi_iso_timestamp, session_additional_workspace_directories, session_working_directory,
