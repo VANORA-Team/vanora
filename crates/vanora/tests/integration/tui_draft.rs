@@ -307,7 +307,7 @@ fn fixture_terminal_with(
     fs::create_dir_all(&home).unwrap();
     fs::create_dir(&workspace).unwrap();
     // A decided workspace opens without the trust dialog.
-    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
+    vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
         .set(&workspace, false)
         .unwrap();
     if let Some(settings) = settings {
@@ -346,8 +346,8 @@ fn fixture_terminal_with(
 #[cfg(unix)]
 #[tokio::test]
 async fn im_reconnect_from_the_panel_survives_closing_the_terminal() -> anyhow::Result<()> {
-    use vanora::remote::RemotePeer;
-    use vanora::runtime::daemon;
+    use vanora_core::remote::RemotePeer;
+    use vanora_core::runtime::daemon;
     let tmp = tempfile::tempdir()?;
     let mut terminal = fixture_terminal(tmp.path(), "http://127.0.0.1:1/v1", None);
     let directory = tmp.path().join("home/.vanora");
@@ -391,7 +391,7 @@ async fn im_reconnect_from_the_panel_survives_closing_the_terminal() -> anyhow::
 #[cfg(unix)]
 async fn serve_legacy_core(directory: &Path) -> anyhow::Result<()> {
     use axum::{Json, Router, routing::get};
-    use vanora::runtime::daemon;
+    use vanora_core::runtime::daemon;
 
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -445,10 +445,10 @@ impl Drop for StopSharedCore {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_phone_joins_a_running_turn_steers_it_and_answers_its_question() -> anyhow::Result<()> {
     use anyhow::Context;
-    use vanora::protocol::{
+    use vanora_core::protocol::{
         InteractionKind, InteractionResponse, RpcCommand, RpcInputRecord, RpcOutputRecord,
     };
-    use vanora::runtime::daemon;
+    use vanora_core::runtime::daemon;
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let base = format!("http://{}/v1", listener.local_addr()?);
@@ -515,7 +515,7 @@ async fn a_phone_joins_a_running_turn_steers_it_and_answers_its_question() -> an
         .find("-----END CERTIFICATE-----")
         .context("the Core's certificate is cut short")?
         + "-----END CERTIFICATE-----".len();
-    let phone = vanora::remote::RemotePeer::with_core_pairing_certificate(
+    let phone = vanora_core::remote::RemotePeer::with_core_pairing_certificate(
         &endpoint.url,
         endpoint.token,
         &pem[begin..end],
@@ -592,7 +592,7 @@ async fn a_phone_joins_a_running_turn_steers_it_and_answers_its_question() -> an
 async fn a_tab_reconnects_to_the_restarted_shared_core() -> anyhow::Result<()> {
     use anyhow::Context;
     use std::process::Command;
-    use vanora::runtime::daemon;
+    use vanora_core::runtime::daemon;
 
     let release = Arc::new(Notify::new());
     // The fixture holds its first reply until released; this test has nothing to wait for.
@@ -648,7 +648,7 @@ async fn a_tab_reconnects_to_the_restarted_shared_core() -> anyhow::Result<()> {
 #[tokio::test]
 async fn relay_switch_replaces_legacy_core_only_after_confirmation() -> anyhow::Result<()> {
     use std::process::{Command, Stdio};
-    use vanora::runtime::daemon;
+    use vanora_core::runtime::daemon;
 
     if let Some(directory) = std::env::var_os("VANORA_TEST_LEGACY_CORE_DIR") {
         return serve_legacy_core(Path::new(&directory)).await;
@@ -721,7 +721,8 @@ fn workspace_trust_cancellation_exits_before_resume_without_saving() {
     let workspace = temp.path().join("unreviewed-project");
     fs::create_dir(&home).unwrap();
     fs::create_dir(&workspace).unwrap();
-    let store = vanora::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"));
+    let store =
+        vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"));
     // A missing session would fail if startup continued after cancelling the review.
     for keys in [b"\r".as_slice(), b"\x1b[B\x1b", b"\x03"] {
         let mut terminal = Terminal::open(
@@ -776,7 +777,7 @@ async fn tabs_opened_after_login_can_send_to_the_authenticated_model() {
     fs::create_dir(&home).unwrap();
     fs::create_dir(&workspace).unwrap();
     let agent_dir = home.join(".vanora");
-    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&agent_dir)
+    vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(&agent_dir)
         .set(&workspace, false)
         .unwrap();
     fs::write(

@@ -20,14 +20,14 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, sleep},
 };
-use vanora::im::{Bridge, ImConfig, forward_inbound, spawn_channels};
-use vanora::remote::RemotePeer;
-use vanora::runtime::{
+use vanora_core::im::{Bridge, ImConfig, forward_inbound, spawn_channels};
+use vanora_core::remote::RemotePeer;
+use vanora_core::runtime::{
     PermissionMode, ProviderApi, ProviderKind, RunConfig, SessionStore, ThinkingSelection,
     plugins::{PluginManager, PluginManifest},
 };
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora::wasm_host::{ScriptedAction, ScriptedPluginSpec, build_json_scripted_component};
+use vanora_core::server::{DurableManager, SessionManager, serve};
+use vanora_core::wasm_host::{ScriptedAction, ScriptedPluginSpec, build_json_scripted_component};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-im-bridge-test-token";
 const MODEL: &str = "deepseek-chat";
@@ -107,17 +107,18 @@ async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() 
         message
     };
     let dm = |text: &str| json!({"chat":{"id":42,"type":"private"}, "from":{"id":42}, "text":text});
-    let receive = async |inbound: &mut mpsc::Receiver<vanora::im::InboundRecord>, id, context| {
-        let record = tokio::time::timeout(WAIT, inbound.recv())
-            .await
-            .expect("the next native Telegram record")
-            .expect("open inbound channel");
-        let vanora::im::channel::AdapterRecord::Message(message) = &record.record else {
-            panic!("expected a Telegram message");
+    let receive =
+        async |inbound: &mut mpsc::Receiver<vanora_core::im::InboundRecord>, id, context| {
+            let record = tokio::time::timeout(WAIT, inbound.recv())
+                .await
+                .expect("the next native Telegram record")
+                .expect("open inbound channel");
+            let vanora_core::im::channel::AdapterRecord::Message(message) = &record.record else {
+                panic!("expected a Telegram message");
+            };
+            assert_eq!(message.event_id, id, "{context}");
+            record
         };
-        assert_eq!(message.event_id, id, "{context}");
-        record
-    };
     let next_reply = async |replies: &mut mpsc::UnboundedReceiver<Value>| {
         tokio::time::timeout(WAIT, replies.recv())
             .await
@@ -465,7 +466,7 @@ async fn two_authorized_chats_share_one_session_and_reply_to_the_origin() {
         .collect();
     let mut harness = Harness::start_with_groups(routes, PermissionMode::default(), groups).await;
     let peer = RemotePeer::new(&harness.server_url, OWNER_TOKEN).expect("peer");
-    let kind = vanora::im::channel::ChatKind::Group;
+    let kind = vanora_core::im::channel::ChatKind::Group;
     let delivered = |actions: &[Value], chat: &str, text: &str| {
         actions.iter().any(|action| {
             action["chat"]["id"] == chat
@@ -556,7 +557,7 @@ async fn two_authorized_chats_share_one_session_and_reply_to_the_origin() {
             delivered(actions, OPS, "**Status**") && delivered(actions, LAB, "**Status**")
         })
         .await;
-    let state = vanora::im::state::State::open(&harness.directory.join("state.sqlite"))
+    let state = vanora_core::im::state::State::open(&harness.directory.join("state.sqlite"))
         .expect("open bridge state");
     tokio::time::timeout(WAIT, async {
         while !state
@@ -607,7 +608,7 @@ async fn two_instances_resume_one_session_without_copying_or_reusing_approval_ca
     )
     .expect("write the ask rule");
     let room = "echo-chat";
-    let kind = vanora::im::channel::ChatKind::Dm;
+    let kind = vanora_core::im::channel::ChatKind::Dm;
     let has_text = |action: &Value, text: &str| {
         action["document"]["markdown"]
             .as_str()
@@ -756,10 +757,10 @@ async fn two_instances_resume_one_session_without_copying_or_reusing_approval_ca
 
 #[tokio::test]
 async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() {
-    use vanora::protocol::{
+    use vanora_core::protocol::{
         RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, StreamingBehavior,
     };
-    use vanora::remote::RemoteSessionReader;
+    use vanora_core::remote::RemoteSessionReader;
 
     async fn read_reply(reader: &mut RemoteSessionReader, id: &str) -> RpcResponse {
         tokio::time::timeout(WAIT, async {
@@ -1217,7 +1218,7 @@ async fn ordinary_chat_behavior_numbers_approvals_only_in_the_originating_chat()
 
 #[tokio::test]
 async fn ordinary_chat_behavior_can_narrow_group_input_but_not_grant_host_controls() {
-    use vanora::im::channel::ChatKind;
+    use vanora_core::im::channel::ChatKind;
 
     let (services, _package) = scripted_behavior(
         "echo",
@@ -1485,21 +1486,21 @@ impl Harness {
         sender: &str,
         event_id: &str,
         text: &str,
-        attachments: Vec<vanora::im::channel::Attachment>,
+        attachments: Vec<vanora_core::im::channel::Attachment>,
     ) {
         self.bridge
-            .ingest(vanora::im::InboundRecord {
+            .ingest(vanora_core::im::InboundRecord {
                 channel: channel.to_owned(),
-                record: vanora::im::channel::AdapterRecord::Message(Box::new(
-                    vanora::im::channel::MessageEvent {
+                record: vanora_core::im::channel::AdapterRecord::Message(Box::new(
+                    vanora_core::im::channel::MessageEvent {
                         event_id: event_id.to_owned(),
-                        chat: vanora::im::channel::ChatRef {
+                        chat: vanora_core::im::channel::ChatRef {
                             id: "echo-chat".to_owned(),
                             thread_id: None,
-                            kind: vanora::im::channel::ChatKind::Dm,
+                            kind: vanora_core::im::channel::ChatKind::Dm,
                             title: None,
                         },
-                        sender: vanora::im::channel::Sender {
+                        sender: vanora_core::im::channel::Sender {
                             id: sender.to_owned(),
                             name: Some(sender.to_owned()),
                             is_bot: false,
@@ -1522,7 +1523,7 @@ impl Harness {
     async fn ingest_in_chat(
         &self,
         chat_id: &str,
-        kind: vanora::im::channel::ChatKind,
+        kind: vanora_core::im::channel::ChatKind,
         sender: &str,
         event_id: &str,
         text: &str,
@@ -1535,18 +1536,18 @@ impl Harness {
             .next()
             .expect("a channel");
         self.bridge
-            .ingest(vanora::im::InboundRecord {
+            .ingest(vanora_core::im::InboundRecord {
                 channel: channel.name.clone(),
-                record: vanora::im::channel::AdapterRecord::Message(Box::new(
-                    vanora::im::channel::MessageEvent {
+                record: vanora_core::im::channel::AdapterRecord::Message(Box::new(
+                    vanora_core::im::channel::MessageEvent {
                         event_id: event_id.to_owned(),
-                        chat: vanora::im::channel::ChatRef {
+                        chat: vanora_core::im::channel::ChatRef {
                             id: chat_id.to_owned(),
                             thread_id: None,
                             kind,
                             title: None,
                         },
-                        sender: vanora::im::channel::Sender {
+                        sender: vanora_core::im::channel::Sender {
                             id: sender.to_owned(),
                             name: Some(sender.to_owned()),
                             is_bot: false,
@@ -1569,7 +1570,7 @@ impl Harness {
     async fn press(&self, event_id: &str, token: &str) {
         self.press_in_chat(
             "echo-chat",
-            vanora::im::channel::ChatKind::Dm,
+            vanora_core::im::channel::ChatKind::Dm,
             "owner",
             event_id,
             token,
@@ -1580,7 +1581,7 @@ impl Harness {
     async fn press_in_chat(
         &self,
         chat_id: &str,
-        kind: vanora::im::channel::ChatKind,
+        kind: vanora_core::im::channel::ChatKind,
         sender: &str,
         event_id: &str,
         token: &str,
@@ -1593,25 +1594,25 @@ impl Harness {
         &self,
         channel: &str,
         chat_id: &str,
-        kind: vanora::im::channel::ChatKind,
+        kind: vanora_core::im::channel::ChatKind,
         sender: &str,
         event_id: &str,
         token: &str,
     ) {
         self.bridge
-            .ingest(vanora::im::InboundRecord {
+            .ingest(vanora_core::im::InboundRecord {
                 channel: channel.to_owned(),
-                record: vanora::im::channel::AdapterRecord::Action(
-                    vanora::im::channel::ActionEvent {
+                record: vanora_core::im::channel::AdapterRecord::Action(
+                    vanora_core::im::channel::ActionEvent {
                         event_id: event_id.to_owned(),
                         action_id: format!("act-{event_id}"),
-                        chat: vanora::im::channel::ChatRef {
+                        chat: vanora_core::im::channel::ChatRef {
                             id: chat_id.to_owned(),
                             thread_id: None,
                             kind,
                             title: None,
                         },
-                        sender: vanora::im::channel::Sender {
+                        sender: vanora_core::im::channel::Sender {
                             id: sender.to_owned(),
                             name: Some(sender.to_owned()),
                             is_bot: false,
@@ -1841,8 +1842,8 @@ async fn image_paths_outside_the_spool_are_not_read() {
         .route("/v1/chat/completions", post(slow_text_reply))
         .with_state(requests.clone());
     let mut harness = Harness::start(routes, PermissionMode::default()).await;
-    let attachment = vanora::im::channel::Attachment {
-        kind: vanora::im::channel::AttachmentKind::Image,
+    let attachment = vanora_core::im::channel::Attachment {
+        kind: vanora_core::im::channel::AttachmentKind::Image,
         name: "secret.png".to_owned(),
         mime: Some("image/png".to_owned()),
         size: 16,
@@ -1908,7 +1909,7 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
     harness
         .ingest_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "stranger",
             "g-stranger",
             "hello from stranger",
@@ -1918,7 +1919,7 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
     harness
         .ingest_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "viewer",
             "g-viewer",
             "hello from viewer",
@@ -1935,7 +1936,7 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
     harness
         .ingest_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "alice",
             "g-chat-1",
             "/chat Bob grabbing lunch?",
@@ -1973,7 +1974,7 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
     let grants = peer.list_session_grants(&session_id).await.expect("grants");
     assert!(
         grants.iter().any(|grant| {
-            grant.permission == vanora::remote::RemoteGrantPermission::Message
+            grant.permission == vanora_core::remote::RemoteGrantPermission::Message
                 && grant.participant_name.as_deref() == Some("Alice")
         }),
         "Alice must authenticate via a server-minted `message` grant: {grants:?}"
@@ -1983,7 +1984,7 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
     harness
         .ingest_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "alice",
             "g-new-blocked",
             "/new",
@@ -2125,7 +2126,7 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
     harness
         .ingest_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "bob",
             "bob-checkin",
             "/chat checking in for deploy",
@@ -2161,7 +2162,7 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
     harness
         .ingest_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "alice",
             "alice-cmd",
             "@vanora ask Bob which region to deploy to and read notes.txt.",
@@ -2207,7 +2208,7 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
     harness
         .press_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "alice",
             "alice-wrong-answer",
             &us_east_token,
@@ -2228,7 +2229,7 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
     harness
         .press_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "bob",
             "bob-right-answer",
             &eu_west_token,
@@ -2282,7 +2283,7 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
     harness
         .press_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "alice",
             "alice-approve-blocked",
             &allow_once_token,
@@ -2302,7 +2303,7 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
     harness
         .press_in_chat(
             "team-group",
-            vanora::im::channel::ChatKind::Group,
+            vanora_core::im::channel::ChatKind::Group,
             "owner",
             "owner-approve-wrong-chat",
             &allow_once_token,
@@ -2323,7 +2324,7 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
     harness
         .press_in_chat(
             "owner-dm",
-            vanora::im::channel::ChatKind::Dm,
+            vanora_core::im::channel::ChatKind::Dm,
             "owner",
             "owner-approve-dm",
             &allow_once_token,

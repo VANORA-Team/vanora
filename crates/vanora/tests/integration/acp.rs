@@ -599,7 +599,7 @@ async fn linux_editor_must_opt_in_to_review_additional_sandbox_permissions() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let models = test_models(project.path(), &listener);
     let config = home.path().join(".vanora");
-    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config)
+    vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(&config)
         .set(project.path(), true)
         .unwrap();
     std::fs::write(config.join("settings.json"), r#"{"toolExposure":"full"}"#).unwrap();
@@ -812,7 +812,7 @@ async fn reads_editor_buffer_and_refuses_to_overwrite_its_unsaved_changes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn trusted_editor_can_forward_a_stdio_mcp_server_without_echoing_its_environment() {
-    use vanora::runtime::workspace_trust::WorkspaceTrustStore;
+    use vanora_core::runtime::workspace_trust::WorkspaceTrustStore;
 
     let project = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();

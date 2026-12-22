@@ -9,15 +9,15 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use vanora::runtime::{EntryId, SessionId, SessionMetadata, SessionSnapshot, SessionStore};
+use vanora_core::runtime::{EntryId, SessionId, SessionMetadata, SessionSnapshot, SessionStore};
 
 const PROVIDER: &str = "headless-session-fixture";
 const MODEL: &str = "fixture-model";
 
 #[tokio::test]
 async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_credentials() {
-    use vanora::protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
-    use vanora::remote::RemotePeer;
+    use vanora_core::protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
+    use vanora_core::remote::RemotePeer;
 
     struct Daemon<'a>(&'a TestProject);
     impl Daemon<'_> {
@@ -83,9 +83,10 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
         "daemon failed to start: {}",
         fs::read_to_string(startup_log).unwrap()
     );
-    let endpoint = vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))
-        .expect("read endpoint")
-        .expect("published endpoint");
+    let endpoint =
+        vanora_core::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))
+            .expect("read endpoint")
+            .expect("published endpoint");
     let log = fs::read_to_string(&log_path).expect("read daemon log");
     assert!(
         !log.contains(&endpoint.token),
@@ -101,7 +102,7 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
 
     let model = newly_created_remote_model(&owner).await;
     assert_eq!(model["provider"], "anthropic");
-    assert_eq!(model["id"], vanora::runtime::SIGNED_OUT_MODEL_ID);
+    assert_eq!(model["id"], vanora_core::runtime::SIGNED_OUT_MODEL_ID);
     assert!(
         owner
             .list_sessions()
@@ -133,7 +134,7 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
 
     let model = newly_created_remote_model(&owner).await;
     assert_eq!(model["provider"], "openai");
-    assert_ne!(model["id"], vanora::runtime::SIGNED_OUT_MODEL_ID);
+    assert_ne!(model["id"], vanora_core::runtime::SIGNED_OUT_MODEL_ID);
     assert!(
         owner
             .logout_provider("openai")
@@ -142,7 +143,7 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
     );
 
     let model = newly_created_remote_model(&owner).await;
-    assert_eq!(model["id"], vanora::runtime::SIGNED_OUT_MODEL_ID);
+    assert_eq!(model["id"], vanora_core::runtime::SIGNED_OUT_MODEL_ID);
 }
 
 #[test]
@@ -178,7 +179,7 @@ impl Core<'_> {
     fn start_lan(
         &self,
         listen: Option<std::net::SocketAddr>,
-    ) -> anyhow::Result<vanora::runtime::daemon::DaemonEndpoint> {
+    ) -> anyhow::Result<vanora_core::runtime::daemon::DaemonEndpoint> {
         use anyhow::{Context, ensure};
 
         let mut command = self.command();
@@ -200,7 +201,7 @@ impl Core<'_> {
             "start Core: {}",
             fs::read_to_string(startup_log)?
         );
-        vanora::runtime::daemon::read_daemon_endpoint(&self.0.0.join("daemon.json"))?
+        vanora_core::runtime::daemon::read_daemon_endpoint(&self.0.0.join("daemon.json"))?
             .context("Core did not publish an endpoint")
     }
 }
@@ -217,8 +218,8 @@ async fn daemon_restores_only_enabled_managed_accounts_and_reloads_one_at_a_time
 -> anyhow::Result<()> {
     use anyhow::Context;
     use std::net::TcpListener;
-    use vanora::im::setup::{self, SecretStorage, SetupPlan};
-    use vanora::remote::RemotePeer;
+    use vanora_core::im::setup::{self, SecretStorage, SetupPlan};
+    use vanora_core::remote::RemotePeer;
 
     let project = TestProject::new();
     let core = Core(&project);
@@ -231,7 +232,7 @@ async fn daemon_restores_only_enabled_managed_accounts_and_reloads_one_at_a_time
             String::from_utf8_lossy(&output.stderr)
         );
         let endpoint =
-            vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+            vanora_core::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
                 .context("no daemon endpoint")?;
         RemotePeer::new(&endpoint.url, endpoint.token)
     };
@@ -308,7 +309,7 @@ async fn daemon_restores_only_enabled_managed_accounts_and_reloads_one_at_a_time
 async fn lan_remote_default_pairs_once_across_multiple_interfaces() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::net::SocketAddr;
-    use vanora::client::{LanInvitation, RemoteServerClient};
+    use vanora_core::client::{LanInvitation, RemoteServerClient};
 
     let project = TestProject::new();
     let core = Core(&project);
@@ -353,7 +354,10 @@ async fn lan_remote_default_pairs_once_across_multiple_interfaces() -> anyhow::R
     let mut other = None;
     for interface in if_addrs::get_if_addrs()? {
         let ip = interface.ip();
-        if !interface.is_oper_up() || !vanora::protocol::lan::is_lan_ip(ip) || ip == primary.ip() {
+        if !interface.is_oper_up()
+            || !vanora_core::protocol::lan::is_lan_ip(ip)
+            || ip == primary.ip()
+        {
             continue;
         }
         let address = SocketAddr::new(ip, primary.port());
@@ -395,7 +399,7 @@ async fn lan_remote_default_pairs_once_across_multiple_interfaces() -> anyhow::R
 fn remote_turns_on_and_off_in_the_running_shared_core() -> anyhow::Result<()> {
     use anyhow::Context;
 
-    let ip = vanora::remote::options::default_lan_addresses()
+    let ip = vanora_core::remote::options::default_lan_addresses()
         .context("test needs an active private address")?[0]
         .ip();
     let project = TestProject::new();
@@ -408,7 +412,7 @@ fn remote_turns_on_and_off_in_the_running_shared_core() -> anyhow::Result<()> {
         json!({"remote": {"listen": format!("{ip}:0")}}).to_string(),
     )?;
     let endpoint = || {
-        vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+        vanora_core::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
             .context("the shared Core published no endpoint")
     };
     let status = || -> anyhow::Result<Vec<String>> {
@@ -446,7 +450,7 @@ fn remote_turns_on_and_off_in_the_running_shared_core() -> anyhow::Result<()> {
 async fn whole_core_options_configure_a_conversation_in_the_running_core() -> anyhow::Result<()> {
     use anyhow::Context;
     use axum::{Json, Router, http::HeaderMap, routing::post};
-    use vanora::protocol::{RpcCommand, RpcInputRecord};
+    use vanora_core::protocol::{RpcCommand, RpcInputRecord};
 
     let project = TestProject::new();
     let core = Core(&project);
@@ -485,9 +489,10 @@ async fn whole_core_options_configure_a_conversation_in_the_running_core() -> an
         .stdout(Stdio::null())
         .status()?;
     assert!(status.success(), "the Core did not start");
-    let endpoint = vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
-        .context("the Core published no endpoint")?;
-    let owner = vanora::remote::RemotePeer::new(&endpoint.url, endpoint.token)?;
+    let endpoint =
+        vanora_core::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+            .context("the Core published no endpoint")?;
+    let owner = vanora_core::remote::RemotePeer::new(&endpoint.url, endpoint.token)?;
 
     let launch = [
         "--provider",
@@ -532,10 +537,10 @@ async fn lan_remote_disable_keeps_core_and_pairings_for_reenable() -> anyhow::Re
     use ring::signature::{ED25519, UnparsedPublicKey};
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     use sha2::{Digest, Sha256};
-    use vanora::client::{
+    use vanora_core::client::{
         LanInvitation, RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError,
     };
-    use vanora::protocol::lan::{PairingRequest, PairingResponse};
+    use vanora_core::protocol::lan::{PairingRequest, PairingResponse};
 
     #[track_caller]
     fn assert_disabled<T>(result: anyhow::Result<T>) {
@@ -555,7 +560,7 @@ async fn lan_remote_disable_keeps_core_and_pairings_for_reenable() -> anyhow::Re
 
     let ip = if_addrs::get_if_addrs()?
         .into_iter()
-        .find(|item| item.is_oper_up() && vanora::protocol::lan::is_direct_ip(item.ip()))
+        .find(|item| item.is_oper_up() && vanora_core::protocol::lan::is_direct_ip(item.ip()))
         .context("test needs an active interface with a private IP")?
         .ip();
     let project = TestProject::new();
@@ -696,7 +701,7 @@ async fn lan_remote_disable_keeps_core_and_pairings_for_reenable() -> anyhow::Re
 #[ignore = "requires VANORA_TEST_RELAY_BIN and a private network interface"]
 async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
-    use vanora::client::{
+    use vanora_core::client::{
         LanHostCredentials, LanInvitation, RemoteServerClient, RemoteServerHttpError,
         relay::{RelayHostCredentials, RelayPairingCode, RelaySettings},
     };
@@ -728,7 +733,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
                     Ok(Paired::Direct(invite.pair(device.into()).await?))
                 }
                 Self::Relay => {
-                    let endpoint = vanora::runtime::daemon::read_daemon_endpoint(
+                    let endpoint = vanora_core::runtime::daemon::read_daemon_endpoint(
                         &core.0.0.join("daemon.json"),
                     )?
                     .context("missing Core endpoint")?;
@@ -876,7 +881,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     let interfaces = if_addrs::get_if_addrs()?;
     let interface = interfaces
         .iter()
-        .find(|item| item.is_oper_up() && vanora::protocol::lan::is_direct_ip(item.ip()))
+        .find(|item| item.is_oper_up() && vanora_core::protocol::lan::is_direct_ip(item.ip()))
         .context("test needs an active interface with a private IP")?;
     #[cfg(windows)]
     let interface_id = &interface.adapter_name;
@@ -1050,7 +1055,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             Route::Direct => {
                 expired(reuse);
                 let expired_link = issue()?;
-                rusqlite::Connection::open(vanora::runtime::storage::state_path(&config))?
+                rusqlite::Connection::open(vanora_core::runtime::storage::state_path(&config))?
                     .execute("UPDATE lan_invitation SET expires_ms = 0", [])?;
                 expired(
                     route
@@ -1077,7 +1082,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
         );
         assert_eq!(
             newly_created_remote_model(&client).await["id"],
-            vanora::runtime::SIGNED_OUT_MODEL_ID
+            vanora_core::runtime::SIGNED_OUT_MODEL_ID
         );
         clients.push((paired, device));
     }
@@ -1110,7 +1115,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     let direct = lan.client(&settings)?;
     assert_eq!(
         newly_created_remote_model(&direct).await["id"],
-        vanora::runtime::SIGNED_OUT_MODEL_ID
+        vanora_core::runtime::SIGNED_OUT_MODEL_ID
     );
     revoke(lan_name)?;
     expired(
@@ -1121,7 +1126,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             .context("revoked direct credentials worked")?,
     );
     assert_eq!(
-        vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+        vanora_core::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
             .context("Core disappeared")?
             .pid,
         endpoint.pid,
@@ -1130,8 +1135,8 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn newly_created_remote_model(owner: &vanora::remote::RemotePeer) -> Value {
-    use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
+async fn newly_created_remote_model(owner: &vanora_core::remote::RemotePeer) -> Value {
+    use vanora_core::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
 
     let id = owner
         .create_session()
@@ -2756,7 +2761,9 @@ async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
             })
     );
     let settings = project.1.join(".vanora/settings.json");
-    assert!(vanora::runtime::read_settings_value_at(&settings).unwrap()["enabledModels"].is_null());
+    assert!(
+        vanora_core::runtime::read_settings_value_at(&settings).unwrap()["enabledModels"].is_null()
+    );
 
     stdin
         .write_all(b"{\"type\":\"abort\",\"id\":\"abort\"}\n")
@@ -2765,7 +2772,7 @@ async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
     let save = read_scoped_rpc_response(&mut stdout, "save").await;
     assert_eq!(save["success"], true, "{save}");
     assert_eq!(
-        vanora::runtime::read_settings_value_at(&settings).unwrap()["enabledModels"],
+        vanora_core::runtime::read_settings_value_at(&settings).unwrap()["enabledModels"],
         json!([format!("{PROVIDER}/{replacement}:off")]),
     );
     drop(held_request);
@@ -3284,7 +3291,7 @@ async fn host_file_tools_enforce_sandbox_policy() -> anyhow::Result<()> {
     let project = TestProject::new();
     let root = dunce::canonicalize(&project.0)?;
     let config = project.1.join(".vanora");
-    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config).set(&root, true)?;
+    vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(&config).set(&root, true)?;
     fs::write(config.join("settings.json"), r#"{"toolExposure":"full"}"#)?;
     let hidden = root.join("hidden");
     let locked = root.join("locked.txt");
@@ -3409,7 +3416,7 @@ async fn host_file_denials_require_a_confined_shell() -> anyhow::Result<()> {
     ] {
         let project = TestProject::new();
         let config = project.1.join(".vanora");
-        vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config)
+        vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(&config)
             .set(&project.0, true)?;
         fs::write(
             config.join("permissions.json"),
@@ -3508,7 +3515,7 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
         status["isReady"], true,
         "Linux sandbox prerequisites: {status}"
     );
-    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
+    vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
         .set(&workspace, true)?;
     fs::write(
         home.join(".vanora/settings.json"),
@@ -3812,7 +3819,8 @@ async fn sandbox_reports_host_support_separately_from_allowed_requests() -> anyh
         r#"{"network":"proxy-only","proxyDomains":{"packages.example.org":"allow"}}"#,
     )?;
     let config = project.1.join(".vanora");
-    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config).set(&project.0, true)?;
+    vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(&config)
+        .set(&project.0, true)?;
     serde_json::to_writer(
         File::options()
             .create_new(true)
@@ -3860,7 +3868,8 @@ async fn rpc_resource_grants_follow_owner_decisions_across_turns() -> anyhow::Re
     fs::create_dir(&denied)?;
     fs::write(input.join("file"), "fixture")?;
     let config = home.join(".vanora");
-    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config).set(&project.0, true)?;
+    vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(&config)
+        .set(&project.0, true)?;
     let policy = home.join(".config/vanora/sandbox");
     fs::create_dir_all(&policy)?;
     fs::write(

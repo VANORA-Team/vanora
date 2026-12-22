@@ -10,11 +10,11 @@ use tokio::{
     sync::{mpsc, watch},
     time::{sleep, timeout},
 };
-use vanora::im::channel::{
+use vanora_core::im::channel::{
     ActionOptions, AdapterRecord, BridgeRecord, Button, ButtonStyle, ChatKind, ChatRef, Document,
     PostAction,
 };
-use vanora::im::{ChannelConfig, ImConfig, ServerConfig, spawn_channels};
+use vanora_core::im::{ChannelConfig, ImConfig, ServerConfig, spawn_channels};
 
 fn config(command: &[&str]) -> ImConfig {
     ImConfig {
@@ -211,7 +211,7 @@ async fn a_standalone_adapter_gets_only_its_configured_environment() {
         io::{AsyncBufReadExt, BufReader},
         process::Command,
     };
-    use vanora::im::channel::{Capabilities, Hello, PROTOCOL_VERSION};
+    use vanora_core::im::channel::{Capabilities, Hello, PROTOCOL_VERSION};
 
     fn vanora(directory: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vanora"));
