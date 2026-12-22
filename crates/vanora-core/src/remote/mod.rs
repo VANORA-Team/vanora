@@ -4,7 +4,15 @@
 //! can send commands and respond to interaction requests such as permission
 //! checks and host task delegation, independently of the TUI.
 
-use std::{error::Error, fmt, sync::Arc, time::Duration};
+use std::{
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 
 use crate::protocol::{
     MAX_RPC_REQUEST_ID_BYTES, MAX_SESSION_IMPORT_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
@@ -14,7 +22,7 @@ use crate::protocol::{
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
+use futures_util::{Sink, SinkExt, Stream, StreamExt, stream::SplitSink, stream::SplitStream};
 use reqwest::{Client as HttpClient, Url};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 use serde::{Deserialize, Serialize};
@@ -24,7 +32,8 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_with_config,
+    connect_async_tls_with_config,
     tungstenite::{
         Error as WebSocketError, Message,
         client::IntoClientRequest,
@@ -277,7 +286,59 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES;
 
-type RawSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+enum RawSocket {
+    Tcp(WebSocketStream<MaybeTlsStream<TcpStream>>),
+    #[cfg(unix)]
+    Unix(WebSocketStream<tokio::net::UnixStream>),
+}
+
+impl Stream for RawSocket {
+    type Item = Result<Message, WebSocketError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_next(cx),
+            #[cfg(unix)]
+            Self::Unix(socket) => Pin::new(socket).poll_next(cx),
+        }
+    }
+}
+
+impl Sink<Message> for RawSocket {
+    type Error = WebSocketError;
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_ready(cx),
+            #[cfg(unix)]
+            Self::Unix(socket) => Pin::new(socket).poll_ready(cx),
+        }
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).start_send(item),
+            #[cfg(unix)]
+            Self::Unix(socket) => Pin::new(socket).start_send(item),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(socket) => Pin::new(socket).poll_flush(cx),
+        }
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_close(cx),
+            #[cfg(unix)]
+            Self::Unix(socket) => Pin::new(socket).poll_close(cx),
+        }
+    }
+}
 type SessionSocketWriter = SplitSink<SessionSocket, Message>;
 type SessionSocketReader = SplitStream<SessionSocket>;
 
@@ -322,6 +383,7 @@ pub struct RemotePeer {
     device: Option<Arc<devices::Device>>,
     http: HttpClient,
     websocket_tls: Option<Arc<ClientConfig>>,
+    unix_socket: Option<Arc<PathBuf>>,
     relay: Option<Arc<relay::Forwarder>>,
     host_coordination: bool,
     participant_name: Option<String>,
@@ -379,6 +441,40 @@ impl RemotePeer {
             bearer_token,
             device,
             websocket_tls: None,
+            unix_socket: None,
+            relay: None,
+            host_coordination: false,
+            participant_name: None,
+            vanora_extensions: false,
+            pi_history: false,
+        })
+    }
+
+    /// Configure a local owner connection over a Unix domain socket.
+    ///
+    /// The socket carries the same HTTP and WebSocket contract as loopback,
+    /// but is not exposed to the network. The owner token is still required.
+    #[cfg(unix)]
+    pub fn local_unix(path: impl AsRef<Path>, bearer_token: impl Into<String>) -> Result<Self> {
+        let bearer_token = bearer_token.into();
+        if bearer_token.trim().is_empty() {
+            bail!("Vanora server bearer token must not be empty");
+        }
+        HeaderValue::from_str(&format!("Bearer {bearer_token}"))
+            .context("Vanora server bearer token is not valid for an HTTP header")?;
+        let base_url = Url::parse("http://localhost/")?;
+        let socket_path = path.as_ref().to_path_buf();
+        let http = http_client_builder_for(&base_url)
+            .unix_socket(socket_path.clone())
+            .build()
+            .context("build Vanora local Unix HTTP client")?;
+        Ok(Self {
+            base_url,
+            bearer_token: Some(bearer_token),
+            device: None,
+            http,
+            websocket_tls: None,
+            unix_socket: Some(Arc::new(socket_path)),
             relay: None,
             host_coordination: false,
             participant_name: None,
@@ -414,6 +510,7 @@ impl RemotePeer {
             device: self.device.clone(),
             http: self.http.clone(),
             websocket_tls: self.websocket_tls.clone(),
+            unix_socket: self.unix_socket.clone(),
             relay: self.relay.clone(),
             host_coordination: false,
             participant_name: None,
@@ -1176,18 +1273,46 @@ impl RemotePeer {
             .max_message_size(Some(max_message_bytes))
             .max_frame_size(Some(max_message_bytes))
             .max_write_buffer_size(max_message_bytes + 256 * 1024);
-        let connector = self
-            .websocket_tls
-            .as_ref()
-            .map(|config| Connector::Rustls(Arc::clone(config)));
-        let (socket, response) = timeout(
-            CONNECT_TIMEOUT,
-            connect_async_tls_with_config(request, Some(websocket_config), false, connector),
-        )
-        .await
-        .context("timed out opening Vanora WebSocket")?
-        .map_err(websocket_connect_error)
-        .context("connect to Vanora WebSocket")?;
+        let (socket, response) = if let Some(socket_path) = &self.unix_socket {
+            #[cfg(unix)]
+            {
+                let stream = timeout(
+                    CONNECT_TIMEOUT,
+                    tokio::net::UnixStream::connect(socket_path.as_path()),
+                )
+                .await
+                .context("timed out connecting to Vanora Unix socket")?
+                .context("connect to Vanora Unix socket")?;
+                let (socket, response) = timeout(
+                    CONNECT_TIMEOUT,
+                    client_async_with_config(request, stream, Some(websocket_config)),
+                )
+                .await
+                .context("timed out opening Vanora WebSocket")?
+                .map_err(websocket_connect_error)
+                .context("connect to Vanora WebSocket")?;
+                (RawSocket::Unix(socket), response)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = socket_path;
+                bail!("Vanora local Unix socket connections require Unix");
+            }
+        } else {
+            let connector = self
+                .websocket_tls
+                .as_ref()
+                .map(|config| Connector::Rustls(Arc::clone(config)));
+            let (socket, response) = timeout(
+                CONNECT_TIMEOUT,
+                connect_async_tls_with_config(request, Some(websocket_config), false, connector),
+            )
+            .await
+            .context("timed out opening Vanora WebSocket")?
+            .map_err(websocket_connect_error)
+            .context("connect to Vanora WebSocket")?;
+            (RawSocket::Tcp(socket), response)
+        };
         let selected_protocol = response
             .headers()
             .get(header::SEC_WEBSOCKET_PROTOCOL)

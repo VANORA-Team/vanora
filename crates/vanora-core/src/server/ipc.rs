@@ -1748,6 +1748,35 @@ mod tests {
         drop(directory);
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_peer_local_unix_serves_http_and_session_websocket() {
+        let (directory, token, endpoint_path, _address, stop_tx, server) =
+            start_test_server().await;
+        let peer = crate::remote::RemotePeer::local_unix(&endpoint_path, &token)
+            .expect("build local Unix peer");
+        let health = peer.health().await.expect("health over Unix socket");
+        assert_eq!(health.protocol_version, crate::protocol::PROTOCOL_VERSION);
+        let access = peer.access().await.expect("access over Unix socket");
+        assert!(access.is_owner());
+        let session_id = peer
+            .create_session()
+            .await
+            .expect("create session over Unix socket");
+        let connection = peer
+            .connect_session(&session_id)
+            .await
+            .expect("connect session WebSocket over Unix socket");
+        assert_eq!(connection.session_id(), session_id);
+        let _ = stop_tx.send(());
+        tokio::time::timeout(WAIT, server)
+            .await
+            .expect("server shutdown timeout")
+            .expect("join server")
+            .expect("server result");
+        drop(directory);
+    }
+
     async fn local_channel_probe(channel: Option<axum::Extension<LocalChannel>>) -> &'static str {
         match channel {
             Some(axum::Extension(channel)) if channel.is_trusted() => "trusted-unix",

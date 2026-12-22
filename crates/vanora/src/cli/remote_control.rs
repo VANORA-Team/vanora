@@ -28,7 +28,7 @@ use crossterm::{
 };
 use url::{Host, Url};
 
-use super::daemon::{daemon_status, live_daemon_endpoint, start_daemon};
+use super::daemon::{daemon_status, live_daemon_discovery, live_daemon_endpoint, start_daemon};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1026,8 +1026,17 @@ async fn im_test(service: String, text: String) -> Result<serde_json::Value> {
 #[cfg(feature = "tui")]
 pub(crate) fn local_owner_client() -> Result<RemoteServerClient> {
     let path = daemon_file_path()?;
-    let endpoint =
-        live_daemon_endpoint(&path)?.context("start the local Core with `vanora daemon start`")?;
+    let discovery =
+        live_daemon_discovery(&path)?.context("start the local Core with `vanora daemon start`")?;
+    #[cfg(unix)]
+    if let Some(local) = discovery
+        .local_endpoints
+        .iter()
+        .find(|endpoint| endpoint.kind() == "unix" && endpoint.path().exists())
+    {
+        return RemoteServerClient::local_unix(local.path(), &discovery.endpoint.token);
+    }
+    let endpoint = discovery.endpoint;
     if let Some(certificate) = managed_certificate(&path, &endpoint)? {
         return managed_client(&endpoint, &certificate);
     }
@@ -1075,6 +1084,41 @@ mod tests {
             panic!("expected the start command");
         };
         args
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_owner_client_prefers_discovered_unix_endpoint() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let endpoint = DaemonEndpoint {
+            url: format!("http://{}", listener.local_addr()?),
+            additional_lan_addresses: Vec::new(),
+            token: "owner-token-with-at-least-32-visible-ascii-chars".to_owned(),
+            pid: std::process::id(),
+            pid_start_ticks: None,
+            core_identity: None,
+        };
+        let socket = directory.path().join("core.sock");
+        std::fs::write(&socket, b"")?;
+        let path = directory.path().join("daemon.json");
+        crate::runtime::daemon::write_daemon_endpoint_with_local_endpoints(
+            &path,
+            &endpoint,
+            vec![crate::runtime::daemon::LocalEndpoint::unix(socket)],
+        )?;
+        let previous = std::env::var_os("VANORA_DAEMON_FILE");
+        // SAFETY: this test runs under the CLI test harness and restores the
+        // environment variable before returning.
+        unsafe { std::env::set_var("VANORA_DAEMON_FILE", &path) };
+        let client = local_owner_client();
+        match previous {
+            Some(value) => unsafe { std::env::set_var("VANORA_DAEMON_FILE", value) },
+            None => unsafe { std::env::remove_var("VANORA_DAEMON_FILE") },
+        }
+        let client = client?;
+        assert_eq!(client.server_authority(), "localhost");
+        Ok(())
     }
 
     #[test]
