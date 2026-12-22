@@ -456,6 +456,15 @@ impl SubagentRunCheckpoint {
         }
     }
 
+    /// The containers of the isolated worktrees this run's agents worked in.
+    pub(crate) fn worktree_containers(&self) -> impl Iterator<Item = &PathBuf> {
+        self.shared_worktree_container.iter().chain(
+            self.steps
+                .iter()
+                .filter_map(|step| step.worktree_container.as_ref()),
+        )
+    }
+
     pub(crate) fn invocation(&self) -> SubagentInvocation {
         let mut tasks = self
             .tasks
@@ -2081,9 +2090,23 @@ struct WorkflowSubagentState {
     stopping: bool,
     settled_children: Vec<BackgroundSubagentSnapshot>,
     children: Vec<RunHandle>,
+    delivered_checkouts: Vec<PathBuf>,
 }
 
 impl WorkflowSubagents {
+    /// Record the container of a delivered checkout that stays on disk for
+    /// later steps, so the workflow can remove it when it completes.
+    pub(crate) fn hold_checkout(&self, container: PathBuf) {
+        let mut state = lock(&self.0);
+        if !state.delivered_checkouts.contains(&container) {
+            state.delivered_checkouts.push(container);
+        }
+    }
+
+    pub(crate) fn take_checkouts(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut lock(&self.0).delivered_checkouts)
+    }
+
     pub(crate) fn attach_settled(&self, snapshot: BackgroundSubagentSnapshot) {
         let mut state = lock(&self.0);
         if !state

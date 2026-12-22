@@ -1114,6 +1114,17 @@ async fn foreground_subagent_cancelled_by_esc_resumes_conversation_and_worktree(
         BackgroundSubagentStatus::Completed
     );
     assert!(!repo.join("work.txt").exists());
+    // The cancelled child kept its worktree for this resume. A completed one
+    // leaves its branch.
+    let saved = manager.recovery_checkpoint(&task_id).unwrap();
+    let containers = saved.worktree_containers().collect::<Vec<_>>();
+    assert_eq!(containers.len(), 1);
+    assert!(!containers[0].join("worktree").exists());
+    let branch = format!(
+        "refs/heads/vanora/subagent/{}",
+        containers[0].file_name().unwrap().to_str().unwrap()
+    );
+    git(&["cat-file", "-e", &format!("{branch}:work2.txt")]);
 }
 
 #[tokio::test]

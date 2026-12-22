@@ -13,7 +13,8 @@ Model-facing tools:
 - `task_list`, `task_get`, `task_stop`, `send_message`: inspect, stop, and
   message tasks.
 - `list_agents`: list available roles.
-- `agent_workspaces`: list retained Git worktrees.
+- `agent_workspaces`: list isolated Git worktrees and the branches of removed
+  ones.
 
 ## Definitions
 
@@ -235,6 +236,25 @@ External `cwd` paths follow the session's permission policy (waiting for
 approval if prompted). Ignored files listed in `.worktreeinclude` at the repo
 root are copied into new worktrees.
 
+When a child completes, Vanora commits its remaining changes to its branch
+(`vanora/subagent/<id>`), saves a patch, and removes the worktree. Ignored
+files, such as build output, are removed with it. A child that changed nothing
+leaves no branch either. The branch stays until you delete it. A follow-up
+recreates the worktree from the branch, or from the delivered commit if the
+branch is gone.
+
+The worktree stays on disk if:
+
+- The child failed or was cancelled or interrupted, so it can resume.
+- The worktree holds work the branch cannot, such as edits inside a Git
+  submodule, a nested repository, a stash, or commits on another branch. The
+  result names the reason.
+- The child is a [workflow](#workflow) step. Its worktree is removed when the
+  workflow completes, unless a later step changed it.
+
+Vanora keeps at most 15 such worktrees per repository and removes the oldest
+when it creates another. Use `agent_workspaces` to list them.
+
 ## Messages and task options
 
 `send_message` queues in-memory input for a running task (lost on restart;
@@ -391,7 +411,9 @@ on line 1 via `// @options: {"timeout_ms": 120000}`.
   worktree step modifies files and returns an object, Vanora attaches
   `_worktree` (`branch`, `path`, `patch`, `source_snapshot`, `changed_paths`)
   so later stages (such as a review/repair loop with `cwd` +
-  `isolation: "direct"`) can target that branch.
+  `isolation: "direct"`) can target that branch. The worktree at `path` is
+  removed when the workflow completes; `branch` and `patch` remain. A failed or
+  cancelled run keeps it for `resume`.
 - Saved conversations persist workflow records (`wf-<uuid>`), scripts, `args`,
   completed `agent()` outputs, and child task IDs. Interrupted runs never
   auto-restart on reopen. Call `workflow` with `action: "resume"` and `run_id`

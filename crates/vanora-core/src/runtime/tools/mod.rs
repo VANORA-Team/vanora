@@ -75,7 +75,7 @@ use crate::runtime::{
         BackgroundSubagentStatus, MISSING_SUBAGENT_RESULT, RunHandle, StepProgress,
         execute_selected_subagent_invocation, subagent_target,
     },
-    subagent_workspace::IsolatedSubagentWorkspace,
+    subagent_workspace::{CheckoutRetention, IsolatedSubagentWorkspace, WorktreeDelivery},
     subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
     tool_command::{FailureNote, ToolCommandCompletion, ToolCommandExecutor},
     tool_fs::{ToolWorkspace, task_path_within_checkout, workspace_relative_absolute_path},
@@ -2228,6 +2228,15 @@ impl SubagentResumePlan {
         }))
     }
 
+    /// Whether no step besides `selected` still has work to do. The steps of a
+    /// chain share a checkout, so one that has not completed still needs it.
+    fn other_steps_completed(&self, selected: usize) -> bool {
+        self.step_snapshots.iter().enumerate().all(|(index, step)| {
+            index == selected
+                || step.status == crate::runtime::subagent_runtime::SubagentStepStatus::Completed
+        })
+    }
+
     pub(super) fn selection(&self, run: Option<&RunHandle>) -> Option<(usize, String)> {
         let index = run?.selected_child()?;
         let previous = index
@@ -3523,13 +3532,18 @@ async fn execute_subagent_work(
                             prompt_override,
                         )
                         .await;
-                        let delivery = match isolated.finish().await {
-                            Ok(delivery) => delivery,
-                            Err(error) => {
-                                let delivery = isolated.failure_delivery(&format!("{error:#}"));
+                        let delivery = match deliver_isolated_work(
+                            isolated,
+                            &permission,
+                            result.is_ok(),
+                        )
+                        .await
+                        {
+                            Ok(delivery) => delivery.summary,
+                            Err(delivery) => {
                                 let error = match result {
-                                    Ok(_) => delivery,
-                                    Err(error) => format!("{error:#}\n\n{delivery}"),
+                                    Ok(_) => format!("{delivery:#}"),
+                                    Err(error) => format!("{error:#}\n\n{delivery:#}"),
                                 };
                                 if let Some(step) = &step {
                                     step.finished(&Err(error.clone()), cancellation.is_cancelled());
@@ -3566,6 +3580,10 @@ async fn execute_subagent_work(
             if let Some(run) = &run {
                 run.set_shared_worktree(isolated.container_path().to_path_buf());
             }
+            let others_completed = match (resume, &selected) {
+                (Some(plan), Some((index, _))) => plan.other_steps_completed(*index),
+                _ => true,
+            };
             let results =
                 execute_selected_subagent_invocation(&invocation, selected, |index, task| {
                     let completed = resume.and_then(|plan| plan.completed_step(index));
@@ -3614,11 +3632,12 @@ async fn execute_subagent_work(
                 .await?;
             let (mut output, mut any_error) =
                 format_subagent_results(results, &definitions, &config);
-            let delivery = match isolated.finish().await {
-                Ok(delivery) => delivery,
+            let completed = !any_error && others_completed;
+            let delivery = match deliver_isolated_work(isolated, &permission, completed).await {
+                Ok(delivery) => delivery.summary,
                 Err(error) => {
                     any_error = true;
-                    isolated.failure_delivery(&format!("{error:#}"))
+                    format!("{error:#}")
                 }
             };
             output.push_str("\n\n");
@@ -3696,6 +3715,28 @@ async fn execute_unisolated_work(
     })
     .await?;
     Ok(format_subagent_results(results, &definitions, &config))
+}
+
+/// Deliver the work of an isolated child. Its checkout stays only for a later
+/// step of its workflow, or to resume work that has not `completed`.
+async fn deliver_isolated_work(
+    isolated: IsolatedSubagentWorkspace,
+    permission: &ChildPermission,
+    completed: bool,
+) -> Result<WorktreeDelivery> {
+    let retention = match &permission.workflow {
+        _ if !completed => CheckoutRetention::ForResume,
+        Some(_) => CheckoutRetention::UntilWorkflowCompletes,
+        None => CheckoutRetention::Remove,
+    };
+    let container = isolated.container_path().to_path_buf();
+    let delivery = isolated.finish_delivery(retention).await?;
+    if retention == CheckoutRetention::UntilWorkflowCompletes
+        && let Some(workflow) = &permission.workflow
+    {
+        workflow.hold_checkout(container);
+    }
+    Ok(delivery)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1467,6 +1467,20 @@ mod tests {
             "original\n",
             "default workflow worker must not mutate the parent Git checkout"
         );
+        assert_eq!(
+            subagent_checkouts(&fixture.path().join("data")),
+            0,
+            "no step of the completed workflow needs the worker's checkout"
+        );
+    }
+
+    /// The subagent checkouts on disk for the data directory `data`.
+    fn subagent_checkouts(data: &std::path::Path) -> usize {
+        std::fs::read_dir(data.join("subagent-worktrees"))
+            .unwrap()
+            .flat_map(|repository| std::fs::read_dir(repository.unwrap().path()).unwrap())
+            .filter(|container| container.as_ref().unwrap().path().join("worktree").exists())
+            .count()
     }
 
     #[tokio::test]
@@ -1768,6 +1782,23 @@ mod tests {
                         &[json!({"type": "text", "text": "scan-done"})],
                         "end_turn",
                     )
+                } else if first_prompt.contains("Write notes.txt") {
+                    if messages.len() == 1 {
+                        workflow_child_response(
+                            &[json!({
+                                "type": "tool_use",
+                                "id": "write_notes",
+                                "name": "write",
+                                "input": {"path": "notes.txt", "content": "notes\n"}
+                            })],
+                            "tool_use",
+                        )
+                    } else {
+                        workflow_child_response(
+                            &[json!({"type": "text", "text": "notes-done"})],
+                            "end_turn",
+                        )
+                    }
                 } else if first_prompt.contains("Edit draft.txt") {
                     if messages.len() == 1 {
                         workflow_child_response(
@@ -1800,6 +1831,7 @@ mod tests {
             const [scan, edit] = await parallel([
                 agent({ agent: "explorer", cwd: args.repo, task: "Scan repo" }),
                 agent({ agent: "worker", cwd: args.repo, isolation: "worktree", task: "Edit draft.txt" }),
+                agent({ agent: "worker", cwd: args.repo, isolation: "worktree", task: "Write notes.txt" }),
             ]);
             phase("Stage 2");
             const summary = await agent({
@@ -1829,17 +1861,19 @@ mod tests {
             .expect("workflow run_id")
             .to_owned();
 
-        timeout(Duration::from_secs(8), async {
+        // Creating and delivering worktrees runs many Git processes, which take
+        // long on a busy machine. The limits only end a run that hangs.
+        let hang = Duration::from_secs(60);
+        timeout(hang, async {
             worker_turn2.notified().await;
             loop {
                 {
                     let runs = updates.borrow_and_update();
-                    let scan_done = runs.iter().any(|run| {
-                        run.status.as_str() == "completed"
-                            && run
-                                .steps
-                                .iter()
-                                .any(|step| step.prompt.contains("Scan repo"))
+                    let finished = ["Scan repo", "Write notes.txt"].iter().all(|task| {
+                        runs.iter().any(|run| {
+                            run.status.as_str() == "completed"
+                                && run.steps.iter().any(|step| step.prompt.contains(task))
+                        })
                     });
                     let worker_waiting = runs.iter().any(|run| {
                         run.status.as_str() == "running"
@@ -1847,7 +1881,7 @@ mod tests {
                                 step.prompt.contains("Edit draft.txt") && step.turns >= 2
                             })
                     });
-                    if scan_done && worker_waiting {
+                    if finished && worker_waiting {
                         break;
                     }
                 }
@@ -1859,7 +1893,7 @@ mod tests {
         sleep(Duration::from_millis(50)).await;
 
         parent_cancellation.cancel();
-        let cancelled = timeout(Duration::from_secs(8), async {
+        let cancelled = timeout(hang, async {
             loop {
                 let waited = run_workflow_result(&mut session, &run_id, 200).await;
                 if !matches!(
@@ -1879,6 +1913,11 @@ mod tests {
             cancelled.content
         );
         assert!(!repo.join("draft.txt").exists());
+        assert_eq!(
+            subagent_checkouts(&fixture.path().join("data")),
+            2,
+            "a resume needs the interrupted checkout, and later steps the finished one"
+        );
 
         let worker_resume_calls = Arc::new(AtomicUsize::new(0));
         let worker_calls_clone = Arc::clone(&worker_resume_calls);
@@ -1888,7 +1927,8 @@ mod tests {
                 let messages = body["messages"].as_array().unwrap();
                 let first_prompt = messages[0]["content"].to_string();
                 assert!(
-                    !first_prompt.contains("Scan repo"),
+                    !first_prompt.contains("Scan repo")
+                        && !first_prompt.contains("Write notes.txt"),
                     "completed step must be replayed without invoking provider: {first_prompt}"
                 );
                 if first_prompt.contains("Edit draft.txt") {
@@ -1948,7 +1988,7 @@ mod tests {
             resumed.details.as_ref().and_then(|d| d["status"].as_str()),
             Some("queued" | "running")
         ) {
-            resumed = timeout(Duration::from_secs(8), async {
+            resumed = timeout(hang, async {
                 loop {
                     let waited = run_workflow_result(&mut session, &run_id, 200).await;
                     if !matches!(
@@ -1979,6 +2019,11 @@ mod tests {
             "worker should have resumed and verified its retained worktree"
         );
         assert!(!repo.join("draft.txt").exists());
+        assert_eq!(
+            subagent_checkouts(&fixture.path().join("data")),
+            0,
+            "the completed run removes the checkouts of resumed and replayed steps"
+        );
     }
 
     #[tokio::test]

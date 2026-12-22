@@ -54,6 +54,7 @@ use crate::runtime::{
     subagent_runtime::{
         BackgroundSubagentManager, BackgroundSubagentStatus, WorkflowSubagents, now_ms,
     },
+    subagent_workspace::remove_delivered_checkouts,
     tools::{self, ToolOutputEventEmitter, ToolResult},
 };
 
@@ -1105,6 +1106,9 @@ async fn start_with_seed(
             }
         }
         resume_meta.report_background_failure(&workflow, &mut outcome.result);
+        if !outcome.result.is_error && !cancellation.is_cancelled() {
+            remove_delivered_checkouts(workflow.take_checkouts()).await;
+        }
         let result = consume_run_outcome(outcome, true, session_allowed_tools, emit_event);
         let id = format!("wf-{}", uuid::Uuid::new_v4());
         format_workflow_result(
@@ -1303,6 +1307,7 @@ fn spawn_workflow_run(
         }
         task_resume.report_background_failure(&task_workflow, &mut outcome.result);
         let settled_elapsed = elapsed_ms(started_at);
+        let mut completed = !outcome.result.is_error && !task_cancellation.is_cancelled();
         if let Some((directory, mut saved)) = task_history {
             saved.agent_steps = task_resume.snapshot_steps();
             saved.outcome = Some(WorkflowOutcome {
@@ -1317,11 +1322,17 @@ fn spawn_workflow_run(
                 .and_then(|result| result)
             {
                 log::warn!("vanora: could not save workflow result: {error:#}");
+                completed = false;
                 append_workflow_note(
                     &mut outcome.result,
                     "The result could not be saved and is available only in this session.",
                 );
             }
+        }
+        // A run not recorded as completed can be resumed. Its finished steps
+        // then replay their results, which name these checkouts.
+        if completed {
+            remove_delivered_checkouts(task_workflow.take_checkouts()).await;
         }
         let mut state = task_shared
             .lock()
@@ -1679,6 +1690,15 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         if let Some((output, value)) = cached {
                             if let Some(snapshot) = snapshot {
                                 job.workflow.attach_settled(snapshot);
+                            }
+                            // The earlier attempt left this step's checkout
+                            // for the steps that now follow.
+                            if let Some(saved) = job.background_subagents.as_ref()
+                                .and_then(|manager| manager.recovery_checkpoint(&prior.task_id))
+                            {
+                                for container in saved.worktree_containers() {
+                                    job.workflow.hold_checkout(container.clone());
+                                }
                             }
                             job.resume_meta.record_completed(
                                 step_key.clone(),

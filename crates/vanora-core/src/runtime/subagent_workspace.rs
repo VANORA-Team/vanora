@@ -11,7 +11,7 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -28,8 +28,12 @@ use crate::runtime::{
 
 const MAX_DELIVERY_PATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// Worktrees kept on disk per repository; older terminal worktrees keep their
-/// manifest and patch but lose the checkout.
+/// manifest and patch but lose the checkout. A subagent that finishes loses
+/// its checkout on delivery, so this bounds the ones kept for a resume or
+/// because they hold work the branch does not.
 const MAX_RETAINED_WORKTREES: usize = 15;
+/// How long removing a checkout waits for processes that still use it.
+const CHECKOUT_REMOVAL_WAIT: Duration = Duration::from_secs(3);
 /// Child build commands share this many permits in one process.
 const MAX_CONCURRENT_CHILD_BUILDS: usize = 2;
 static CHILD_BUILD_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
@@ -43,7 +47,15 @@ fn is_build_command(command: &str) -> bool {
         .split_whitespace()
         .any(|word| matches!(word, "cargo" | "rustc" | "make" | "ninja"))
 }
+/// Marks a container whose checkout is no longer needed. It is written before
+/// the checkout is deleted, so one that could not be deleted completely is
+/// never reopened, and the next worktree created for the repository removes
+/// what is left.
 const PRUNED_MARKER: &str = ".pruned";
+/// The status of a container whose removed checkout is being recreated.
+const RESTORING_STATUS: &str = "restoring";
+/// What the submodule copies in a checkout looked like when it was created.
+const SUBMODULE_BASELINE: &str = "submodules.json";
 const SNAPSHOT_EXCLUDES: &[&str] = &[
     ":(exclude,glob)**/.vanora/sessions/**",
     ":(exclude,glob)**/.vanora/grants.sqlite*",
@@ -115,6 +127,19 @@ pub(crate) struct IsolatedSubagentWorkspace {
     workspace_trusted: bool,
 }
 
+/// What delivery does with the checkout once the subagent's branch holds all
+/// of its work. A checkout holding anything else is always kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckoutRetention {
+    /// The subagent finished, so nothing needs the checkout any more.
+    Remove,
+    /// Later steps of the workflow may work in the checkout. The workflow
+    /// removes it with [`remove_delivered_checkouts`] when it completes.
+    UntilWorkflowCompletes,
+    /// The subagent stopped early, and resuming it continues in the checkout.
+    ForResume,
+}
+
 pub(crate) struct WorktreeDelivery {
     pub(crate) summary: String,
     pub(crate) metadata: Option<WorktreeDeliveryMetadata>,
@@ -123,7 +148,9 @@ pub(crate) struct WorktreeDelivery {
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct WorktreeDeliveryMetadata {
     pub(crate) branch: String,
-    pub(crate) path: String,
+    /// The checkout, unless delivery removed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) path: Option<String>,
     pub(crate) patch: String,
     pub(crate) source_snapshot: String,
     pub(crate) changed_paths: Vec<String>,
@@ -140,6 +167,19 @@ struct WorkspaceState {
     branch: String,
     snapshot_commit: String,
     lifecycle: std::sync::atomic::AtomicU8,
+}
+
+impl WorkspaceState {
+    fn failure_delivery(&self, error: &str) -> String {
+        format!(
+            "Workspace delivery could not be finalized: {error}\nbranch: {}\npath: {}\nsource snapshot: {}\nmanifest: {}\nRecovery: {}. Nothing was merged into the parent workspace.",
+            self.branch,
+            self.worktree_root.display(),
+            self.snapshot_commit,
+            self.container.join("manifest.json").display(),
+            recovery_summary(&self.repo_root, &self.worktree_root, &self.branch)
+        )
+    }
 }
 
 impl Drop for WorkspaceState {
@@ -260,9 +300,10 @@ impl IsolatedSubagentWorkspace {
         })
     }
 
-    /// Reopen a retained worktree from `existing_container` when it is still
-    /// present on disk for the same parent workspace, or prepare a fresh one
-    /// (recovering a pruned `delivery.patch` when available).
+    /// Reopen the worktree of `existing_container` for the same parent
+    /// workspace, recreating it from its branch if delivery removed it, or
+    /// prepare a fresh one (recovering a pruned `delivery.patch` when
+    /// available).
     pub(crate) async fn reopen_or_prepare(
         existing_container: Option<&Path>,
         parent_root: &Path,
@@ -326,7 +367,7 @@ impl IsolatedSubagentWorkspace {
                 .await
                 .context("subagent executor task failed")
                 .and_then(|executor| executor)?;
-        write_manifest_with_child_tip(
+        write_manifest_with_tips(
             &prepared.container,
             &prepared.repo_root,
             &prepared.parent_root,
@@ -337,6 +378,7 @@ impl IsolatedSubagentWorkspace {
             None,
             None,
             last_child_tip.as_deref(),
+            None,
         )
         .context("record reopened isolated subagent workspace start")?;
         let guarded_executor: std::sync::Arc<dyn ToolCommandExecutor> =
@@ -388,14 +430,30 @@ impl IsolatedSubagentWorkspace {
         Ok((child_root, workspace))
     }
 
-    pub(crate) async fn finish(&self) -> Result<String> {
-        self.finish_delivery()
-            .await
-            .map(|delivery| delivery.summary)
-    }
+    /// Deliver the subagent's work onto its branch and, as `retention` says,
+    /// remove its checkout. An error describes how to recover the work.
+    ///
+    /// This consumes the workspace because the checkout cannot be removed on
+    /// Windows while the command executor keeps processes open in it.
+    pub(crate) async fn finish_delivery(
+        self,
+        retention: CheckoutRetention,
+    ) -> Result<WorktreeDelivery> {
+        let Self {
+            state,
+            command_executor,
+            ..
+        } = self;
+        // Processes the subagent left running could change the checkout while
+        // it is delivered. One that does not stop in time is no reason to
+        // withhold the work.
+        let _ = command_executor.settle_sessions().await;
+        drop(command_executor);
 
-    pub(crate) async fn finish_delivery(&self) -> Result<WorktreeDelivery> {
-        self.state
+        let failure = |error: anyhow::Error| {
+            anyhow::Error::msg(state.failure_delivery(&format!("{error:#}")))
+        };
+        state
             .lifecycle
             .compare_exchange(
                 WORKSPACE_ACTIVE,
@@ -403,26 +461,29 @@ impl IsolatedSubagentWorkspace {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .map_err(|_| anyhow::anyhow!("subagent workspace is already being finalized"))?;
+            .map_err(|_| {
+                failure(anyhow::anyhow!(
+                    "subagent workspace is already being finalized"
+                ))
+            })?;
         if let Err(error) = write_manifest(
-            &self.state.container,
-            &self.state.repo_root,
-            &self.state.parent_root,
-            &self.state.worktree_root,
-            &self.state.branch,
-            &self.state.snapshot_commit,
+            &state.container,
+            &state.repo_root,
+            &state.parent_root,
+            &state.worktree_root,
+            &state.branch,
+            &state.snapshot_commit,
             "finalizing",
             None,
             Some("Subagent work is complete; collecting branch and diff delivery details."),
         ) {
-            self.state
-                .lifecycle
-                .store(WORKSPACE_ACTIVE, Ordering::Release);
-            return Err(error);
+            state.lifecycle.store(WORKSPACE_ACTIVE, Ordering::Release);
+            return Err(failure(error));
         }
-        let state = std::sync::Arc::clone(&self.state);
+        let task_state = std::sync::Arc::clone(&state);
         let result = tokio::task::spawn_blocking(move || {
-            let result = finish_worktree(&state);
+            let state = task_state;
+            let result = finish_worktree(&state, retention);
             if let Err(error) = &result {
                 let _ = write_manifest(
                     &state.container,
@@ -448,43 +509,24 @@ impl IsolatedSubagentWorkspace {
         .context("subagent worktree delivery task failed");
         if result.is_err() {
             let _ = write_manifest(
-                &self.state.container,
-                &self.state.repo_root,
-                &self.state.parent_root,
-                &self.state.worktree_root,
-                &self.state.branch,
-                &self.state.snapshot_commit,
+                &state.container,
+                &state.repo_root,
+                &state.parent_root,
+                &state.worktree_root,
+                &state.branch,
+                &state.snapshot_commit,
                 "delivery_failed",
                 None,
                 Some(&format!(
                     "Delivery finalization task failed; {}",
-                    recovery_summary(
-                        &self.state.repo_root,
-                        &self.state.worktree_root,
-                        &self.state.branch
-                    )
+                    recovery_summary(&state.repo_root, &state.worktree_root, &state.branch)
                 )),
             );
-            self.state
+            state
                 .lifecycle
                 .store(WORKSPACE_FINALIZED, Ordering::Release);
         }
-        result?
-    }
-
-    pub(crate) fn failure_delivery(&self, error: &str) -> String {
-        format!(
-            "Workspace delivery could not be finalized: {error}\nbranch: {}\npath: {}\nsource snapshot: {}\nmanifest: {}\nRecovery: {}. Nothing was merged into the parent workspace.",
-            self.state.branch,
-            self.state.worktree_root.display(),
-            self.state.snapshot_commit,
-            self.state.container.join("manifest.json").display(),
-            recovery_summary(
-                &self.state.repo_root,
-                &self.state.worktree_root,
-                &self.state.branch
-            )
-        )
+        result.and_then(|delivery| delivery).map_err(failure)
     }
 
     pub(crate) fn worktree_root(&self) -> &Path {
@@ -788,6 +830,12 @@ pub(crate) fn repository_root(directory: &Path) -> Result<PathBuf> {
     canonical_path(Path::new(root.trim())).context("resolve Git repository root")
 }
 
+fn git_directory(repo_root: &Path) -> Result<PathBuf> {
+    let git_dir = git_text(repo_root, ["rev-parse", "--absolute-git-dir"])
+        .context("locate the parent checkout's Git directory")?;
+    Ok(PathBuf::from(git_dir.trim()))
+}
+
 /// Whether `directory` lies inside a Git repository with at least one commit,
 /// which is the precondition for creating an isolated subagent worktree.
 pub(crate) fn supports_worktree_isolation(directory: &Path) -> bool {
@@ -808,11 +856,7 @@ fn create_worktree_snapshot(parent_root: &Path, managed_root: &Path) -> Result<P
     if !parent_root.starts_with(&repo_root) {
         bail!("configured tool directory is outside its Git repository");
     }
-    let git_dir = PathBuf::from(
-        git_text(&repo_root, ["rev-parse", "--absolute-git-dir"])
-            .context("locate the parent checkout's Git directory")?
-            .trim(),
-    );
+    let git_dir = git_directory(&repo_root)?;
     let head = git_text(&repo_root, ["rev-parse", "--verify", "HEAD^{commit}"])
         .context("subagent isolation requires a Git repository with an existing commit")?
         .trim()
@@ -1017,7 +1061,7 @@ fn create_worktree_snapshot_with_scope(
         ))
         .context("copy .worktreeinclude files into the isolated worktree");
     }
-    if let Err(error) = copy_submodule_contents(&repo_root, &worktree_root) {
+    if let Err(error) = copy_submodules(&repo_root, &worktree_root, &container) {
         return Err(abandon_failed_setup(
             &repo_root,
             &parent_root,
@@ -1323,18 +1367,101 @@ fn submodule_paths_from_index(entries: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Copy the submodules into the child checkout and record what the copies look
+/// like, so delivery can tell whether the subagent changed them.
+fn copy_submodules(repo_root: &Path, worktree_root: &Path, container: &Path) -> Result<()> {
+    let paths = copy_submodule_contents(repo_root, worktree_root)?;
+    let baseline = SubmoduleBaseline {
+        fingerprint: submodule_fingerprint(worktree_root, &paths)?,
+        paths,
+    };
+    let path = container.join(SUBMODULE_BASELINE);
+    fs::write(&path, serde_json::to_vec(&baseline)?)
+        .with_context(|| format!("record submodule copies in {}", path.display()))
+}
+
 /// Copy the working trees of initialized submodules into the child checkout as
-/// plain files. The gitlink itself stays in Git; removing `.git` means the
-/// child does not get a nested repository, its hooks, or its configuration.
-fn copy_submodule_contents(repo_root: &Path, worktree_root: &Path) -> Result<()> {
-    for relative in submodule_paths(repo_root)? {
-        let source = repo_root.join(&relative);
+/// plain files, and return the paths of all submodules. The gitlink itself
+/// stays in Git; removing `.git` means the child does not get a nested
+/// repository, its hooks, or its configuration.
+fn copy_submodule_contents(repo_root: &Path, worktree_root: &Path) -> Result<Vec<PathBuf>> {
+    let paths = submodule_paths(repo_root)?;
+    for relative in &paths {
+        let source = repo_root.join(relative);
         if !source.is_dir() {
             continue;
         }
-        copy_submodule_directory(&source, &worktree_root.join(&relative))?;
+        copy_submodule_directory(&source, &worktree_root.join(relative))?;
     }
-    Ok(())
+    Ok(paths)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SubmoduleBaseline {
+    paths: Vec<PathBuf>,
+    fingerprint: String,
+}
+
+/// Summarize the names, sizes and modification times of the files in the
+/// submodule copies of a checkout. Git does not look into a gitlink's folder,
+/// so this is the only way to notice that the subagent wrote there.
+fn submodule_fingerprint(worktree_root: &Path, submodules: &[PathBuf]) -> Result<String> {
+    let mut hasher = DefaultHasher::new();
+    let mut pending = submodules
+        .iter()
+        .map(|relative| worktree_root.join(relative))
+        .collect::<Vec<_>>();
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read submodule copy {}", directory.display()));
+            }
+        };
+        let mut paths = entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("read submodule copy {}", directory.display()))?;
+        paths.sort();
+        for path in paths {
+            let metadata = fs::symlink_metadata(&path)
+                .with_context(|| format!("inspect submodule copy {}", path.display()))?;
+            if metadata.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            path.strip_prefix(worktree_root)
+                .unwrap_or(&path)
+                .hash(&mut hasher);
+            metadata.is_symlink().hash(&mut hasher);
+            metadata.len().hash(&mut hasher);
+            metadata.modified()?.hash(&mut hasher);
+        }
+    }
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+fn submodule_copies_changed(
+    repo_root: &Path,
+    worktree_root: &Path,
+    container: &Path,
+) -> Result<bool> {
+    let path = container.join(SUBMODULE_BASELINE);
+    let baseline = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<SubmoduleBaseline>(&bytes)
+            .with_context(|| format!("read submodule record {}", path.display()))?,
+        // An earlier version created this checkout without a record, so only
+        // a repository without submodules is known to be unchanged.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(!submodule_paths(repo_root)?.is_empty());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("read submodule record {}", path.display()));
+        }
+    };
+    Ok(submodule_fingerprint(worktree_root, &baseline.paths)? != baseline.fingerprint)
 }
 
 fn copy_submodule_directory(from: &Path, to: &Path) -> Result<()> {
@@ -1446,6 +1573,9 @@ fn prune_managed_worktrees(
         .filter_map(|entry| {
             let container = entry.path();
             if container.join(PRUNED_MARKER).exists() {
+                // A process may have kept the checkout from being deleted
+                // completely when it was due.
+                let _ = remove_checkout_directory(&container.join("worktree"), Instant::now());
                 return None;
             }
             let manifest = container.join("manifest.json");
@@ -1489,10 +1619,12 @@ fn prune_managed_worktrees(
             ],
         )
         .is_ok();
-        if !removed {
-            let _ = fs::remove_dir_all(&worktree);
+        if removed {
+            let _ = fs::write(container.join(PRUNED_MARKER), b"");
+        } else {
+            // What cannot be deleted now is retried for the next worktree.
+            let _ = remove_checkout(&container, Instant::now());
         }
-        let _ = fs::write(container.join(PRUNED_MARKER), b"");
         remaining = remaining.saturating_sub(1);
     }
     Ok(())
@@ -1767,7 +1899,10 @@ fn commit_identity(repo_root: &Path) -> (String, String) {
     (name, email)
 }
 
-fn finish_worktree(state: &WorkspaceState) -> Result<WorktreeDelivery> {
+fn finish_worktree(
+    state: &WorkspaceState,
+    retention: CheckoutRetention,
+) -> Result<WorktreeDelivery> {
     let WorkspaceState {
         repo_root,
         git_dir,
@@ -1793,59 +1928,55 @@ fn finish_worktree(state: &WorkspaceState) -> Result<WorktreeDelivery> {
     let index = container.join(DELIVERY_INDEX);
     index_worktree(git_dir, worktree_root, &index, snapshot_commit, &tip)
         .context("include untracked subagent outputs in delivery diff")?;
-    if import_problem.is_none() {
-        let diff_index_status = worktree_git(git_dir, worktree_root, &index)
-            .args(["diff-index", "--cached", "--quiet", &tip])
-            .status()
-            .with_context(|| {
-                format!(
-                    "check staged subagent changes over {}",
-                    worktree_root.display()
-                )
-            })?;
-        let has_changes = match diff_index_status.code() {
-            Some(0) => false,
-            Some(1) => true,
-            code => bail!(
-                "Git diff-index failed over {} with status {code:?}",
-                worktree_root.display()
-            ),
-        };
-        if has_changes {
-            let tree = String::from_utf8(
-                worktree_git_output(git_dir, worktree_root, &index, &["write-tree"])
-                    .context("write tree for subagent lane changes")?,
-            )
-            .context("Git write-tree returned a non-UTF-8 value")?;
-            let (user_name, user_email) = commit_identity(repo_root);
-            let name_config = format!("user.name={user_name}");
-            let email_config = format!("user.email={user_email}");
-            let commit = git_text(
-                repo_root,
-                [
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    &name_config,
-                    "-c",
-                    &email_config,
-                    "commit-tree",
-                    tree.trim(),
-                    "-p",
-                    &tip,
-                    "-m",
-                    "Subagent changes",
-                ],
-            )
-            .context("commit subagent lane changes")?
-            .trim()
-            .to_owned();
-            let branch_ref = format!("refs/heads/{branch}");
-            git_output(repo_root, ["update-ref", &branch_ref, &commit, &tip])
-                .context("advance subagent branch ref")?;
-            tip = commit;
-        }
+    if import_problem.is_none() && index_differs(git_dir, worktree_root, &index, &tip)? {
+        let tree = String::from_utf8(
+            worktree_git_output(git_dir, worktree_root, &index, &["write-tree"])
+                .context("write tree for subagent lane changes")?,
+        )
+        .context("Git write-tree returned a non-UTF-8 value")?;
+        let (user_name, user_email) = commit_identity(repo_root);
+        let name_config = format!("user.name={user_name}");
+        let email_config = format!("user.email={user_email}");
+        let commit = git_text(
+            repo_root,
+            [
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                &name_config,
+                "-c",
+                &email_config,
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                &tip,
+                "-m",
+                "Subagent changes",
+            ],
+        )
+        .context("commit subagent lane changes")?
+        .trim()
+        .to_owned();
+        let branch_ref = format!("refs/heads/{branch}");
+        git_output(repo_root, ["update-ref", &branch_ref, &commit, &tip])
+            .context("advance subagent branch ref")?;
+        tip = commit;
     }
+    // Work the branch does not hold exists only in the checkout, which then
+    // has to stay whatever happened to the subagent.
+    let undelivered = if import_problem.is_some() {
+        Some("its own repository has commits that could not be added to the branch".to_owned())
+    } else {
+        undelivered_work(
+            repo_root,
+            git_dir,
+            worktree_root,
+            container,
+            snapshot_commit,
+            &tip,
+        )
+        .unwrap_or_else(|error| Some(format!("it could not be checked for other work: {error:#}")))
+    };
     let diff = |args: &[&str]| -> Result<String> {
         let mut command = vec!["diff"];
         command.extend(DELIVERY_DIFF_OPTIONS);
@@ -1861,11 +1992,30 @@ fn finish_worktree(state: &WorkspaceState) -> Result<WorktreeDelivery> {
     };
     let diff_stat = diff(&["--stat", snapshot_commit])?;
     let diff_names = diff(&["--name-status", snapshot_commit])?;
-    if diff_stat.trim().is_empty() {
-        cleanup_worktree(repo_root, worktree_root, container, branch)?;
+    if diff_stat.trim().is_empty() && undelivered.is_none() {
+        let status = match cleanup_worktree(repo_root, worktree_root, container, branch) {
+            Ok(()) => "no file changes; isolated worktree and branch removed".to_owned(),
+            // The subagent's answer does not depend on the cleanup.
+            Err(error) => {
+                let _ = fs::write(container.join(PRUNED_MARKER), b"");
+                let problem = format!("the isolated worktree was not fully removed: {error:#}");
+                let _ = write_manifest(
+                    container,
+                    repo_root,
+                    parent_root,
+                    worktree_root,
+                    branch,
+                    snapshot_commit,
+                    "completed",
+                    None,
+                    Some(&problem),
+                );
+                format!("no file changes; {problem}")
+            }
+        };
         return Ok(WorktreeDelivery {
             summary: format!(
-                "Workspace delivery:\nstatus: no file changes; isolated worktree and branch removed\nsource snapshot: {snapshot_commit}\nNo changes were merged into the parent workspace."
+                "Workspace delivery:\nstatus: {status}\nsource snapshot: {snapshot_commit}\nNo changes were merged into the parent workspace."
             ),
             metadata: None,
         });
@@ -1884,7 +2034,7 @@ fn finish_worktree(state: &WorkspaceState) -> Result<WorktreeDelivery> {
         snapshot_commit,
         "--",
     ]);
-    let patch = write_bounded_patch(patch_diff, worktree_root, &patch_path)?;
+    let patch = write_bounded_patch(patch_diff, &patch_path)?;
     let mut commits = git_text(
         repo_root,
         [
@@ -1904,14 +2054,6 @@ fn finish_worktree(state: &WorkspaceState) -> Result<WorktreeDelivery> {
             "(commits in the worktree's own repository are not on the branch: {problem})"
         ));
     }
-    let delivery = format!(
-        "Workspace delivery:\nbranch: {branch}\npath: {}\nsource snapshot: {snapshot_commit}\nstatus:\n{}\ndiff summary:\n{}\nchanged paths:\n{}\nbranch commits:\n{}\ndiff artifact: {patch}\nNo changes were merged into the parent workspace. The branch and patch are available for review and integration. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable. This is Git worktree isolation, not an OS sandbox; bash/process can still access the parent checkout, absolute paths, and external resources.",
-        worktree_root.display(),
-        truncate_lines(&status, 80),
-        truncate_lines(&diff_stat, 80),
-        truncate_lines(&diff_names, 120),
-        truncate_lines(&commits, 80),
-    );
     let changed_paths = diff_names
         .lines()
         .map(str::trim)
@@ -1919,7 +2061,7 @@ fn finish_worktree(state: &WorkspaceState) -> Result<WorktreeDelivery> {
         .take(120)
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    write_manifest_with_child_tip(
+    write_manifest_with_tips(
         container,
         repo_root,
         parent_root,
@@ -1928,14 +2070,53 @@ fn finish_worktree(state: &WorkspaceState) -> Result<WorktreeDelivery> {
         snapshot_commit,
         "completed",
         Some(&patch),
-        import_problem.as_deref(),
+        import_problem.as_deref().or(undelivered.as_deref()),
         Some(&child_tip),
+        undelivered.is_none().then_some(tip.as_str()),
     )?;
+    // The manifest now says that the branch holds everything, so a resume
+    // can recreate the checkout even if this process stops while removing it.
+    let path = worktree_root.display();
+    let (checkout, checkout_path) = match (&undelivered, retention) {
+        (Some(reason), _) => (format!("path: {path} (kept because {reason})"), true),
+        (None, CheckoutRetention::ForResume) => (
+            format!("path: {path} (kept so that the subagent can resume)"),
+            true,
+        ),
+        (None, CheckoutRetention::UntilWorkflowCompletes) => (
+            format!(
+                "path: {path} (removed when the workflow completes, unless a later step changes it)"
+            ),
+            true,
+        ),
+        (None, CheckoutRetention::Remove) => {
+            let checkout = match remove_checkout(container, Instant::now() + CHECKOUT_REMOVAL_WAIT)
+            {
+                Ok(()) => "checkout: removed, since the branch holds all changes".to_owned(),
+                Err(error) => {
+                    log::warn!(
+                        "vanora: could not remove a finished subagent's worktree yet: {error:#}"
+                    );
+                    format!(
+                        "checkout: no longer needed, but still in use at {path}; the next worktree for this repository removes it"
+                    )
+                }
+            };
+            (checkout, false)
+        }
+    };
+    let delivery = format!(
+        "Workspace delivery:\nbranch: {branch}\n{checkout}\nsource snapshot: {snapshot_commit}\nstatus:\n{}\ndiff summary:\n{}\nchanged paths:\n{}\nbranch commits:\n{}\ndiff artifact: {patch}\nNo changes were merged into the parent workspace. The branch and patch are available for review and integration. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable. This is Git worktree isolation, not an OS sandbox; bash/process can still access the parent checkout, absolute paths, and external resources.",
+        truncate_lines(&status, 80),
+        truncate_lines(&diff_stat, 80),
+        truncate_lines(&diff_names, 120),
+        truncate_lines(&commits, 80),
+    );
     Ok(WorktreeDelivery {
         summary: delivery,
         metadata: Some(WorktreeDeliveryMetadata {
             branch: branch.clone(),
-            path: worktree_root.display().to_string(),
+            path: checkout_path.then(|| path.to_string()),
             patch,
             source_snapshot: snapshot_commit.clone(),
             changed_paths,
@@ -2014,11 +2195,207 @@ fn index_worktree(
     run(&["add", "-A", "--", "."])
 }
 
-fn write_bounded_patch(
-    mut diff: Command,
+/// Whether the files staged in `index` differ from `commit`.
+fn index_differs(git_dir: &Path, worktree_root: &Path, index: &Path, commit: &str) -> Result<bool> {
+    let status = worktree_git(git_dir, worktree_root, index)
+        .args(["diff-index", "--cached", "--quiet", commit])
+        .status()
+        .with_context(|| {
+            format!(
+                "check staged subagent changes over {}",
+                worktree_root.display()
+            )
+        })?;
+    match status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        code => bail!(
+            "Git diff-index failed over {} with status {code:?}",
+            worktree_root.display()
+        ),
+    }
+}
+
+/// Why the checkout holds work besides the files its delivery index
+/// describes, which `tip` contains, or `None` when it can be removed.
+///
+/// Like delivery, this runs Git in the subagent's repository only through
+/// `upload-pack` (see [`import_child_commits`]).
+fn undelivered_work(
+    repo_root: &Path,
+    git_dir: &Path,
     worktree_root: &Path,
-    patch_path: &Path,
-) -> Result<String> {
+    container: &Path,
+    snapshot_commit: &str,
+    tip: &str,
+) -> Result<Option<String>> {
+    // A repository nested in the worktree is delivered as a link to a
+    // commit that no other repository has.
+    let index = container.join(DELIVERY_INDEX);
+    let changes = worktree_git_output(
+        git_dir,
+        worktree_root,
+        &index,
+        &[
+            "diff-index",
+            "--cached",
+            "--raw",
+            "-z",
+            "--ignore-submodules=none",
+            snapshot_commit,
+        ],
+    )?;
+    // Each change is `:<old mode> <new mode> …`, followed by its path.
+    if changes
+        .split(|byte| *byte == 0)
+        .any(|field| field.starts_with(b":") && field.get(8..14) == Some(b"160000".as_slice()))
+    {
+        return Ok(Some("it contains another Git repository".to_owned()));
+    }
+    if submodule_copies_changed(repo_root, worktree_root, container)? {
+        return Ok(Some(
+            "files in a Git submodule changed, and a branch cannot hold those".to_owned(),
+        ));
+    }
+    // Only the commit the subagent had checked out was fetched. Others may
+    // be on branches it made or in its stash.
+    let references = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-remote", "--"])
+        .arg(worktree_root)
+        .output()
+        .with_context(|| format!("list the commits in {}", worktree_root.display()))?;
+    if !references.status.success() {
+        bail!(
+            "Git could not list the commits in {}: {}",
+            worktree_root.display(),
+            String::from_utf8_lossy(&references.stderr).trim()
+        );
+    }
+    let commits = String::from_utf8_lossy(&references.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|commit| *commit != tip && *commit != snapshot_commit)
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    if !commits.is_empty() {
+        // Git fails when the parent repository does not have a commit.
+        let missing = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["rev-list", "--max-count=1"])
+            .args(&commits)
+            .args(["--not", tip, "--"])
+            .output()
+            .with_context(|| format!("compare commits in {}", repo_root.display()))?;
+        if !missing.status.success() || !missing.stdout.is_empty() {
+            return Ok(Some(
+                "its own repository has commits that are not on the branch".to_owned(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Remove the checkouts that the steps of a completed workflow left for its
+/// later steps.
+pub(crate) async fn remove_delivered_checkouts(containers: Vec<PathBuf>) {
+    if containers.is_empty() {
+        return;
+    }
+    let removal = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + CHECKOUT_REMOVAL_WAIT;
+        for container in containers {
+            if let Err(error) = remove_delivered_checkout(&container, deadline) {
+                log::warn!(
+                    "vanora: could not remove the subagent worktree in {}: {error:#}",
+                    container.display()
+                );
+            }
+        }
+    })
+    .await;
+    if let Err(error) = removal {
+        log::warn!("vanora: subagent worktree cleanup failed: {error}");
+    }
+}
+
+/// Remove the checkout in `container` if its branch still holds everything in
+/// it. A later step may have worked there after it was delivered.
+fn remove_delivered_checkout(container: &Path, deadline: Instant) -> Result<()> {
+    let worktree_root = container.join("worktree");
+    if !worktree_root.is_dir() {
+        return Ok(());
+    }
+    let manifest = fs::read(container.join("manifest.json"))
+        .context("read the delivery manifest")
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .context("decode the delivery manifest")
+        })?;
+    let (Some("completed"), Some(repo_root), Some(snapshot_commit), Some(tip)) = (
+        manifest_field(&manifest, "status"),
+        manifest_field(&manifest, "repository").map(Path::new),
+        manifest_field(&manifest, "sourceSnapshot"),
+        manifest_field(&manifest, "deliveredTip"),
+    ) else {
+        // The subagent runs again, or the branch never held all of its work.
+        return Ok(());
+    };
+    let git_dir = git_directory(repo_root)?;
+    let index = container.join(DELIVERY_INDEX);
+    index_worktree(&git_dir, &worktree_root, &index, snapshot_commit, tip)?;
+    if index_differs(&git_dir, &worktree_root, &index, tip)?
+        || undelivered_work(
+            repo_root,
+            &git_dir,
+            &worktree_root,
+            container,
+            snapshot_commit,
+            tip,
+        )?
+        .is_some()
+    {
+        return Ok(());
+    }
+    remove_checkout(container, deadline)
+}
+
+/// Remove the checkout of `container`, which keeps its manifest and patch.
+fn remove_checkout(container: &Path, deadline: Instant) -> Result<()> {
+    let marker = container.join(PRUNED_MARKER);
+    fs::write(&marker, b"")
+        .with_context(|| format!("mark the removed worktree in {}", marker.display()))?;
+    remove_checkout_directory(&container.join("worktree"), deadline)
+}
+
+/// Delete a checkout, trying again until `deadline`. The subagent's sandbox
+/// and language servers exit shortly after it finishes, and Windows does not
+/// delete a folder that a running process works in.
+fn remove_checkout_directory(worktree_root: &Path, deadline: Instant) -> Result<()> {
+    let mut pause = Duration::from_millis(20);
+    loop {
+        // The checkout is a standalone clone: removing the folder removes it.
+        // `remove_dir_all` does not follow links out of it.
+        let Err(error) = fs::remove_dir_all(worktree_root) else {
+            return Ok(());
+        };
+        if fs::symlink_metadata(worktree_root)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        if Instant::now() + pause > deadline {
+            return Err(error)
+                .with_context(|| format!("remove isolated worktree {}", worktree_root.display()));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(320));
+    }
+}
+
+fn write_bounded_patch(mut diff: Command, patch_path: &Path) -> Result<String> {
     let mut child = diff
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2075,9 +2452,8 @@ fn write_bounded_patch(
         drop(patch);
         let _ = fs::remove_file(patch_path);
         return Ok(format!(
-            "omitted (diff exceeds {} MiB; inspect branch at {})",
-            MAX_DELIVERY_PATCH_BYTES / (1024 * 1024),
-            worktree_root.display()
+            "omitted (diff exceeds {} MiB; inspect the branch)",
+            MAX_DELIVERY_PATCH_BYTES / (1024 * 1024)
         ));
     }
     drop(patch);
@@ -2175,12 +2551,7 @@ fn cleanup_worktree(
     container: &Path,
     branch: &str,
 ) -> Result<()> {
-    // The worktree is a standalone clone: removing the folder removes it.
-    // `remove_dir_all` does not follow links out of it.
-    if fs::symlink_metadata(worktree_root).is_ok() {
-        fs::remove_dir_all(worktree_root)
-            .with_context(|| format!("remove isolated worktree {}", worktree_root.display()))?;
-    }
+    remove_checkout_directory(worktree_root, Instant::now() + CHECKOUT_REMOVAL_WAIT)?;
     if let Err(error) = git_output(repo_root, ["branch", "-D", branch]) {
         let branch_status = if git_branch_exists(repo_root, branch) {
             format!("branch-only recovery remains available as {branch}")
@@ -2249,9 +2620,6 @@ fn reopen_worktree_snapshot(
     if actual.parent() != Some(expected_parent.as_path()) || actual != container {
         bail!("retained worktree is outside its managed repository directory");
     }
-    if container.join(PRUNED_MARKER).is_file() {
-        return Ok(None);
-    }
     let manifest_path = container.join("manifest.json");
     if !manifest_path.is_file() {
         return Ok(None);
@@ -2263,13 +2631,7 @@ fn reopen_worktree_snapshot(
     let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Ok(None);
     };
-    let field = |key: &str| {
-        manifest
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-    };
+    let field = |key: &str| manifest_field(&manifest, key).map(str::to_owned);
     let (Some(repo), Some(parent), Some(worktree), Some(branch), Some(snapshot_commit)) = (
         field("repository"),
         field("parentWorkspace"),
@@ -2281,7 +2643,12 @@ fn reopen_worktree_snapshot(
     };
     let worktree_root = PathBuf::from(&worktree);
     let repo_root = PathBuf::from(&repo);
-    if !worktree_root.is_dir() || !repo_root.is_dir() {
+    // A marked or half-restored checkout may lack files that delivery would
+    // then report as deleted, so what is left of it is never reused.
+    let removed = container.join(PRUNED_MARKER).is_file()
+        || field("status").as_deref() == Some(RESTORING_STATUS)
+        || !worktree_root.is_dir();
+    if !repo_root.is_dir() {
         return Ok(None);
     }
     let Ok(parent_root) = canonical_path(Path::new(&parent)) else {
@@ -2292,29 +2659,47 @@ fn reopen_worktree_snapshot(
     }
     let repo_root = canonical_path(&repo_root)
         .with_context(|| format!("resolve reopened repository root {}", repo_root.display()))?;
-    let worktree_root = canonical_path(&worktree_root)
-        .with_context(|| format!("resolve reopened worktree {}", worktree_root.display()))?;
+    let worktree_root = if removed {
+        worktree_root
+    } else {
+        canonical_path(&worktree_root)
+            .with_context(|| format!("resolve reopened worktree {}", worktree_root.display()))?
+    };
     let container = actual;
     if repo_root != expected_repo || worktree_root != container.join("worktree") {
         bail!("retained worktree does not match its managed checkout");
     }
-    let git_dir = PathBuf::from(
-        git_text(&repo_root, ["rev-parse", "--absolute-git-dir"])
-            .context("locate the parent checkout's Git directory")?
-            .trim(),
-    );
-    let last_child_tip = field("lastChildTip");
-    if let Some(child_tip) = last_child_tip.as_deref()
-        && branch_tip(&repo_root, &branch).as_deref() != Some(child_tip)
-    {
-        let branch_ref = format!("refs/heads/{branch}");
-        git_output(&repo_root, ["update-ref", &branch_ref, child_tip])
-            .context("reset subagent branch ref before reopening worktree")?;
-    }
+    let git_dir = git_directory(&repo_root)?;
+    let checkout = PreparedWorktree {
+        repo_root,
+        git_dir,
+        parent_root,
+        worktree_root,
+        container,
+        branch,
+        snapshot_commit,
+    };
+    let last_child_tip = if removed {
+        let Some(tip) = restorable_tip(&checkout, field("deliveredTip").as_deref()) else {
+            return Ok(None);
+        };
+        restore_checkout(&checkout, &tip)?;
+        Some(tip)
+    } else {
+        let last_child_tip = field("lastChildTip");
+        if let Some(child_tip) = last_child_tip.as_deref()
+            && branch_tip(&checkout.repo_root, &checkout.branch).as_deref() != Some(child_tip)
+        {
+            let branch_ref = format!("refs/heads/{}", checkout.branch);
+            git_output(&checkout.repo_root, ["update-ref", &branch_ref, child_tip])
+                .context("reset subagent branch ref before reopening worktree")?;
+        }
+        last_child_tip
+    };
     // Remove prior delivery artifacts so the resumed run's finalization builds
     // a clean delivery index and writes a fresh patch via `create_new(true)`.
     for stale_name in ["delivery.patch", DELIVERY_INDEX] {
-        let stale = container.join(stale_name);
+        let stale = checkout.container.join(stale_name);
         if let Err(error) = fs::remove_file(&stale)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -2322,18 +2707,89 @@ fn reopen_worktree_snapshot(
                 .with_context(|| format!("remove prior delivery file {}", stale.display()));
         }
     }
-    Ok(Some((
-        PreparedWorktree {
-            repo_root,
-            git_dir,
-            parent_root,
-            worktree_root,
-            container,
-            branch,
-            snapshot_commit,
-        },
-        last_child_tip,
-    )))
+    Ok(Some((checkout, last_child_tip)))
+}
+
+/// The commit to recreate a removed checkout from: its branch as it is now,
+/// or `delivered_tip` if the branch was deleted, as after merging it.
+///
+/// `None` if delivery did not record that the branch held all of the work, or
+/// Git no longer has the commit.
+fn restorable_tip(checkout: &PreparedWorktree, delivered_tip: Option<&str>) -> Option<String> {
+    let delivered_tip = delivered_tip?;
+    branch_tip(&checkout.repo_root, &checkout.branch).or_else(|| {
+        let commit = format!("{delivered_tip}^{{commit}}");
+        git_text(
+            &checkout.repo_root,
+            ["rev-parse", "--verify", "--quiet", &commit],
+        )
+        .ok()
+        .map(|tip| tip.trim().to_owned())
+    })
+}
+
+/// Recreate the removed checkout of a delivered subagent at `tip`. Its
+/// ignored files are those a new worktree would get.
+fn restore_checkout(checkout: &PreparedWorktree, tip: &str) -> Result<()> {
+    let PreparedWorktree {
+        repo_root,
+        git_dir,
+        parent_root,
+        worktree_root,
+        container,
+        branch,
+        snapshot_commit,
+    } = checkout;
+    remove_checkout_directory(worktree_root, Instant::now() + CHECKOUT_REMOVAL_WAIT)
+        .context("clear what is left of the subagent's previous worktree")?;
+    // The status replaces the marker before there is a checkout: creating
+    // another worktree would delete a marked one, and a restoration cut
+    // short has to be redone.
+    write_manifest_with_tips(
+        container,
+        repo_root,
+        parent_root,
+        worktree_root,
+        branch,
+        snapshot_commit,
+        RESTORING_STATUS,
+        None,
+        Some("The removed worktree is being recreated from its branch."),
+        Some(tip),
+        Some(tip),
+    )?;
+    if let Err(error) = fs::remove_file(container.join(PRUNED_MARKER))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error).context("unmark the removed worktree");
+    }
+    if branch_tip(repo_root, branch).is_none() {
+        let branch_ref = format!("refs/heads/{branch}");
+        git_output(repo_root, ["update-ref", &branch_ref, tip])
+            .context("recreate the subagent's branch")?;
+    }
+    let restored = create_child_checkout(
+        repo_root,
+        git_dir,
+        worktree_root,
+        &container.join(DELIVERY_INDEX),
+        branch,
+        tip,
+    )
+    .and_then(|()| secure_directory(worktree_root))
+    .and_then(|()| copy_included_files(repo_root, worktree_root))
+    .and_then(|()| copy_submodules(repo_root, worktree_root, container));
+    if restored.is_err() {
+        let _ = fs::remove_dir_all(worktree_root);
+    }
+    restored.context("recreate the subagent's worktree from its branch")
+}
+
+fn manifest_field<'a>(manifest: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    manifest
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn apply_pruned_delivery_patch(worktree_root: &Path, patch_path: &Path) -> Result<()> {
@@ -2372,7 +2828,7 @@ fn write_manifest(
     patch: Option<&str>,
     details: Option<&str>,
 ) -> Result<()> {
-    write_manifest_with_child_tip(
+    write_manifest_with_tips(
         container,
         repo_root,
         parent_root,
@@ -2383,11 +2839,15 @@ fn write_manifest(
         patch,
         details,
         None,
+        None,
     )
 }
 
+/// `last_child_tip` is the subagent's own last commit, where its checkout
+/// stands. `delivered_tip` is the commit that holds all of its work, from
+/// which a removed checkout can be recreated.
 #[allow(clippy::too_many_arguments)]
-fn write_manifest_with_child_tip(
+fn write_manifest_with_tips(
     container: &Path,
     repo_root: &Path,
     parent_root: &Path,
@@ -2398,6 +2858,7 @@ fn write_manifest_with_child_tip(
     patch: Option<&str>,
     details: Option<&str>,
     last_child_tip: Option<&str>,
+    delivered_tip: Option<&str>,
 ) -> Result<()> {
     let mut value = serde_json::json!({
         "version": 2,
@@ -2422,6 +2883,9 @@ fn write_manifest_with_child_tip(
     });
     if let Some(child_tip) = last_child_tip {
         value["lastChildTip"] = serde_json::Value::String(child_tip.to_owned());
+    }
+    if let Some(delivered_tip) = delivered_tip {
+        value["deliveredTip"] = serde_json::Value::String(delivered_tip.to_owned());
     }
     let path = container.join("manifest.json");
     fs::write(&path, serde_json::to_vec_pretty(&value)?)
@@ -2761,7 +3225,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let _ = isolated.finish().await;
+        let _ = isolated.finish_delivery(CheckoutRetention::Remove).await;
     }
 
     /// A folder below the build's target folder, which, unlike the OS
@@ -2887,7 +3351,7 @@ mod tests {
             assert!(!expected.starts_with(&repo), "{}", expected.display());
             let (child_root, _) = isolated.task_workspace(None).await.unwrap();
             assert_eq!(child_root, expected);
-            let _ = isolated.finish().await;
+            let _ = isolated.finish_delivery(CheckoutRetention::Remove).await;
         }
     }
 
@@ -2998,7 +3462,10 @@ mod tests {
         );
 
         // Nothing changed: the clone, the branch and the container go.
-        isolated.finish().await.unwrap();
+        isolated
+            .finish_delivery(CheckoutRetention::Remove)
+            .await
+            .unwrap();
         assert!(!worktree.exists());
         assert_eq!(run_git(&repo, &["branch", "--list", &branch]), "");
         assert_eq!(managed_containers(&managed), 0);
@@ -3016,6 +3483,7 @@ mod tests {
         let worktree = isolated.worktree_root().to_path_buf();
         let branch = branch_of(&isolated);
         let snapshot = isolated.state.snapshot_commit.clone();
+        let container = isolated.container_path().to_path_buf();
 
         // A subagent whose Git can write commits one change and leaves
         // another, and a new file, uncommitted.
@@ -3032,8 +3500,15 @@ mod tests {
         .unwrap();
         fs::write(worktree.join("untracked.txt"), "new\n").unwrap();
 
-        isolated.finish().await.unwrap();
+        let delivery = isolated
+            .finish_delivery(CheckoutRetention::Remove)
+            .await
+            .unwrap();
 
+        // The branch and patch hold the work, so the clone does not stay.
+        assert!(!worktree.exists());
+        let metadata = delivery.metadata.unwrap();
+        assert_eq!((metadata.branch, metadata.path), (branch.clone(), None));
         assert_eq!(
             run_git(&repo, &["rev-parse", &format!("{branch}^")]),
             child_head,
@@ -3062,7 +3537,7 @@ mod tests {
             );
         }
         // The patch applies to the source snapshot.
-        let patch = isolated.state.container.join("delivery.patch");
+        let patch = container.join("delivery.patch");
         let check = scratch.0.join("check");
         run_git(
             &repo,
@@ -3081,6 +3556,161 @@ mod tests {
         assert!(!repo.join(".git").join("FETCH_HEAD").exists());
     }
 
+    /// Resuming is the only path that needs a checkout delivery removed.
+    #[tokio::test]
+    async fn a_follow_up_continues_in_the_removed_checkout_after_the_branch_was_merged() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        // The developer's own Git settings do not decide the line endings.
+        run_git(&repo, &["config", "core.autocrlf", "false"]);
+        let managed = scratch.0.join("managed");
+        let isolated = prepare_for(&repo, &managed).await;
+        let worktree = isolated.worktree_root().to_path_buf();
+        let branch = branch_of(&isolated);
+        let container = isolated.container_path().to_path_buf();
+        fs::write(worktree.join("top.txt"), "first\n").unwrap();
+        fs::write(worktree.join("added.txt"), "first\n").unwrap();
+        isolated
+            .finish_delivery(CheckoutRetention::Remove)
+            .await
+            .unwrap();
+        assert!(!worktree.exists());
+        // The parent integrates the work, so the patch no longer applies to
+        // it, and deletes the branch.
+        run_git(&repo, &["merge", "--quiet", "--ff-only", &branch]);
+        run_git(&repo, &["branch", "--quiet", "-D", &branch]);
+
+        let (executor, _) = recording_executor(false);
+        let workspace = ToolWorkspace::local(&repo).unwrap();
+        let resumed = IsolatedSubagentWorkspace::reopen_or_prepare(
+            Some(&container),
+            &repo,
+            &workspace,
+            &executor,
+            &managed,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resumed.worktree_root(), worktree);
+        assert_eq!(
+            fs::read_to_string(worktree.join("added.txt")).unwrap(),
+            "first\n"
+        );
+        assert_eq!(run_git(&worktree, &["status", "--porcelain"]), "");
+        // Creating other worktrees meanwhile leaves the reopened one alone.
+        prepare_managed_root(&managed, &repo).unwrap();
+        fs::write(worktree.join("top.txt"), "second\n").unwrap();
+        resumed
+            .finish_delivery(CheckoutRetention::Remove)
+            .await
+            .unwrap();
+
+        assert!(!worktree.exists());
+        assert_eq!(
+            run_git(&repo, &["show", &format!("{branch}:top.txt")]),
+            "second\n"
+        );
+        // The delivery describes both rounds, not only the follow-up.
+        let patch = fs::read_to_string(container.join("delivery.patch")).unwrap();
+        assert!(
+            patch.contains("+second") && patch.contains("added.txt"),
+            "{patch}"
+        );
+    }
+
+    /// Delivery reads only the files Git tracks and the commit the subagent
+    /// checked out. Anything else is lost with the checkout.
+    #[tokio::test]
+    async fn a_checkout_stays_while_it_holds_work_the_branch_does_not() {
+        fn edit_submodule(worktree: &Path) {
+            fs::write(worktree.join("vendor/dep/file.txt"), "patched\n").unwrap();
+        }
+        fn stash_a_change(worktree: &Path) {
+            fs::write(worktree.join("top.txt"), "stashed\n").unwrap();
+            run_git(worktree, &["stash", "--quiet"]);
+        }
+        for leave_work in [edit_submodule, stash_a_change] {
+            let Some(scratch) = ScratchDirectory::new() else {
+                eprintln!("skipped: the build's target folder is in the temporary folder");
+                return;
+            };
+            let repo = committed_repository(&scratch.0);
+            let head = run_git(&repo, &["rev-parse", "HEAD"]);
+            let gitlink = format!("160000,{},vendor/dep", head.trim());
+            run_git(&repo, &["update-index", "--add", "--cacheinfo", &gitlink]);
+            run_git(&repo, &["commit", "--quiet", "--message", "submodule"]);
+            fs::create_dir_all(repo.join("vendor/dep")).unwrap();
+            fs::write(repo.join("vendor/dep/file.txt"), "dependency\n").unwrap();
+            let managed = scratch.0.join("managed");
+
+            for tracked_change in [false, true] {
+                let isolated = prepare_for(&repo, &managed).await;
+                let worktree = isolated.worktree_root().to_path_buf();
+                leave_work(&worktree);
+                if tracked_change {
+                    fs::write(worktree.join("added.txt"), "delivered\n").unwrap();
+                }
+                let delivery = isolated
+                    .finish_delivery(CheckoutRetention::Remove)
+                    .await
+                    .unwrap();
+                assert!(worktree.is_dir(), "{}", delivery.summary);
+                assert_eq!(
+                    delivery.metadata.unwrap().path,
+                    Some(worktree.display().to_string())
+                );
+            }
+
+            // The submodule copy alone is no reason to keep a checkout.
+            let isolated = prepare_for(&repo, &managed).await;
+            let worktree = isolated.worktree_root().to_path_buf();
+            fs::write(worktree.join("added.txt"), "delivered\n").unwrap();
+            isolated
+                .finish_delivery(CheckoutRetention::Remove)
+                .await
+                .unwrap();
+            assert!(!worktree.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_workflow_removes_only_checkouts_that_later_steps_left_unchanged() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        let managed = scratch.0.join("managed");
+        let mut worktrees = Vec::new();
+        let mut containers = Vec::new();
+        for _ in 0..2 {
+            let isolated = prepare_for(&repo, &managed).await;
+            let worktree = isolated.worktree_root().to_path_buf();
+            containers.push(isolated.container_path().to_path_buf());
+            fs::write(worktree.join("top.txt"), "delivered\n").unwrap();
+            isolated
+                .finish_delivery(CheckoutRetention::UntilWorkflowCompletes)
+                .await
+                .unwrap();
+            assert!(worktree.is_dir(), "later steps can work in the checkout");
+            worktrees.push(worktree);
+        }
+        // A repair step edits the first checkout after its delivery.
+        fs::write(worktrees[0].join("top.txt"), "repaired\n").unwrap();
+
+        remove_delivered_checkouts(containers).await;
+
+        assert_eq!(
+            fs::read_to_string(worktrees[0].join("top.txt")).unwrap(),
+            "repaired\n"
+        );
+        assert!(!worktrees[1].exists());
+    }
+
     #[tokio::test]
     async fn delivery_leaves_the_branch_when_the_subagent_rewrote_its_history() {
         let Some(scratch) = ScratchDirectory::new() else {
@@ -3093,6 +3723,7 @@ mod tests {
         let worktree = isolated.worktree_root().to_path_buf();
         let branch = branch_of(&isolated);
         let snapshot = isolated.state.snapshot_commit.clone();
+        let container = isolated.container_path().to_path_buf();
 
         fs::write(worktree.join("top.txt"), "amended\n").unwrap();
         run_git(
@@ -3107,13 +3738,20 @@ mod tests {
             ],
         );
 
-        isolated.finish().await.unwrap();
+        isolated
+            .finish_delivery(CheckoutRetention::Remove)
+            .await
+            .unwrap();
 
         assert_eq!(run_git(&repo, &["rev-parse", &branch]).trim(), snapshot);
-        let patch = fs::read_to_string(isolated.state.container.join("delivery.patch")).unwrap();
+        let patch = fs::read_to_string(container.join("delivery.patch")).unwrap();
         assert!(
             patch.contains("top.txt") && patch.contains("+amended"),
             "the files are still delivered: {patch}"
+        );
+        assert!(
+            worktree.is_dir(),
+            "the rewritten commits exist only in the checkout"
         );
     }
 
@@ -3158,13 +3796,21 @@ mod tests {
         run_git(&nested, &["config", "core.fsmonitor", &hook_command]);
         fs::write(worktree.join("top.txt"), "changed\n").unwrap();
 
-        let delivery = isolated.finish().await.unwrap();
+        let delivery = isolated
+            .finish_delivery(CheckoutRetention::Remove)
+            .await
+            .unwrap()
+            .summary;
 
         assert!(
             !marker.exists(),
             "delivery ran Git configuration from the subagent's worktree:\n{delivery}"
         );
         assert!(delivery.contains("top.txt"), "{delivery}");
+        assert!(
+            nested.join("file.txt").is_file(),
+            "the nested repository's commit exists only in the checkout:\n{delivery}"
+        );
     }
 
     #[tokio::test]
@@ -3220,7 +3866,11 @@ mod tests {
         fs::write(worktree.join("top.txt"), "safe commit\n").unwrap();
         fs::write(worktree.join("added.txt"), "brand new\n").unwrap();
 
-        let delivery = isolated.finish().await.unwrap();
+        let delivery = isolated
+            .finish_delivery(CheckoutRetention::Remove)
+            .await
+            .unwrap()
+            .summary;
 
         assert!(
             !marker.exists(),
@@ -3273,8 +3923,14 @@ mod tests {
             )
             .unwrap();
         }
+        // A process kept this checkout from being deleted when it was due.
+        let leftover = repo_bucket.join("leftover");
+        fs::create_dir_all(leftover.join("worktree/target")).unwrap();
+        fs::write(leftover.join(PRUNED_MARKER), "").unwrap();
 
         prepare_managed_root(&managed, &repo).unwrap();
+
+        assert!(!leftover.join("worktree").exists());
 
         // prepare_managed_root retains MAX_RETAINED_WORKTREES - 1 checkouts so
         // the newly created worktree stays within MAX_RETAINED_WORKTREES.

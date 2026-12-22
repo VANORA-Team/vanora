@@ -466,7 +466,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "agent and task define one assignment. A tasks batch runs in parallel. A chain passes each result to the next assignment. Each child receives its own task text, which can include shared interface requirements. cwd selects the directory and owns describes expected edit paths. Overlapping writes can conflict. ",
                 "Call planner when planning input would help, such as comparing approaches or proposing dependencies and role assignments. Include available roles when asking for assignments. ",
                 "Context can be fresh or forked. Explorer and planner read in place by default. Writable built-in roles default to isolated Git worktrees. Direct isolation works in the specified directory. ",
-                "Worktree results include the branch and diff for the parent. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
+                "Worktree results include the branch and diff for the parent. A completed child's worktree is removed and its branch kept. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
                 "A launch returns a taskId once registered, while the children continue running. task_get reads progress and results, send_message delivers input and task_stop requests cancellation. Resume continues a saved run from its conversation and worktree.",
             ).to_owned(),
             input_schema: json!({
@@ -623,7 +623,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "`await parallel(steps.map(step => agent(step)))` takes an array of promises and returns results in input order, using `{status: 'failed', error}` for failures. `await pipeline(items, item => agent(item))` waits for each mapped step before starting the next. ",
                 "`phase('Review')` labels progress and `args` holds the supplied input. Use `text(ALL_TOOLS)` to see callable tools and their input schemas. Pass one object to a tool, as in `await tools.read({path: 'report.md'})`, or omit the argument if an empty object is valid. ",
                 "Git worktree steps return isolated output for parent integration. Explorer and planner read in place by default. Writable built-in roles use worktrees in Git repositories with a commit, falling back to direct elsewhere. Explicit isolation: 'worktree' requires Git. ",
-                "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot and changed_paths under _worktree. ",
+                "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot and changed_paths under _worktree. Delivered worktrees are removed when the workflow completes and their branches kept. ",
                 "Start returns a run_id. Queued runs are waiting for a worker. Status reports progress, result collects output, cancel requests cancellation and resume continues saved progress.",
             ).to_owned(),
             input_schema: json!({

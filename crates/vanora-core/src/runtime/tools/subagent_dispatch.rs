@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use super::{
     ChildPermission, SubagentLocation, SubagentResumePlan, ToolCall, authorize,
-    child_session_permissions, definition_permission_mode, execute_subagent_work,
-    format_subagent_results, permission_mode_for, run_child_agent,
+    child_session_permissions, definition_permission_mode, deliver_isolated_work,
+    execute_subagent_work, format_subagent_results, permission_mode_for, run_child_agent,
 };
 use crate::runtime::{
     AgentQueueHandle, CancellationToken, PermissionMode, SandboxMode, SubagentConfig,
@@ -391,7 +391,7 @@ async fn execute_scoped_task(
         let Some(isolated) = isolated else {
             return result;
         };
-        match isolated.finish_delivery().await {
+        match deliver_isolated_work(isolated, permission, result.is_ok()).await {
             Ok(delivery) => match result {
                 Ok(mut output) => {
                     output.content.push_str("\n\n");
@@ -410,7 +410,7 @@ async fn execute_scoped_task(
                 }
                 Err(error) => bail!("{error:#}\n\n{}", delivery.summary),
             },
-            Err(error) => bail!("{}", isolated.failure_delivery(&format!("{error:#}"))),
+            Err(error) => Err(error),
         }
     }
     .await
