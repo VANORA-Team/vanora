@@ -651,6 +651,12 @@ pub enum RpcCommand {
             skip_serializing_if = "Option::is_none"
         )]
         auto_review: Option<bool>,
+        #[serde(
+            default,
+            rename = "networkAccess",
+            skip_serializing_if = "Option::is_none"
+        )]
+        network_access: Option<bool>,
     },
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]

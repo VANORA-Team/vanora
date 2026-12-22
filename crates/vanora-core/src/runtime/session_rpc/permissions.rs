@@ -119,6 +119,7 @@ pub fn updated_permission_axes(
     sandbox_mode: Option<crate::protocol::SandboxMode>,
     approval_policy: Option<crate::protocol::ApprovalPolicy>,
     auto_review: Option<bool>,
+    network_access: Option<bool>,
 ) -> crate::runtime::permissions::PermissionAxes {
     let mut axes = match preset {
         Some(crate::protocol::PermissionPreset::Custom) | None => current,
@@ -133,6 +134,9 @@ pub fn updated_permission_axes(
     if let Some(auto_review) = auto_review {
         axes.auto_review = auto_review;
     }
+    if let Some(network_access) = network_access {
+        axes.network_access = network_access;
+    }
     axes
 }
 
@@ -144,6 +148,7 @@ pub fn apply_permission_settings(
     sandbox_mode: Option<crate::protocol::SandboxMode>,
     approval_policy: Option<crate::protocol::ApprovalPolicy>,
     auto_review: Option<bool>,
+    network_access: Option<bool>,
 ) -> Result<()> {
     let axes = updated_permission_axes(
         agent.permission.axes,
@@ -151,6 +156,7 @@ pub fn apply_permission_settings(
         sandbox_mode,
         approval_policy,
         auto_review,
+        network_access,
     );
     agent.set_permission_axes(axes)
 }

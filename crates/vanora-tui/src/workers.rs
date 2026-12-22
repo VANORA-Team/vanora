@@ -1610,6 +1610,7 @@ pub(crate) async fn run_remote_session_connection(
                                 sandbox_mode: permissions.sandbox_mode,
                                 approval_policy: permissions.approval_policy,
                                 auto_review: permissions.auto_review,
+                                network_access: permissions.network_access,
                             };
                             pending_settings
                                 .insert(id, SessionSettingRequest::LaunchPermissions(permissions));

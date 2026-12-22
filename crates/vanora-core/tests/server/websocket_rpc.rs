@@ -1386,6 +1386,7 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
             sandbox_mode: Some(vanora_core::protocol::SandboxMode::DangerFullAccess),
             approval_policy: None,
             auto_review: None,
+            network_access: Some(true),
         },
     ] {
         let expected_id = command.id().unwrap().to_owned();

@@ -1096,6 +1096,7 @@ fn handle_live_permissions(
             sandbox_mode,
             approval_policy,
             auto_review,
+            network_access,
         }) => (
             id,
             "set_permissions",
@@ -1107,6 +1108,7 @@ fn handle_live_permissions(
                         *sandbox_mode,
                         *approval_policy,
                         *auto_review,
+                        *network_access,
                     )
                 })
                 .map(|(preset, axes)| {
@@ -1657,12 +1659,14 @@ async fn handle_idle_command(
             sandbox_mode,
             approval_policy,
             auto_review,
+            network_access,
         } => match apply_permission_settings(
             agent,
             preset,
             sandbox_mode,
             approval_policy,
             auto_review,
+            network_access,
         ) {
             Ok(()) => Ok(Some(success(
                 id,
@@ -2836,6 +2840,7 @@ mod permission_preset_tests {
                 sandbox_mode: None,
                 approval_policy: None,
                 auto_review: Some(false),
+                network_access: None,
             },
         ];
         let mut deferred = VecDeque::new();
@@ -2874,9 +2879,11 @@ mod permission_preset_tests {
             None,
             None,
             Some(true),
+            Some(true),
         );
         assert_eq!(updated.sandbox_mode, current.sandbox_mode);
         assert_eq!(updated.approval, current.approval);
         assert!(updated.auto_review);
+        assert!(updated.network_access);
     }
 }

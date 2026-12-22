@@ -938,12 +938,24 @@ pub(crate) async fn get_permissions(
         let (_, project) = read_permissions_file(&project_path, ConfigScope::Project)?;
         let mut all = global.clone();
         all.extend(project.clone());
+        let presets = crate::runtime::permissions::PermissionPreset::ALL
+            .into_iter()
+            .map(|preset| {
+                json!({
+                    "id": preset.as_str(),
+                    "axes": crate::runtime::session_rpc::permissions::rpc_permission_settings(
+                        preset.axes(),
+                    ),
+                })
+            })
+            .collect::<Vec<_>>();
         Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "workspace": path_text(&workspace)?,
             "global": global,
             "project": project,
             "rules": all,
+            "presets": presets,
         }))
     })
     .await?;
@@ -2653,6 +2665,10 @@ mod tests {
         assert_eq!(value["global"][0]["action"], "allow");
         assert_eq!(value["project"][0]["rawRule"], "Write(src/**)");
         assert_eq!(value["project"][0]["action"], "deny");
+        let presets = value["presets"].as_array().expect("preset metadata");
+        assert_eq!(presets.len(), 5);
+        assert_eq!(presets[0]["id"], json!("ask-for-approval"));
+        assert_eq!(presets[2]["axes"]["networkAccess"], json!(true));
 
         let delete = delete_permission(
             State(test.state.clone()),

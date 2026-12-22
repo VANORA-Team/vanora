@@ -402,6 +402,7 @@ pub(crate) struct LaunchPermissions {
     pub(crate) sandbox_mode: Option<vanora_core::protocol::SandboxMode>,
     pub(crate) approval_policy: Option<vanora_core::protocol::ApprovalPolicy>,
     pub(crate) auto_review: Option<bool>,
+    pub(crate) network_access: Option<bool>,
 }
 
 impl LaunchOverrides {
@@ -437,6 +438,7 @@ impl LaunchOverrides {
             sandbox_mode,
             approval_policy,
             auto_review,
+            network_access: None,
         });
         Ok(Self {
             model,

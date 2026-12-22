@@ -1008,6 +1008,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renewing_local_plugin_extends_expiry_without_replacement_timer_race() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let session = state
+            .sessions
+            .create_workspace_session(SessionId::new(), &test.workspace)
+            .await
+            .expect("create workspace session");
+        let session_id = session.session_id();
+        let plugin_dir = test.workspace.join("desktop-renew-plugin");
+        write_test_plugin(&plugin_dir, "desktop-renew", "0.1.0", json!({"tools": []}));
+        let response = register_local_plugin(
+            &state,
+            session_id,
+            &plugin_dir.to_string_lossy(),
+            Some("desktop-renew-1"),
+            Some(30_000),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let first_expiry = state
+            .local_plugins
+            .lock()
+            .expect("registry")
+            .values()
+            .next()
+            .and_then(|registration| registration.expires_at_ms)
+            .expect("first expiry");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(20_000)).await;
+        let response = register_local_plugin(
+            &state,
+            session_id,
+            &plugin_dir.to_string_lossy(),
+            Some("desktop-renew-1"),
+            Some(30_000),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let renewed_expiry = state
+            .local_plugins
+            .lock()
+            .expect("registry")
+            .values()
+            .next()
+            .and_then(|registration| registration.expires_at_ms)
+            .expect("renewed expiry");
+        assert!(renewed_expiry >= first_expiry);
+        tokio::time::advance(Duration::from_millis(15_000)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            state.local_plugins.lock().expect("registry").len(),
+            1,
+            "renewed registration must outlive the original expiry"
+        );
+        tokio::time::resume();
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
     async fn expired_local_plugin_waits_for_busy_turn_then_unregisters() {
         let (received, mut received_requests) = tokio::sync::mpsc::unbounded_channel();
         let (release, release_model) = tokio::sync::watch::channel(false);
@@ -1091,6 +1157,107 @@ mod tests {
             "expired registration must be revoked after the busy turn settles"
         );
         tokio::time::resume();
+        model.abort();
+        let _ = model.await;
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn renewing_local_plugin_while_busy_succeeds_without_workspace_reload() {
+        let (received, mut received_requests) = tokio::sync::mpsc::unbounded_channel();
+        let (release, release_model) = tokio::sync::watch::channel(false);
+        let model_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind model stub");
+        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+        let model_routes = Router::new()
+            .route("/v1/chat/completions", post(held_model_reply))
+            .with_state(HeldModelState {
+                received,
+                release: release_model,
+            });
+        let model = tokio::spawn(async move {
+            let _ = axum::serve(model_listener, model_routes).await;
+        });
+        let test = package_test_state_with_config(|config| {
+            config.provider = "deepseek".parse().expect("DeepSeek provider");
+            config.base_url = Some(model_url.clone());
+            config.base_url_override = Some(model_url);
+        })
+        .await;
+        let state = test.state.clone();
+        let session = state
+            .sessions
+            .create_workspace_session(SessionId::new(), &test.workspace)
+            .await
+            .expect("create workspace session");
+        let session_id = session.session_id();
+        let plugin_dir = test.workspace.join("desktop-busy-renew-plugin");
+        write_test_plugin(
+            &plugin_dir,
+            "desktop-busy-renew",
+            "0.1.0",
+            json!({"tools": []}),
+        );
+        let response = register_local_plugin(
+            &state,
+            session_id,
+            &plugin_dir.to_string_lossy(),
+            Some("desktop-busy-renew-1"),
+            Some(30_000),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut events = session.subscribe();
+        let prompt = session
+            .request(RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some("busy-renew-run".to_owned()),
+                message: "hold the session busy".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            }))
+            .await
+            .expect("start prompt");
+        assert!(matches!(
+            prompt,
+            Some(RpcOutputRecord::Response(ref response)) if response.success
+        ));
+        received_requests
+            .recv()
+            .await
+            .expect("model request received");
+
+        let response = register_local_plugin(
+            &state,
+            session_id,
+            &plugin_dir.to_string_lossy(),
+            Some("desktop-busy-renew-1"),
+            Some(60_000),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "renewing an existing local plugin lease must not require an idle workspace reload"
+        );
+        assert_eq!(
+            state.local_plugins.lock().expect("registry").len(),
+            1,
+            "renewal must keep the single registration"
+        );
+
+        release.send_replace(true);
+        loop {
+            match events.recv().await.expect("session event") {
+                RpcOutputRecord::Event(event) if event["type"] == "session_settled" => break,
+                _ => {}
+            }
+        }
         model.abort();
         let _ = model.await;
         state

@@ -346,112 +346,133 @@ pub(crate) async fn register(
     };
     let session = attach_http_session(&state, &principal, &raw_session_id).await?;
     let session_id = session.session_id();
-    let response = match session
-        .request(RpcInputRecord::Command(RpcCommand::RegisterLocalPlugin {
-            id: None,
-            plugin_path: plugin_path.clone(),
-        }))
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            return Ok(session_http_error_response(
-                StatusCode::BAD_REQUEST,
-                "local_plugin_registration_failed",
-                &format!("{error:#}"),
-                false,
-            ));
-        }
-    };
-    match response {
-        Some(RpcOutputRecord::Response(response)) if response.success => {
-            let key = format!("{session_id}\0{plugin_path}");
-            let registration = LocalPluginRegistration {
-                session_id,
+    let key = format!("{session_id}\0{plugin_path}");
+    let renewal = state.local_plugins.lock().ok().is_some_and(|registry| {
+        registry.get(&key).is_some_and(|registration| {
+            registration_matches_instance(registration, instance_id.as_deref())
+        })
+    });
+    if !renewal {
+        let response = match session
+            .request(RpcInputRecord::Command(RpcCommand::RegisterLocalPlugin {
+                id: None,
                 plugin_path: plugin_path.clone(),
-                instance_id: instance_id.clone(),
-                expires_at_ms,
-            };
-            let timers = state.sessions.supervisor.local_plugin_timers();
-            cancel_timer(&timers, &key);
-            let mut stale = Vec::new();
-            if let Ok(mut registry) = state.local_plugins.lock() {
-                if let Some(instance_id) = instance_id.as_deref() {
-                    stale.extend(
-                        registry
-                            .iter()
-                            .filter(|(existing_key, registration)| {
-                                existing_key.as_str() != key.as_str()
-                                    && registration.instance_id.as_deref() == Some(instance_id)
-                            })
-                            .map(|(existing_key, registration)| {
-                                (existing_key.clone(), registration.clone())
-                            }),
-                    );
-                    registry.retain(|existing_key, registration| {
-                        existing_key.as_str() == key.as_str()
-                            || registration.instance_id.as_deref() != Some(instance_id)
-                    });
-                }
-                registry.insert(key.clone(), registration.clone());
+            }))
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(session_http_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "local_plugin_registration_failed",
+                    &format!("{error:#}"),
+                    false,
+                ));
             }
-            for (stale_key, registration) in stale {
-                cancel_timer(&timers, &stale_key);
-                spawn_local_plugin_revoke(
-                    state.sessions.clone(),
-                    registration.session_id,
-                    registration.plugin_path,
-                );
+        };
+        match response {
+            Some(RpcOutputRecord::Response(response)) if response.success => {}
+            Some(RpcOutputRecord::Response(response)) => {
+                return Ok(session_http_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "local_plugin_registration_failed",
+                    response
+                        .error
+                        .as_deref()
+                        .unwrap_or("local plugin registration failed"),
+                    false,
+                ));
             }
-            if expires_at_ms.is_some() {
-                let token = next_timer_token();
-                let sessions = state.sessions.clone();
-                let registry = Arc::clone(&state.local_plugins);
-                let timers_for_task = Arc::clone(&timers);
-                let key_for_timer = key.clone();
-                let expected = registration;
-                let task = tokio::spawn(async move {
-                    expire_local_plugin(
-                        sessions,
-                        registry,
-                        timers_for_task,
-                        key_for_timer,
-                        expected,
-                        token,
-                    )
-                    .await;
-                });
-                track_timer(&timers, key, session_id, token, task.abort_handle());
+            _ => {
+                return Ok(session_http_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "local_plugin_registration_failed",
+                    "Core returned no response for local plugin registration",
+                    false,
+                ));
             }
-            Ok((
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "sessionId": session_id.to_string(),
-                    "pluginPath": plugin_path,
-                    "registered": true,
-                    "instanceId": instance_id,
-                    "expiresAtMs": expires_at_ms,
-                })),
-            )
-                .into_response())
         }
-        Some(RpcOutputRecord::Response(response)) => Ok(session_http_error_response(
-            StatusCode::BAD_REQUEST,
-            "local_plugin_registration_failed",
-            response
-                .error
-                .as_deref()
-                .unwrap_or("local plugin registration failed"),
-            false,
-        )),
-        _ => Ok(session_http_error_response(
-            StatusCode::BAD_REQUEST,
-            "local_plugin_registration_failed",
-            "Core returned no response for local plugin registration",
-            false,
-        )),
     }
+    record_registration(&state, session_id, plugin_path, instance_id, expires_at_ms)
+}
+
+fn record_registration(
+    state: &ServerState,
+    session_id: SessionId,
+    plugin_path: String,
+    instance_id: Option<String>,
+    expires_at_ms: Option<u64>,
+) -> Result<Response, SessionHttpError> {
+    let key = format!("{session_id}\0{plugin_path}");
+    let registration = LocalPluginRegistration {
+        session_id,
+        plugin_path: plugin_path.clone(),
+        instance_id: instance_id.clone(),
+        expires_at_ms,
+    };
+    let timers = state.sessions.supervisor.local_plugin_timers();
+    cancel_timer(&timers, &key);
+    let mut stale = Vec::new();
+    if let Ok(mut registry) = state.local_plugins.lock() {
+        if let Some(instance_id) = instance_id.as_deref() {
+            stale.extend(
+                registry
+                    .iter()
+                    .filter(|(existing_key, registration)| {
+                        existing_key.as_str() != key.as_str()
+                            && registration.instance_id.as_deref() == Some(instance_id)
+                    })
+                    .map(|(existing_key, registration)| {
+                        (existing_key.clone(), registration.clone())
+                    }),
+            );
+            registry.retain(|existing_key, registration| {
+                existing_key.as_str() == key.as_str()
+                    || registration.instance_id.as_deref() != Some(instance_id)
+            });
+        }
+        registry.insert(key.clone(), registration.clone());
+    }
+    for (stale_key, registration) in stale {
+        cancel_timer(&timers, &stale_key);
+        spawn_local_plugin_revoke(
+            state.sessions.clone(),
+            registration.session_id,
+            registration.plugin_path,
+        );
+    }
+    if expires_at_ms.is_some() {
+        let token = next_timer_token();
+        let sessions = state.sessions.clone();
+        let registry = Arc::clone(&state.local_plugins);
+        let timers_for_task = Arc::clone(&timers);
+        let key_for_timer = key.clone();
+        let expected = registration;
+        let task = tokio::spawn(async move {
+            expire_local_plugin(
+                sessions,
+                registry,
+                timers_for_task,
+                key_for_timer,
+                expected,
+                token,
+            )
+            .await;
+        });
+        track_timer(&timers, key, session_id, token, task.abort_handle());
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "sessionId": session_id.to_string(),
+            "pluginPath": plugin_path,
+            "registered": true,
+            "instanceId": instance_id,
+            "expiresAtMs": expires_at_ms,
+        })),
+    )
+        .into_response())
 }
 
 pub(crate) async fn unregister(

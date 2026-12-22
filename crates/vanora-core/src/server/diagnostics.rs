@@ -19,6 +19,7 @@ use crate::server::access::{AuthenticatedPrincipal, authenticate_host};
 /// of the Core and is never reset by a connection closing.
 #[derive(Default)]
 pub(crate) struct WsQueueMetrics {
+    notified: tokio::sync::Notify,
     current_records: AtomicUsize,
     peak_records: AtomicUsize,
     current_bytes: AtomicUsize,
@@ -28,6 +29,14 @@ pub(crate) struct WsQueueMetrics {
 }
 
 impl WsQueueMetrics {
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notified.notified()
+    }
+
+    pub(crate) fn current_bytes(&self) -> usize {
+        self.current_bytes.load(Ordering::Acquire)
+    }
+
     pub(crate) fn enqueued(&self, bytes: usize) {
         let records = self.current_records.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak_records.fetch_max(records, Ordering::AcqRel);
@@ -48,6 +57,7 @@ impl WsQueueMetrics {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 Some(value.saturating_sub(bytes))
             });
+        self.notified.notify_waiters();
     }
 
     pub(crate) fn snapshot(&self, capacity: usize) -> Value {
@@ -55,6 +65,8 @@ impl WsQueueMetrics {
             "protocolVersion": crate::protocol::PROTOCOL_VERSION,
             "wsOutbound": {
                 "capacityRecords": capacity,
+                "maxBytes": crate::server::remote::SOCKET_OUTBOUND_MAX_BYTES,
+                "controlReserveRecords": crate::server::remote::SOCKET_OUTBOUND_CONTROL_RESERVE_RECORDS,
                 "currentRecords": self.current_records.load(Ordering::Acquire),
                 "peakRecords": self.peak_records.load(Ordering::Acquire),
                 "currentBytes": self.current_bytes.load(Ordering::Acquire),
@@ -159,6 +171,15 @@ mod tests {
                 .total_bytes
                 .load(std::sync::atomic::Ordering::Relaxed),
             250
+        );
+        let snapshot = metrics.snapshot(crate::server::remote::SOCKET_OUTBOUND_CAPACITY);
+        assert_eq!(
+            snapshot["wsOutbound"]["maxBytes"],
+            serde_json::json!(crate::server::remote::SOCKET_OUTBOUND_MAX_BYTES)
+        );
+        assert_eq!(
+            snapshot["wsOutbound"]["controlReserveRecords"],
+            serde_json::json!(crate::server::remote::SOCKET_OUTBOUND_CONTROL_RESERVE_RECORDS)
         );
     }
 }

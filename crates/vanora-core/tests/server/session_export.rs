@@ -381,6 +381,7 @@ async fn export_html_rpc_requires_owner_writable_permissions_and_html_extension(
             sandbox_mode: Some(SandboxMode::ReadOnly),
             approval_policy: None,
             auto_review: None,
+            network_access: None,
         }))
         .await
         .expect("set custom read-only sandbox");

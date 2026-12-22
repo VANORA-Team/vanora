@@ -43,6 +43,11 @@ use crate::server::side_questions::ConnectionSideQuestions;
 use futures_util::{SinkExt, StreamExt};
 
 pub(crate) const SOCKET_OUTBOUND_CAPACITY: usize = 128;
+/// Soft byte budget for ordinary session event records waiting on a socket.
+/// Control replies, approvals, and terminal records bypass this wait so they
+/// can still use the reserved tail of the bounded channel.
+pub(crate) const SOCKET_OUTBOUND_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const SOCKET_OUTBOUND_CONTROL_RESERVE_RECORDS: usize = 16;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
 const SUBAGENT_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 const SUBAGENT_METADATA_BYTES: usize = 256;
@@ -220,7 +225,33 @@ pub(crate) enum SocketOutput {
     Close,
 }
 
+impl SessionOutput {
+    fn is_control(&self) -> bool {
+        matches!(
+            self,
+            Self::Record(
+                RpcOutputRecord::Response(_)
+                    | RpcOutputRecord::InteractionRequest(_)
+                    | RpcOutputRecord::InteractionResolved(_)
+            )
+        )
+    }
+}
+
 impl SocketOutput {
+    fn is_control(&self) -> bool {
+        match self {
+            Self::Record(record) => matches!(
+                record,
+                RpcOutputRecord::Response(_)
+                    | RpcOutputRecord::InteractionRequest(_)
+                    | RpcOutputRecord::InteractionResolved(_)
+            ),
+            Self::SessionEvent { record, .. } => record.is_control(),
+            Self::SetSession { .. } | Self::Ping | Self::Flush | Self::Close => true,
+        }
+    }
+
     /// Estimated wire bytes for queue accounting before the writer encodes it.
     fn queued_bytes(&self) -> usize {
         match self {
@@ -251,11 +282,29 @@ impl SocketOutbound {
         Self { sender, metrics }
     }
 
+    async fn wait_for_ordinary_capacity(&self, bytes: usize) {
+        loop {
+            let notified = self.metrics.notified();
+            let records_available =
+                self.sender.capacity() > SOCKET_OUTBOUND_CONTROL_RESERVE_RECORDS;
+            let current_bytes = self.metrics.current_bytes();
+            let bytes_available = current_bytes == 0
+                || current_bytes.saturating_add(bytes) <= SOCKET_OUTBOUND_MAX_BYTES;
+            if records_available && bytes_available {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     async fn send(
         &self,
         output: SocketOutput,
     ) -> std::result::Result<(), mpsc::error::SendError<SocketOutput>> {
         let bytes = output.queued_bytes();
+        if !output.is_control() {
+            self.wait_for_ordinary_capacity(bytes).await;
+        }
         let result = self.sender.send(output).await;
         if result.is_ok() {
             self.metrics.enqueued(bytes);
@@ -1628,6 +1677,42 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn control_outputs_are_classified_separately_from_session_events() {
+        let response = SocketOutput::Record(RpcOutputRecord::Response(RpcResponse::success(
+            None, "abort", None,
+        )));
+        assert!(response.is_control());
+        let event = SocketOutput::SessionEvent {
+            session_id: SessionId::new(),
+            record: SessionOutput::Event {
+                cursor: 1,
+                replayed: false,
+                event: Arc::new(SharedEvent::new(json!({"type": "message_update"})).unwrap()),
+            },
+        };
+        assert!(!event.is_control());
+        let interaction = SocketOutput::SessionEvent {
+            session_id: SessionId::new(),
+            record: SessionOutput::Record(RpcOutputRecord::InteractionRequest(
+                crate::protocol::InteractionRequestMessage {
+                    tool_call_id: None,
+                    message_type: crate::protocol::InteractionRequestType::Request,
+                    id: 7,
+                    kind: crate::protocol::InteractionKind::Question {
+                        question: "q".into(),
+                        choices: Vec::new(),
+                        questions: Vec::new(),
+                        target: None,
+                    },
+                    deferred: false,
+                    submission_ref: None,
+                },
+            )),
+        };
+        assert!(interaction.is_control());
+    }
+
+    #[test]
     fn remote_subagent_snapshot_preserves_live_steering_ids_and_bounds_details() {
         use crate::runtime::{BackgroundSubagentKind, SubagentStepStatus};
 
@@ -1896,6 +1981,7 @@ mod tests {
                 sandbox_mode: None,
                 approval_policy: None,
                 auto_review: Some(true),
+                network_access: None,
             },
         ] {
             assert!(
