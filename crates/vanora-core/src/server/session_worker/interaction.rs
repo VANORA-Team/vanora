@@ -315,3 +315,92 @@ pub(super) fn close_pending_interactions(
         false
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{PermissionDecision, PlanDecision};
+    use crate::runtime::InteractionClient;
+    use crate::runtime::ModelSpeed;
+    use crate::server::sessions::PendingInteractionState;
+    use std::sync::Mutex;
+
+    async fn pending_permission_request(
+        owner_only: bool,
+    ) -> (PendingInteractions, SessionEventHub, u64) {
+        let (client, mut receiver) = InteractionClient::channel();
+        let kind = InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: serde_json::json!({"command": "echo hi"}),
+            reason: Some("test".to_owned()),
+            prefix_rule: None,
+            requested_by: None,
+            owner_only,
+            once_only: false,
+        };
+        let task = tokio::spawn(async move { client.request(kind).await });
+        let InteractionEvent::Request(request) = receiver.recv().await.expect("request") else {
+            panic!("expected interaction request");
+        };
+        let id = request.id();
+        let record = InteractionRequestMessage {
+            message_type: InteractionRequestType::Request,
+            id,
+            kind: request.kind().clone(),
+            deferred: false,
+            submission_ref: None,
+            tool_call_id: None,
+        };
+        let pending: PendingInteractions = Arc::new(Mutex::new(PendingInteractionState::default()));
+        mutex_lock(&pending)
+            .requests
+            .insert(id, PendingInteraction { request, record });
+        let events = SessionEventHub::new(None, ModelSpeed::Standard, None, None).expect("hub");
+        // Keep the waiting request task alive until the resolver answers it.
+        std::mem::forget(task);
+        (pending, events, id)
+    }
+
+    #[tokio::test]
+    async fn resolve_interaction_enforces_owner_only_wrong_kind_and_not_pending() {
+        let (pending, events, id) = pending_permission_request(true).await;
+        let non_owner = WorkerRequestAuth {
+            is_owner: false,
+            ..Default::default()
+        };
+        let error = resolve_interaction(
+            id,
+            InteractionResponse::Permission(PermissionDecision::AllowOnce),
+            &non_owner,
+            false,
+            &pending,
+            &events,
+        )
+        .expect_err("owner-only permission must reject non-owner");
+        assert!(error.contains("only the Host Owner"), "{error}");
+
+        let owner = WorkerRequestAuth::default();
+        let status = resolve_interaction(
+            id,
+            InteractionResponse::Plan(PlanDecision::Deny),
+            &owner,
+            false,
+            &pending,
+            &events,
+        )
+        .expect("wrong kind should be a status");
+        assert_eq!(status, InteractionReplyStatus::WrongKind);
+        assert!(mutex_lock(&pending).requests.contains_key(&id));
+
+        let status = resolve_interaction(
+            id + 1,
+            InteractionResponse::Permission(PermissionDecision::AllowOnce),
+            &owner,
+            false,
+            &pending,
+            &events,
+        )
+        .expect("unknown interaction");
+        assert_eq!(status, InteractionReplyStatus::NotPending);
+    }
+}

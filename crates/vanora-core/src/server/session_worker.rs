@@ -2826,6 +2826,78 @@ fn image_auto_resize_response(id: Option<String>, result: Result<()>) -> RpcResp
 #[cfg(test)]
 mod permission_preset_tests {
     use super::*;
+    use crate::protocol::{
+        ApprovalPolicy, GranularApprovalPolicy, PermissionPreset, PermissionSettings, SandboxMode,
+    };
+
+    fn test_manager(directory: &std::path::Path) -> crate::server::SessionManager {
+        crate::server::SessionManager::new(
+            crate::runtime::SessionStore::project(directory),
+            crate::server::sessions::test_config::test_config(
+                directory,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        )
+    }
+
+    fn permission_settings(
+        sandbox_mode: SandboxMode,
+        approval_policy: ApprovalPolicy,
+        auto_review: bool,
+        network_access: bool,
+    ) -> PermissionSettings {
+        PermissionSettings {
+            sandbox_mode,
+            approval_policy,
+            auto_review,
+            network_access,
+        }
+    }
+
+    async fn apply_permissions(
+        session: &crate::server::SessionHandle,
+        id: &str,
+        preset: Option<PermissionPreset>,
+        sandbox_mode: Option<SandboxMode>,
+        approval_policy: Option<ApprovalPolicy>,
+        auto_review: Option<bool>,
+        network_access: Option<bool>,
+    ) -> (PermissionPreset, PermissionSettings) {
+        let record = session
+            .request(RpcInputRecord::Command(RpcCommand::SetPermissions {
+                id: Some(id.to_owned()),
+                preset,
+                sandbox_mode,
+                approval_policy,
+                auto_review,
+                network_access,
+            }))
+            .await
+            .expect("set_permissions request");
+        let Some(RpcOutputRecord::Response(response)) = record else {
+            panic!("expected set_permissions response for {id}");
+        };
+        assert!(response.success, "{id}: {response:?}");
+        assert_eq!(response.id.as_deref(), Some(id));
+        assert_eq!(response.command, "set_permissions");
+        parse_permissions(&response)
+    }
+
+    fn parse_permissions(response: &RpcResponse) -> (PermissionPreset, PermissionSettings) {
+        let data = response.data.as_ref().expect("set_permissions data");
+        (
+            serde_json::from_value(data["preset"].clone()).expect("permission preset"),
+            serde_json::from_value(data["permission"].clone()).expect("permission settings"),
+        )
+    }
+
+    async fn snapshot_permissions(
+        session: &crate::server::SessionHandle,
+    ) -> (Option<PermissionPreset>, Option<PermissionSettings>) {
+        let snapshot = session.snapshot().await.expect("session snapshot");
+        (snapshot.state.permission_preset, snapshot.state.permission)
+    }
 
     #[test]
     fn running_worker_does_not_defer_permission_changes() {
@@ -2885,5 +2957,339 @@ mod permission_preset_tests {
         assert_eq!(updated.approval, current.approval);
         assert!(updated.auto_review);
         assert!(updated.network_access);
+    }
+
+    #[tokio::test]
+    async fn set_permissions_rpc_updates_only_the_target_session() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let manager = test_manager(directory.path());
+        let first = manager.create_session().expect("first session");
+        let second = manager.create_session().expect("second session");
+
+        let initial_first = snapshot_permissions(&first).await;
+        let initial_second = snapshot_permissions(&second).await;
+        assert_eq!(initial_first, initial_second);
+
+        let expected_preset = PermissionPreset::ApproveForMeWithNetwork;
+        let expected_permission = permission_settings(
+            SandboxMode::WorkspaceWrite,
+            ApprovalPolicy::OnRequest,
+            true,
+            true,
+        );
+        assert_eq!(
+            apply_permissions(
+                &first,
+                "first-preset",
+                Some(expected_preset),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await,
+            (expected_preset, expected_permission)
+        );
+        assert_eq!(
+            snapshot_permissions(&first).await,
+            (Some(expected_preset), Some(expected_permission))
+        );
+        assert_eq!(snapshot_permissions(&second).await, initial_second);
+
+        let expected_second_permission =
+            permission_settings(SandboxMode::ReadOnly, ApprovalPolicy::Never, true, true);
+        assert_eq!(
+            apply_permissions(
+                &second,
+                "second-axes",
+                None,
+                Some(SandboxMode::ReadOnly),
+                Some(ApprovalPolicy::Never),
+                Some(true),
+                Some(true),
+            )
+            .await,
+            (PermissionPreset::Custom, expected_second_permission)
+        );
+        assert_eq!(
+            snapshot_permissions(&second).await,
+            (
+                Some(PermissionPreset::Custom),
+                Some(expected_second_permission)
+            )
+        );
+        assert_eq!(
+            snapshot_permissions(&first).await,
+            (Some(expected_preset), Some(expected_permission))
+        );
+
+        manager.shutdown_workers().await.expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn set_permissions_rpc_accepts_supported_presets_and_axes() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let manager = test_manager(directory.path());
+        let session = manager.create_session().expect("session");
+
+        let presets = [
+            (
+                PermissionPreset::AskForApproval,
+                permission_settings(
+                    SandboxMode::WorkspaceWrite,
+                    ApprovalPolicy::OnRequest,
+                    false,
+                    false,
+                ),
+            ),
+            (
+                PermissionPreset::ApproveForMe,
+                permission_settings(
+                    SandboxMode::WorkspaceWrite,
+                    ApprovalPolicy::OnRequest,
+                    true,
+                    false,
+                ),
+            ),
+            (
+                PermissionPreset::ApproveForMeWithNetwork,
+                permission_settings(
+                    SandboxMode::WorkspaceWrite,
+                    ApprovalPolicy::OnRequest,
+                    true,
+                    true,
+                ),
+            ),
+            (
+                PermissionPreset::FullAccess,
+                permission_settings(
+                    SandboxMode::DangerFullAccess,
+                    ApprovalPolicy::Never,
+                    false,
+                    false,
+                ),
+            ),
+            (
+                PermissionPreset::ReadOnly,
+                permission_settings(
+                    SandboxMode::ReadOnly,
+                    ApprovalPolicy::OnRequest,
+                    false,
+                    false,
+                ),
+            ),
+        ];
+        for (index, (preset, expected)) in presets.into_iter().enumerate() {
+            let id = format!("preset-{index}");
+            assert_eq!(
+                apply_permissions(&session, &id, Some(preset), None, None, None, None).await,
+                (preset, expected),
+                "{preset:?}"
+            );
+            assert_eq!(
+                snapshot_permissions(&session).await,
+                (Some(preset), Some(expected))
+            );
+        }
+
+        let granular = GranularApprovalPolicy {
+            sandbox_approval: false,
+            rules: true,
+            project_mcp: true,
+            project_agents: false,
+        };
+        let explicit_axes = permission_settings(
+            SandboxMode::WorkspaceWrite,
+            ApprovalPolicy::Granular(granular),
+            true,
+            true,
+        );
+        assert_eq!(
+            apply_permissions(
+                &session,
+                "explicit-axes",
+                None,
+                Some(SandboxMode::WorkspaceWrite),
+                Some(ApprovalPolicy::Granular(granular)),
+                Some(true),
+                Some(true),
+            )
+            .await,
+            (PermissionPreset::Custom, explicit_axes)
+        );
+        assert_eq!(
+            snapshot_permissions(&session).await,
+            (Some(PermissionPreset::Custom), Some(explicit_axes))
+        );
+
+        let overridden = permission_settings(
+            SandboxMode::ReadOnly,
+            ApprovalPolicy::UnlessTrusted,
+            true,
+            false,
+        );
+        assert_eq!(
+            apply_permissions(
+                &session,
+                "preset-override",
+                Some(PermissionPreset::ReadOnly),
+                None,
+                Some(ApprovalPolicy::UnlessTrusted),
+                Some(true),
+                None,
+            )
+            .await,
+            (PermissionPreset::Custom, overridden)
+        );
+        assert_eq!(
+            snapshot_permissions(&session).await,
+            (Some(PermissionPreset::Custom), Some(overridden))
+        );
+
+        let custom_axes =
+            permission_settings(SandboxMode::ReadOnly, ApprovalPolicy::Never, true, true);
+        assert_eq!(
+            apply_permissions(
+                &session,
+                "custom-label",
+                Some(PermissionPreset::Custom),
+                None,
+                Some(ApprovalPolicy::Never),
+                None,
+                Some(true),
+            )
+            .await,
+            (PermissionPreset::Custom, custom_axes)
+        );
+        assert_eq!(
+            snapshot_permissions(&session).await,
+            (Some(PermissionPreset::Custom), Some(custom_axes))
+        );
+
+        manager.shutdown_workers().await.expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn live_set_permissions_rpc_updates_only_the_target_session() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let config = crate::server::sessions::test_config::test_config(
+            directory.path(),
+            "gpt-4o-mini",
+            ThinkingSelection::Unspecified,
+        );
+        let mut first = AgentSession::new(config.clone()).expect("first agent");
+        let second = AgentSession::new(config).expect("second agent");
+        let second_initial_preset = second.permission_preset();
+        let second_initial_axes = second.permission_axes();
+
+        let control = first.begin_live_permissions();
+        let events = SessionEventHub::new(None, crate::runtime::ModelSpeed::Standard, None, None)
+            .expect("event hub");
+        let reader = first.session_read_handle();
+        let granular = GranularApprovalPolicy {
+            sandbox_approval: false,
+            rules: true,
+            project_mcp: true,
+            project_agents: false,
+        };
+        let expected_permission = permission_settings(
+            SandboxMode::ReadOnly,
+            ApprovalPolicy::Granular(granular),
+            true,
+            true,
+        );
+        let (response, reply) = oneshot::channel();
+        let request = WorkerRpcRequest {
+            record: RpcInputRecord::Command(RpcCommand::SetPermissions {
+                id: Some("live-set".to_owned()),
+                preset: None,
+                sandbox_mode: Some(SandboxMode::ReadOnly),
+                approval_policy: Some(ApprovalPolicy::Granular(granular)),
+                auto_review: Some(true),
+                network_access: Some(true),
+            }),
+            response,
+            host_coordination: None,
+            auth: WorkerRequestAuth::default(),
+            submission_ref: None,
+            isolated: false,
+        };
+        assert!(
+            handle_live_permissions(request, &control, &events, reader.as_ref()).is_none(),
+            "live permission changes must answer immediately"
+        );
+        let record = reply
+            .await
+            .expect("live reply")
+            .expect("live reply result")
+            .expect("live record");
+        let RpcOutputRecord::Response(reply) = record else {
+            panic!("expected set_permissions response");
+        };
+        assert!(reply.success, "{reply:?}");
+        assert_eq!(reply.id.as_deref(), Some("live-set"));
+        assert_eq!(reply.command, "set_permissions");
+        assert_eq!(
+            parse_permissions(&reply),
+            (PermissionPreset::Custom, expected_permission)
+        );
+        assert_eq!(
+            events.permissions(),
+            (Some(PermissionPreset::Custom), Some(expected_permission))
+        );
+
+        first.finish_live_permissions();
+        assert_eq!(
+            rpc_permission_preset(first.permission_preset()),
+            PermissionPreset::Custom
+        );
+        assert_eq!(
+            rpc_permission_settings(first.permission_axes()),
+            expected_permission
+        );
+        assert_eq!(second.permission_preset(), second_initial_preset);
+        assert_eq!(second.permission_axes(), second_initial_axes);
+    }
+
+    #[test]
+    fn set_permissions_rpc_rejects_unknown_or_invalid_permission_policy() {
+        let invalid_records = [
+            r#"{"type":"set_permissions","id":"unknown-policy","approvalPolicy":"allow-all"}"#,
+            r#"{"type":"set_permissions","id":"unknown-granular-field","approvalPolicy":{"granular":{"rules":true,"unknown":true}}}"#,
+            r#"{"type":"set_permissions","id":"snake-granular-field","approvalPolicy":{"granular":{"rules":true,"project_mcp":true}}}"#,
+            r#"{"type":"set_permissions","id":"cli-granular","approvalPolicy":"granular:rules"}"#,
+            r#"{"type":"set_permissions","id":"unknown-preset","preset":"root"}"#,
+            r#"{"type":"set_permissions","id":"unknown-sandbox","sandboxMode":"host"}"#,
+        ];
+        for record in invalid_records {
+            assert!(
+                crate::protocol::parse_input_record(record.as_bytes()).is_err(),
+                "stdio accepted invalid set_permissions record: {record}"
+            );
+            let response = crate::server::remote::parse_websocket_input(record)
+                .expect_err("websocket must reject invalid set_permissions record");
+            assert!(!response.success, "{record}: {response:?}");
+            assert_eq!(response.command, "parse", "{record}");
+        }
+
+        let valid = crate::protocol::parse_input_record(
+            br#"{"type":"set_permissions","id":"granular","approvalPolicy":{"granular":{"rules":true,"projectMcp":true}}}"#,
+        )
+        .expect("supported granular policy parses");
+        let RpcInputRecord::Command(RpcCommand::SetPermissions {
+            id,
+            approval_policy: Some(ApprovalPolicy::Granular(policy)),
+            ..
+        }) = valid
+        else {
+            panic!("expected set_permissions command");
+        };
+        assert_eq!(id.as_deref(), Some("granular"));
+        assert!(
+            policy.rules
+                && policy.project_mcp
+                && !policy.sandbox_approval
+                && !policy.project_agents
+        );
     }
 }

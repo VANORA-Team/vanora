@@ -2577,6 +2577,42 @@ mod tests {
     }
 
     #[test]
+    fn custom_session_dir_lists_empty_external_writes_and_branches() -> Result<()> {
+        use crate::runtime::SessionMetadata;
+
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        fs::create_dir_all(&workspace)?;
+        let custom = directory.path().join("custom-sessions");
+        let mut settings = VanoraSettings::default();
+        settings.session_dir = Some(custom.clone());
+        let store = settings.session_store_from(&workspace)?;
+        assert_eq!(store.sessions_dir(), custom);
+        assert!(store.list_sessions()?.is_empty());
+
+        let created = store.create(SessionMetadata::new(serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+        })))?;
+        assert_eq!(store.list_session_ids()?, vec![created.id]);
+
+        let external = SessionStore::from_sessions_dir(custom.clone());
+        external.set_display_name(created.id, "External Rename")?;
+        let summaries = store.list_sessions()?;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].display_name.as_deref(),
+            Some("External Rename")
+        );
+
+        let branch = store.create_branch(created.id, None)?;
+        let ids = store.list_session_ids()?;
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&branch.id));
+        Ok(())
+    }
+
+    #[test]
     fn transport_setting_applies_to_request_options() -> Result<()> {
         let mut options = ProviderRequestOptions {
             transport: Some(PreferredTransport::Sse),

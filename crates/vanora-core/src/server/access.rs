@@ -606,6 +606,40 @@ mod tests {
     use super::*;
     use crate::runtime::{SessionMetadata, SessionStore, ThinkingSelection};
 
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn access_test_state() -> (
+        tempfile::TempDir,
+        crate::server::SessionManager,
+        ServerState,
+        SessionId,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let sessions = crate::server::SessionManager::new(
+            SessionStore::project(workspace),
+            crate::server::sessions::test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &workspace.join("grants.sqlite"),
+        )
+        .unwrap();
+        let session = state.sessions.create_session().unwrap().session_id();
+        (directory, sessions, state, session)
+    }
+
     #[tokio::test]
     async fn personal_desktop_history_requires_confirmation_for_view_and_full_grants() {
         let directory = tempfile::tempdir().unwrap();
@@ -718,5 +752,304 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn revoked_and_insufficient_grants_cannot_access_restricted_session_routes() {
+        let (_directory, sessions, state, session) = access_test_state();
+        let session_text = session.to_string();
+        let owner = bearer_headers(&state.owner_token);
+
+        let mut grants = Vec::new();
+        for permission in [
+            SessionGrantPermission::View,
+            SessionGrantPermission::Message,
+            SessionGrantPermission::Full,
+        ] {
+            let response = create_session_grant(
+                State(state.clone()),
+                Path(session_text.clone()),
+                owner.clone(),
+                Json(serde_json::from_value(json!({"permission": permission})).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            grants.push((
+                permission,
+                created["bearerToken"].as_str().unwrap().to_owned(),
+                created["grantId"].as_str().unwrap().to_owned(),
+            ));
+        }
+        let Json(listed) = list_session_grants(
+            State(state.clone()),
+            Path(session_text.clone()),
+            owner.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["grants"].as_array().unwrap().len(), grants.len());
+
+        for (permission, token, grant_id) in &grants {
+            let headers = bearer_headers(token);
+            assert!(
+                matches!(
+                    list_session_grants(
+                        State(state.clone()),
+                        Path(session_text.clone()),
+                        headers.clone(),
+                    )
+                    .await,
+                    Err(StatusCode::UNAUTHORIZED)
+                ),
+                "{permission:?} grant listed session grants"
+            );
+            assert!(
+                matches!(
+                    create_session_grant(
+                        State(state.clone()),
+                        Path(session_text.clone()),
+                        headers.clone(),
+                        Json(serde_json::from_value(json!({"permission": "view"})).unwrap()),
+                    )
+                    .await,
+                    Err(StatusCode::UNAUTHORIZED)
+                ),
+                "{permission:?} grant minted another grant"
+            );
+            assert!(
+                matches!(
+                    revoke_session_grant(
+                        State(state.clone()),
+                        Path(grant_id.clone()),
+                        headers.clone(),
+                    )
+                    .await,
+                    Err(StatusCode::UNAUTHORIZED)
+                ),
+                "{permission:?} grant revoked a grant"
+            );
+            let command = crate::server::commands::execute_command(
+                State(state.clone()),
+                Path(session_text.clone()),
+                headers.clone(),
+                Json(json!({"command": "plan", "arguments": "status"})),
+            )
+            .await
+            .expect_err("grants cannot execute owner-only session commands");
+            assert_eq!(
+                axum::response::IntoResponse::into_response(command).status(),
+                StatusCode::FORBIDDEN,
+                "{permission:?} grant executed an owner-only command"
+            );
+            let browser = crate::server::browser::control(
+                State(state.clone()),
+                Path(session_text.clone()),
+                headers.clone(),
+                Json(serde_json::from_value(json!({"action": "status"})).unwrap()),
+            )
+            .await
+            .expect_err("grants cannot control the host browser");
+            assert_eq!(
+                axum::response::IntoResponse::into_response(browser).status(),
+                StatusCode::UNAUTHORIZED,
+                "{permission:?} grant accessed owner-only browser control"
+            );
+            assert!(
+                matches!(
+                    crate::server::workspace::session_workspace(
+                        State(state.clone()),
+                        Path(session_text.clone()),
+                        headers,
+                    )
+                    .await,
+                    Err(StatusCode::UNAUTHORIZED)
+                ),
+                "{permission:?} grant accessed the host session workspace"
+            );
+        }
+
+        for (permission, token, grant_id) in &grants {
+            let Json(revoked) =
+                revoke_session_grant(State(state.clone()), Path(grant_id.clone()), owner.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(revoked["revoked"], true);
+            let headers = bearer_headers(token);
+            assert!(matches!(
+                authenticate(&headers, &state),
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+            assert!(matches!(
+                access_info(State(state.clone()), headers.clone()).await,
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+            assert!(matches!(
+                list_session_grants(
+                    State(state.clone()),
+                    Path(session_text.clone()),
+                    headers.clone(),
+                )
+                .await,
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+            let command = crate::server::commands::execute_command(
+                State(state.clone()),
+                Path(session_text.clone()),
+                headers.clone(),
+                Json(json!({"command": "plan", "arguments": "status"})),
+            )
+            .await
+            .expect_err("revoked grants cannot execute session commands");
+            assert_eq!(
+                axum::response::IntoResponse::into_response(command).status(),
+                StatusCode::UNAUTHORIZED,
+                "{permission:?} revoked grant reached an owner-only route"
+            );
+            assert!(matches!(
+                crate::server::workspace::session_workspace(
+                    State(state.clone()),
+                    Path(session_text.clone()),
+                    headers,
+                )
+                .await,
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+        }
+
+        sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_remains_allowed_after_revoking_a_paired_device() {
+        let (_directory, sessions, state, session) = access_test_state();
+        let session_text = session.to_string();
+        let owner = bearer_headers(&state.owner_token);
+        let paired = crate::server::pairing::pair_device_for_test(&state.grants).unwrap();
+        let paired_headers = bearer_headers(&paired.bearer_token);
+
+        let Json(paired_info) = access_info(State(state.clone()), paired_headers.clone())
+            .await
+            .unwrap();
+        assert_eq!(paired_info["principal"]["kind"], "paired");
+        assert!(
+            crate::server::workspace::session_workspace(
+                State(state.clone()),
+                Path(session_text.clone()),
+                paired_headers.clone(),
+            )
+            .await
+            .is_ok(),
+            "paired device reaches host-authorized session routes before revocation"
+        );
+        assert!(matches!(
+            list_session_grants(
+                State(state.clone()),
+                Path(session_text.clone()),
+                paired_headers.clone(),
+            )
+            .await,
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+        let command = crate::server::commands::execute_command(
+            State(state.clone()),
+            Path(session_text.clone()),
+            paired_headers.clone(),
+            Json(json!({"command": "plan", "arguments": "status"})),
+        )
+        .await
+        .expect_err("paired devices cannot execute owner-only session commands");
+        assert_eq!(
+            axum::response::IntoResponse::into_response(command).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        state
+            .grants
+            .connection()
+            .unwrap()
+            .execute("DELETE FROM lan_devices WHERE id = ?1", [&paired.device.id])
+            .unwrap();
+
+        assert!(matches!(
+            authenticate(&paired_headers, &state),
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+        assert!(matches!(
+            access_info(State(state.clone()), paired_headers.clone()).await,
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+        assert!(matches!(
+            crate::server::workspace::session_workspace(
+                State(state.clone()),
+                Path(session_text.clone()),
+                paired_headers.clone(),
+            )
+            .await,
+            Err(StatusCode::UNAUTHORIZED)
+        ));
+        let command = crate::server::commands::execute_command(
+            State(state.clone()),
+            Path(session_text.clone()),
+            paired_headers,
+            Json(json!({"command": "plan", "arguments": "status"})),
+        )
+        .await
+        .expect_err("revoked paired device cannot execute session commands");
+        assert_eq!(
+            axum::response::IntoResponse::into_response(command).status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let Json(owner_info) = access_info(State(state.clone()), owner.clone())
+            .await
+            .unwrap();
+        assert_eq!(owner_info["principal"]["kind"], "owner");
+        let Json(listed) = list_session_grants(
+            State(state.clone()),
+            Path(session_text.clone()),
+            owner.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["grants"], json!([]));
+        let response = create_session_grant(
+            State(state.clone()),
+            Path(session_text.clone()),
+            owner.clone(),
+            Json(serde_json::from_value(json!({"permission": "view"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = crate::server::commands::execute_command(
+            State(state.clone()),
+            Path(session_text.clone()),
+            owner.clone(),
+            Json(json!({"command": "plan", "arguments": "status"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = crate::server::browser::control(
+            State(state.clone()),
+            Path(session_text.clone()),
+            owner.clone(),
+            Json(serde_json::from_value(json!({"action": "status"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            crate::server::workspace::session_workspace(State(state), Path(session_text), owner,)
+                .await
+                .is_ok()
+        );
+
+        sessions.shutdown_workers().await.unwrap();
     }
 }

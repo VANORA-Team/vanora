@@ -1725,6 +1725,29 @@ mod tests {
         drop(directory);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_and_unix_clients_share_owner_identity_concurrently() {
+        let (directory, token, endpoint_path, address, stop_tx, server) = start_test_server().await;
+        let request = format!(
+            "GET /v2/access HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        let (unix_response, tcp_response) = tokio::join!(
+            unix_http(&endpoint_path, &request),
+            tcp_http(address, &request),
+        );
+        for response in [&unix_response, &tcp_response] {
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains("\"kind\":\"owner\""), "{response}");
+        }
+        let _ = stop_tx.send(());
+        tokio::time::timeout(WAIT, server)
+            .await
+            .expect("server shutdown timeout")
+            .expect("join server")
+            .expect("server result");
+        drop(directory);
+    }
+
     async fn local_channel_probe(channel: Option<axum::Extension<LocalChannel>>) -> &'static str {
         match channel {
             Some(axum::Extension(channel)) if channel.is_trusted() => "trusted-unix",

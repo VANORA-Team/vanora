@@ -3174,6 +3174,7 @@ pub(crate) mod test_config;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, extract::State, http::header, response::IntoResponse, routing::post};
 
     async fn advance_past_idle_timeout() {
         let checks = SESSION_WORKER_IDLE_TIMEOUT.as_secs() / SESSION_WORKER_IDLE_CHECK.as_secs();
@@ -3452,5 +3453,389 @@ mod tests {
         );
 
         sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[derive(Clone)]
+    struct SettlementModelState {
+        requests: mpsc::UnboundedSender<usize>,
+        next_round: Arc<std::sync::atomic::AtomicUsize>,
+        release_first: Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    async fn settlement_model_reply(
+        State(state): State<SettlementModelState>,
+    ) -> impl IntoResponse {
+        let round = state
+            .next_round
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let _ = state.requests.send(round);
+        if round == 1
+            && let Some(release) = state.release_first.lock().await.take()
+        {
+            let _ = release.await;
+        }
+        let chunk = |delta: serde_json::Value, finish_reason: Option<&str>| {
+            let value = json!({
+                "id": format!("settlement-round-{round}"),
+                "object": "chat.completion.chunk",
+                "model": "deepseek-chat",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }]
+            });
+            format!("data: {value}\n\n")
+        };
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!(
+                "{}{}data: [DONE]\n\n",
+                chunk(
+                    json!({"role": "assistant", "content": format!("Round {round} answer.")}),
+                    None,
+                ),
+                chunk(json!({}), Some("stop")),
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn queued_rounds_settle_once_and_late_output_does_not_settle_again() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let (requests, mut model_requests) = mpsc::unbounded_channel();
+        let (release_first, first_gate) = oneshot::channel();
+        let state = SettlementModelState {
+            requests,
+            next_round: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            release_first: Arc::new(tokio::sync::Mutex::new(Some(first_gate))),
+        };
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind model stub");
+        let model_url = format!(
+            "http://{}/v1",
+            listener.local_addr().expect("model address")
+        );
+        let routes = Router::new()
+            .route("/v1/chat/completions", post(settlement_model_reply))
+            .with_state(state);
+        let model = tokio::spawn(async move {
+            let _ = axum::serve(listener, routes).await;
+        });
+
+        let mut config = test_config::test_config(
+            directory.path(),
+            "deepseek-chat",
+            ThinkingSelection::Unspecified,
+        );
+        config.provider = "deepseek".parse().expect("DeepSeek provider");
+        config.api = Some(crate::runtime::ProviderApi::OpenAiCompletions);
+        config.base_url = Some(model_url.clone());
+        config.base_url_override = Some(model_url);
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(directory.path()),
+            directory.path().to_path_buf(),
+            config,
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        let session = manager.create_session().expect("create session");
+        let mut events = session.subscribe();
+
+        let prompt_reply = session
+            .request(RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some("multi-round".to_owned()),
+                message: "first round".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            }))
+            .await
+            .expect("start prompt");
+        let Some(RpcOutputRecord::Response(prompt_response)) = prompt_reply else {
+            panic!("prompt returned no response");
+        };
+        assert!(prompt_response.success, "{:?}", prompt_response.error);
+        let run_id = prompt_response
+            .data
+            .as_ref()
+            .and_then(|data| data["runId"].as_str())
+            .expect("prompt run ID")
+            .to_owned();
+
+        assert_eq!(model_requests.recv().await, Some(1));
+        let queued_reply = session
+            .request(RpcInputRecord::Command(RpcCommand::FollowUp {
+                id: Some("queued-round".to_owned()),
+                message: "second round".to_owned(),
+                images: Vec::new(),
+                intent: None,
+            }))
+            .await
+            .expect("queue follow-up");
+        let Some(RpcOutputRecord::Response(queued_response)) = queued_reply else {
+            panic!("follow-up returned no response");
+        };
+        assert!(queued_response.success, "{:?}", queued_response.error);
+        assert_eq!(
+            queued_response.data,
+            Some(json!({ "disposition": "queued", "runId": run_id }))
+        );
+        release_first.send(()).expect("release first round");
+        assert_eq!(model_requests.recv().await, Some(2));
+
+        let mut text_deltas = Vec::new();
+        let settled_cursor = loop {
+            let event = events.recv_published().await.expect("session event");
+            let Some(value) = event.record.event() else {
+                continue;
+            };
+            match value["type"].as_str() {
+                Some("message_update")
+                    if value["assistantMessageEvent"]["type"] == "text_delta" =>
+                {
+                    if let Some(delta) = value["assistantMessageEvent"]["delta"].as_str() {
+                        text_deltas.push(delta.to_owned());
+                    }
+                }
+                Some("session_settled") => {
+                    assert_eq!(value["promptId"], "multi-round");
+                    assert_eq!(value["runId"], run_id.as_str());
+                    assert_eq!(value["outcome"], "completed");
+                    assert_eq!(value["success"], true);
+                    break event.cursor.expect("settlement cursor");
+                }
+                _ => {}
+            }
+        };
+        assert!(
+            text_deltas.iter().any(|delta| delta == "Round 1 answer."),
+            "missing first round output: {text_deltas:?}"
+        );
+        assert!(
+            text_deltas.iter().any(|delta| delta == "Round 2 answer."),
+            "missing second round output: {text_deltas:?}"
+        );
+
+        let activity = session.events.snapshot_activity();
+        assert!(activity.active_run.is_none());
+        assert_eq!(
+            activity.last_run.as_ref().map(|run| run.run_id.as_str()),
+            Some(run_id.as_str())
+        );
+
+        // A late runtime event after settlement must stay ordinary output:
+        // it must not reopen the run or emit a second settlement.
+        session
+            .events
+            .publish_with_activity(
+                RpcOutputRecord::Event(json!({
+                    "type": "message_update",
+                    "promptId": "multi-round",
+                    "runId": run_id,
+                    "assistantMessageEvent": {
+                        "type": "text_delta",
+                        "contentIndex": 0,
+                        "delta": "late trailing output",
+                    },
+                })),
+                ActivityUpdate::PromptEvent(&crate::runtime::AgentEvent::TextDelta {
+                    text: "late trailing output".to_owned(),
+                }),
+            )
+            .expect("publish late trailing output");
+
+        let mut late_seen = false;
+        while !late_seen {
+            let event = events.recv_published().await.expect("late event");
+            let Some(value) = event.record.event() else {
+                continue;
+            };
+            match value["type"].as_str() {
+                Some("session_settled") => {
+                    panic!("late trailing output emitted another session_settled: {value}")
+                }
+                Some("message_update")
+                    if value["assistantMessageEvent"]["delta"] == "late trailing output" =>
+                {
+                    late_seen = true;
+                }
+                _ => {}
+            }
+        }
+        let trailing = session.subscribe_from(Some(settled_cursor));
+        let trailing_settlements = trailing
+            .pending
+            .iter()
+            .filter_map(|event| event.record.event())
+            .filter(|value| value["type"] == "session_settled")
+            .count();
+        assert_eq!(
+            trailing_settlements, 0,
+            "late trailing output must not emit a second session_settled"
+        );
+        let activity = session.events.snapshot_activity();
+        assert!(activity.active_run.is_none());
+        assert_eq!(
+            activity.last_run.as_ref().map(|run| run.run_id.as_str()),
+            Some(run_id.as_str())
+        );
+
+        manager.shutdown_workers().await.expect("shutdown workers");
+        model.abort();
+        let _ = model.await;
+    }
+    async fn insert_pending_permission(session: &SessionHandle) -> u64 {
+        use crate::protocol::{InteractionKind, InteractionRequestType, PermissionDecision};
+        use crate::runtime::{InteractionClient, InteractionEvent};
+
+        let (client, mut receiver) = InteractionClient::channel();
+        let kind = InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: json!({"command": "echo hi"}),
+            reason: Some("test".to_owned()),
+            prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
+            once_only: false,
+        };
+        let task = tokio::spawn(async move { client.request(kind).await });
+        let InteractionEvent::Request(request) = receiver.recv().await.expect("request") else {
+            panic!("expected interaction request");
+        };
+        let id = request.id();
+        let record = InteractionRequestMessage {
+            message_type: InteractionRequestType::Request,
+            id,
+            kind: request.kind().clone(),
+            deferred: false,
+            submission_ref: None,
+            tool_call_id: None,
+        };
+        let pending = read_lock(&session.pending).clone();
+        mutex_lock(&pending)
+            .requests
+            .insert(id, PendingInteraction { request, record });
+        std::mem::forget(task);
+        let _ = PermissionDecision::AllowOnce;
+        id
+    }
+
+    #[tokio::test]
+    async fn same_interaction_id_is_isolated_between_sessions() {
+        use crate::protocol::{InteractionResponse, PermissionDecision};
+
+        let directory = tempfile::tempdir().expect("test directory");
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(directory.path()),
+            directory.path().to_path_buf(),
+            test_config::test_config(
+                directory.path(),
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        let session_a = manager.create_session().expect("create session A");
+        let session_b = manager.create_session().expect("create session B");
+        let id_a = insert_pending_permission(&session_a).await;
+        let id_b = insert_pending_permission(&session_b).await;
+        assert_eq!(
+            id_a, id_b,
+            "independent sessions reuse numeric interaction IDs"
+        );
+        assert_eq!(session_a.pending_interactions().len(), 1);
+        assert_eq!(session_b.pending_interactions().len(), 1);
+
+        let reply = session_a
+            .request(RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                id: Some("resolve-a".to_owned()),
+                interaction_id: id_a,
+                response: InteractionResponse::Permission(PermissionDecision::AllowOnce),
+            }))
+            .await
+            .expect("resolve A interaction");
+        let Some(RpcOutputRecord::Response(response)) = reply else {
+            panic!("reply_interaction returned no response");
+        };
+        assert!(response.success, "{:?}", response.error);
+        assert!(session_a.pending_interactions().is_empty());
+        assert_eq!(
+            session_b
+                .pending_interactions()
+                .iter()
+                .map(|request| request.id)
+                .collect::<Vec<_>>(),
+            vec![id_b]
+        );
+
+        let subscription_b = session_b.subscribe_from(None);
+        assert!(
+            subscription_b.pending.iter().any(|event| matches!(
+                &event.record,
+                PublishedRecord::Record(RpcOutputRecord::InteractionRequest(request))
+                    if request.id == id_b
+            )),
+            "session B snapshot must still include its pending interaction"
+        );
+        manager.shutdown_workers().await.expect("shutdown workers");
+    }
+    #[tokio::test]
+    async fn reconnecting_clients_share_run_pending_and_history() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(directory.path()),
+            directory.path().to_path_buf(),
+            test_config::test_config(
+                directory.path(),
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        let id = test_config::saved_session(&manager.store, directory.path(), "gpt-4o-mini");
+        let client_a = manager.resume_session(id).await.expect("first client");
+        let client_b = manager
+            .resume_session(id)
+            .await
+            .expect("reconnecting client");
+        let interaction_id = insert_pending_permission(&client_a).await;
+        client_a
+            .events
+            .begin_run("shared-run", Some("prompt-1"), None)
+            .await
+            .expect("begin run");
+
+        let snapshot_a = client_a.snapshot().await.expect("first snapshot");
+        let snapshot_b = client_b.snapshot().await.expect("reconnect snapshot");
+        assert_eq!(snapshot_a.cursor, snapshot_b.cursor);
+        assert_eq!(
+            snapshot_a
+                .active_run
+                .as_ref()
+                .map(|run| run.run_id.as_str()),
+            Some("shared-run")
+        );
+        assert_eq!(
+            snapshot_b
+                .active_run
+                .as_ref()
+                .map(|run| run.run_id.as_str()),
+            Some("shared-run")
+        );
+        assert_eq!(snapshot_a.entries.entries, snapshot_b.entries.entries);
+        assert!(
+            !snapshot_b.entries.entries.is_empty(),
+            "saved history must remain visible after reconnect"
+        );
+        assert_eq!(
+            client_b
+                .pending_interactions()
+                .iter()
+                .map(|request| request.id)
+                .collect::<Vec<_>>(),
+            vec![interaction_id]
+        );
+        manager.shutdown_workers().await.expect("shutdown workers");
     }
 }
