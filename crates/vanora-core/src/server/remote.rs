@@ -1,5 +1,7 @@
 //! Authenticated WebSocket transport for one attached session.
 
+#![allow(clippy::result_large_err)]
+
 use crate::protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
 use crate::protocol::{
     EVENT_SUBAGENT_RUNS, InteractionKind, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,

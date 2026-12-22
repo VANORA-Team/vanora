@@ -5,6 +5,8 @@
 //! is revoked explicitly by the owner (or when the Desktop tears down its
 //! plugin directory).
 
+#![allow(clippy::result_large_err)]
+
 use std::{
     collections::HashMap,
     sync::{

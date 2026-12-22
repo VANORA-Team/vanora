@@ -476,6 +476,7 @@ fn load_definition_file(path: &Path, tolerant: bool) -> Result<Option<SubagentDe
 /// `parent_provider` and `parent_model` are `None` for a settings page that has
 /// no live session. In that case a bare model selector has no resolved model
 /// identity yet; the UI shows it as following the future parent session.
+#[allow(clippy::too_many_arguments)]
 pub fn build_subagent_catalog(
     user_dir: &Path,
     project_dir: &Path,
@@ -502,6 +503,8 @@ pub fn build_subagent_catalog(
 /// Like [`build_subagent_catalog`], but lets a live session supply the model
 /// identity actually selected by its provider-aware resolver, including a
 /// fallback to the parent model when a saved selector is unavailable.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 pub fn build_subagent_catalog_with_resolved(
     user_dir: &Path,
     project_dir: &Path,
@@ -718,6 +721,7 @@ pub(crate) fn discover_agent_catalog(
 /// The order is the same as [`discover_agent_catalog_with_extras`]: built-in,
 /// plugin, user, then project definitions override earlier layers. The origin
 /// is retained separately so clients never have to infer it from a file name.
+#[allow(clippy::type_complexity)]
 pub fn discover_agent_catalog_with_origins(
     user_dir: &Path,
     project_dir: &Path,

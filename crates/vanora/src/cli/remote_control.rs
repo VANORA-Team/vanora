@@ -28,7 +28,9 @@ use crossterm::{
 };
 use url::{Host, Url};
 
-use super::daemon::{daemon_status, live_daemon_discovery, live_daemon_endpoint, start_daemon};
+#[cfg(feature = "tui")]
+use super::daemon::live_daemon_discovery;
+use super::daemon::{daemon_status, live_daemon_endpoint, start_daemon};
 
 #[derive(Debug, Parser)]
 #[command(

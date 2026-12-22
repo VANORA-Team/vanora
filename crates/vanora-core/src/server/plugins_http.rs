@@ -1,5 +1,7 @@
 //! Authenticated owner plugin management routes and inbound plugin webhook router.
 
+#![allow(clippy::result_large_err)]
+
 use std::{env, path::PathBuf};
 
 use crate::protocol::PROTOCOL_VERSION;
@@ -904,19 +906,20 @@ mod tests {
             .expect("register local plugin");
             assert_eq!(response.status(), StatusCode::OK);
         }
-        let registry = state.local_plugins.lock().expect("registry");
-        assert_eq!(
-            registry.len(),
-            1,
-            "stale instance registration must be replaced"
-        );
-        assert!(
-            registry
-                .values()
-                .all(|registration| registration.session_id == second_session.session_id()),
-            "registry must point at the newest instance/session"
-        );
-        drop(registry);
+        {
+            let registry = state.local_plugins.lock().expect("registry");
+            assert_eq!(
+                registry.len(),
+                1,
+                "stale instance registration must be replaced"
+            );
+            assert!(
+                registry
+                    .values()
+                    .all(|registration| registration.session_id == second_session.session_id()),
+                "registry must point at the newest instance/session"
+            );
+        }
         state
             .sessions
             .shutdown_workers()

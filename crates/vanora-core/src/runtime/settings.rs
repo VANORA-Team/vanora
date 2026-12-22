@@ -1706,11 +1706,9 @@ pub fn patch_user_settings_at(
         parse_settings_object(&json, path)?
     };
     merge_settings_patch(&mut fields, patch)?;
-    let serialized = format!(
-        "{}",
-        serde_json::to_string_pretty(&Value::Object(fields.clone()))
-            .context("serialize patched settings")?
-    );
+    let serialized = serde_json::to_string_pretty(&Value::Object(fields.clone()))
+        .context("serialize patched settings")?
+        .to_string();
     let content = format!("{bom}{serialized}\n");
     write_settings_file(path, &content)?;
     Ok((settings_revision_from_text(&content), Value::Object(fields)))
@@ -2584,8 +2582,10 @@ mod tests {
         let workspace = directory.path().join("project");
         fs::create_dir_all(&workspace)?;
         let custom = directory.path().join("custom-sessions");
-        let mut settings = VanoraSettings::default();
-        settings.session_dir = Some(custom.clone());
+        let settings = VanoraSettings {
+            session_dir: Some(custom.clone()),
+            ..Default::default()
+        };
         let store = settings.session_store_from(&workspace)?;
         assert_eq!(store.sessions_dir(), custom);
         assert!(store.list_sessions()?.is_empty());

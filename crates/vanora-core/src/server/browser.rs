@@ -1,5 +1,7 @@
 //! Owner-only managed browser controls for a shared session.
 
+#![allow(clippy::result_large_err)]
+
 use axum::{
     Json,
     extract::{Path, State},

@@ -258,9 +258,7 @@ fn provider_status(
     stored: Option<&Value>,
 ) -> Option<LoginCredentialStatus> {
     if let Some(credential) = stored {
-        let Some(credential) = credential.as_object() else {
-            return None;
-        };
+        let credential = credential.as_object()?;
         let auth_type = match credential.get("type").and_then(Value::as_str) {
             Some("oauth") => LoginAuthType::OAuth,
             Some("api_key") => LoginAuthType::ApiKey,

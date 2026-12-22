@@ -577,6 +577,7 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
     let cancellation = CancellationToken::new();
     let mut allowed = HashSet::new();
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_foreground(
         config: &SubagentConfig,
         root: &Path,

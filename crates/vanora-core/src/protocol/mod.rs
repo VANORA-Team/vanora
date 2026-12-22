@@ -2600,6 +2600,7 @@ mod tests {
                 "type": "interaction_request",
                 "id": 7,
                 "kind": {"type": "plan_approval", "plan": "1. Ship it"},
+                "allowedDecisions": ["execute", "keep_planning", "deny"],
             }),
             "an unattributed request keeps the pre-field encoding"
         );

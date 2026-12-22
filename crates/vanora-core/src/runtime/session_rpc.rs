@@ -475,7 +475,6 @@ pub fn session_runtime_response(
         }
         RpcCommand::GetSubagents { .. } => session
             .subagent_catalog()
-            .map_err(anyhow::Error::from)
             .and_then(|catalog| serde_json::to_value(catalog).map_err(anyhow::Error::from)),
         RpcCommand::SendTeamMessage {
             session: target,

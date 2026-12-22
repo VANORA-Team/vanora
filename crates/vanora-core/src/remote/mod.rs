@@ -286,6 +286,7 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES;
 
+#[allow(clippy::large_enum_variant)]
 enum RawSocket {
     Tcp(WebSocketStream<MaybeTlsStream<TcpStream>>),
     #[cfg(unix)]

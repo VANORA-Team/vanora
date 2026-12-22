@@ -309,17 +309,18 @@ async fn ordinary_session_creation_does_not_enable_or_trigger_pairing() -> Resul
         .create_workspace_session(crate::runtime::SessionId::new(), core.dir.path())
         .await?;
     let _ = session;
-    let current = mutex_lock(&core.discovery().remote.current);
-    assert_eq!(
-        current.enabled, before_enabled,
-        "ordinary session activity must not change Remote enablement"
-    );
-    assert_eq!(
-        current.relay.is_some(),
-        before_relay,
-        "ordinary session activity must not configure Relay pairing"
-    );
-    drop(current);
+    {
+        let current = mutex_lock(&core.discovery().remote.current);
+        assert_eq!(
+            current.enabled, before_enabled,
+            "ordinary session activity must not change Remote enablement"
+        );
+        assert_eq!(
+            current.relay.is_some(),
+            before_relay,
+            "ordinary session activity must not configure Relay pairing"
+        );
+    }
     core.state.sessions.shutdown_workers().await?;
     Ok(())
 }

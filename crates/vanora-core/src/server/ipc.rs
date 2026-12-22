@@ -683,14 +683,13 @@ mod unix {
 
         pub(crate) async fn shutdown(mut self) {
             self.request_shutdown();
-            if let Some(mut task) = self.task.take() {
-                if tokio::time::timeout(LOCAL_SERVER_SHUTDOWN_GRACE, &mut task)
+            if let Some(mut task) = self.task.take()
+                && tokio::time::timeout(LOCAL_SERVER_SHUTDOWN_GRACE, &mut task)
                     .await
                     .is_err()
-                {
-                    task.abort();
-                    let _ = task.await;
-                }
+            {
+                task.abort();
+                let _ = task.await;
             }
         }
     }

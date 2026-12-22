@@ -279,7 +279,7 @@ impl RpcRequestStore {
                 SessionRequestReservation::Conflict
             }
         } else {
-            let session_id = preferred_id.unwrap_or_else(SessionId::new);
+            let session_id = preferred_id.unwrap_or_default();
             transaction.execute(
                 "INSERT INTO session_requests (request_key, fingerprint, session_id)
                  VALUES (?1, ?2, ?3)",
