@@ -674,3 +674,289 @@ mod session_request_tests {
         sessions.shutdown_workers().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod workspace_trust_tests {
+    use super::*;
+    use crate::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
+    use crate::runtime::{SessionStore, ThinkingSelection};
+    use axum::body::to_bytes;
+    use axum::http::header;
+
+    const MODEL: &str = "gpt-4o-mini";
+
+    fn owner_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn test_manager(root: &Path, startup: &Path) -> crate::server::SessionManager {
+        let mut config = crate::server::sessions::test_config::test_config(
+            startup,
+            MODEL,
+            ThinkingSelection::Unspecified,
+        );
+        config.agent_user_dir = root.join("user/config/agents");
+        config.workspace_trusted = false;
+        crate::server::SessionManager::new(SessionStore::project(startup), config)
+    }
+
+    fn project_workspace(root: &Path) -> std::path::PathBuf {
+        let workspace = root.join("workspace");
+        let prompts = workspace.join(".vanora/prompts");
+        fs::create_dir_all(&prompts).unwrap();
+        fs::write(prompts.join("project-only.md"), "A project-local prompt.").unwrap();
+        workspace.canonicalize().unwrap()
+    }
+
+    async fn created_session_id(response: Response) -> SessionId {
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        created["sessionId"].as_str().unwrap().parse().unwrap()
+    }
+
+    async fn command_names(
+        sessions: &crate::server::SessionManager,
+        session_id: SessionId,
+    ) -> Vec<String> {
+        let handle = sessions.supervisor.get(session_id).expect("session worker");
+        let response = handle
+            .request(RpcInputRecord::Command(RpcCommand::GetCommands {
+                id: Some("commands".to_owned()),
+            }))
+            .await
+            .unwrap()
+            .expect("get_commands response");
+        let RpcOutputRecord::Response(response) = response else {
+            panic!("expected get_commands response");
+        };
+        assert!(
+            response.success,
+            "get_commands failed: {:?}",
+            response.error
+        );
+        response.data.unwrap()["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|command| command["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changed_workspace_path_conflicts_when_setting_trust() {
+        let directory = tempfile::tempdir().unwrap();
+        let startup = directory.path().join("startup");
+        let workspace = directory.path().join("workspace");
+        let elsewhere = directory.path().join("elsewhere");
+        fs::create_dir(&startup).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        let reviewed = workspace.canonicalize().unwrap();
+        let reviewed_path = path_string(&reviewed).unwrap();
+        let elsewhere = elsewhere.canonicalize().unwrap();
+        let sessions = test_manager(directory.path(), &startup);
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &directory.path().join("grants.sqlite"),
+        )
+        .unwrap();
+        let headers = owner_headers(&state.owner_token);
+
+        let Json(initial) = trust_status(
+            State(state.clone()),
+            Query(WorkspacePathRequest {
+                path: reviewed_path.clone(),
+            }),
+            headers.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial.path, reviewed_path);
+        assert_eq!(initial.trusted, None);
+
+        fs::remove_dir(&reviewed).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &reviewed).unwrap();
+
+        let error = set_trust(
+            State(state.clone()),
+            headers.clone(),
+            Json(WorkspaceTrustUpdate {
+                path: reviewed_path.clone(),
+                trusted: true,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, StatusCode::CONFLICT);
+
+        let Json(status) = trust_status(
+            State(state),
+            Query(WorkspacePathRequest {
+                path: reviewed_path,
+            }),
+            headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.path, path_string(&elsewhere).unwrap());
+        assert_eq!(status.trusted, None);
+        sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoking_workspace_trust_requires_trust_again_when_reopening_a_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let startup = directory.path().join("startup");
+        fs::create_dir(&startup).unwrap();
+        let workspace = project_workspace(directory.path());
+        let workspace_path = path_string(&workspace).unwrap();
+        let sessions = test_manager(directory.path(), &startup);
+        let saved =
+            crate::server::sessions::test_config::saved_session(&sessions.store, &workspace, MODEL);
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &directory.path().join("grants.sqlite"),
+        )
+        .unwrap();
+        let headers = owner_headers(&state.owner_token);
+
+        let Json(trusted) = set_trust(
+            State(state.clone()),
+            headers.clone(),
+            Json(WorkspaceTrustUpdate {
+                path: workspace_path.clone(),
+                trusted: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(trusted.trusted, Some(true));
+
+        let request = || WorkspaceSessionCreateRequest {
+            path: workspace_path.clone(),
+            launch: Vec::new(),
+            resume: Some(saved.to_string()),
+            request_id: None,
+        };
+        let response =
+            create_session_request(State(state.clone()), headers.clone(), Json(request()))
+                .await
+                .unwrap();
+        assert_eq!(created_session_id(response).await, saved);
+        assert!(
+            command_names(&sessions, saved)
+                .await
+                .iter()
+                .any(|name| name == "project-only")
+        );
+
+        let Json(revoked) = set_trust(
+            State(state.clone()),
+            headers.clone(),
+            Json(WorkspaceTrustUpdate {
+                path: workspace_path.clone(),
+                trusted: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(revoked.trusted, Some(false));
+        assert!(
+            sessions.supervisor.get(saved).is_none(),
+            "revoking workspace trust must stop its open sessions"
+        );
+
+        let response =
+            create_session_request(State(state.clone()), headers.clone(), Json(request()))
+                .await
+                .unwrap();
+        assert_eq!(created_session_id(response).await, saved);
+        let names = command_names(&sessions, saved).await;
+        assert!(
+            !names.iter().any(|name| name == "project-only"),
+            "reopening after revocation must not load project prompts: {names:?}"
+        );
+        let Json(status) = session_workspace(State(state), RoutePath(saved.to_string()), headers)
+            .await
+            .unwrap();
+        assert_eq!(status.path, workspace_path);
+        assert_eq!(status.trusted, Some(false));
+        sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_trust_persists_across_reopen_and_reapplies_to_the_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let startup = directory.path().join("startup");
+        fs::create_dir(&startup).unwrap();
+        let workspace = project_workspace(directory.path());
+        let workspace_path = path_string(&workspace).unwrap();
+        let grants = directory.path().join("grants.sqlite");
+
+        let saved = {
+            let sessions = test_manager(directory.path(), &startup);
+            let saved = crate::server::sessions::test_config::saved_session(
+                &sessions.store,
+                &workspace,
+                MODEL,
+            );
+            let state = crate::server::http::lan_state_for_test(sessions.clone(), &grants).unwrap();
+            let headers = owner_headers(&state.owner_token);
+            let Json(updated) = set_trust(
+                State(state.clone()),
+                headers,
+                Json(WorkspaceTrustUpdate {
+                    path: workspace_path.clone(),
+                    trusted: true,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(updated.trusted, Some(true));
+            sessions.shutdown_workers().await.unwrap();
+            saved
+        };
+
+        let sessions = test_manager(directory.path(), &startup);
+        let state = crate::server::http::lan_state_for_test(sessions.clone(), &grants).unwrap();
+        let headers = owner_headers(&state.owner_token);
+        let Json(status) = trust_status(
+            State(state.clone()),
+            Query(WorkspacePathRequest {
+                path: workspace_path.clone(),
+            }),
+            headers.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.path, workspace_path);
+        assert_eq!(status.trusted, Some(true));
+
+        let response = create_session_request(
+            State(state),
+            headers,
+            Json(WorkspaceSessionCreateRequest {
+                path: workspace_path,
+                launch: Vec::new(),
+                resume: Some(saved.to_string()),
+                request_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_session_id(response).await, saved);
+        let names = command_names(&sessions, saved).await;
+        assert!(
+            names.iter().any(|name| name == "project-only"),
+            "persisted trust must apply when the saved session reopens: {names:?}"
+        );
+        sessions.shutdown_workers().await.unwrap();
+    }
+}

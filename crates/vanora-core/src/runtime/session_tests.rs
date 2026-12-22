@@ -1347,6 +1347,9 @@ mod session_initialization_tests {
             command["name"] == "hello"
                 && command["source"] == "plugin"
                 && command["argumentHint"] == "<name>"
+                && command["aliases"] == json!([])
+                && command["availability"] == "available"
+                && command["conflictPriority"] == 5
         }));
 
         let prompt = session

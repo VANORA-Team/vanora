@@ -1769,6 +1769,62 @@ mod tests {
                 .any(|plugin| plugin["id"] == "manual")
         );
 
+        write_test_plugin(&manual_dir, "manual", "0.2.0", json!({"tools": []}));
+        let changed_manual_hash =
+            crate::runtime::plugins::compute_tree_sha256(&manual_dir).expect("hash changed manual");
+        assert_ne!(changed_manual_hash, manual_hash);
+        let Json(body) = reload_plugins(State(state.clone()), owner_headers(&state))
+            .await
+            .expect("reload plugins");
+        assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
+        assert!(
+            !body["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "manual"),
+            "changed plugin content must invalidate prior project trust"
+        );
+        assert!(
+            !body["errors"].as_array().expect("errors array").is_empty(),
+            "untrusted project plugin must be reported on reload"
+        );
+        let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert_eq!(
+            trusted.get("manual").map(String::as_str),
+            Some(manual_hash.as_str()),
+            "invalidated trust must remain on the old digest until re-approved"
+        );
+
+        let response = trust_project_plugin_route(
+            State(state.clone()),
+            Path("manual".to_owned()),
+            owner_headers(&state),
+            Bytes::from(json!({"workspace": workspace_text}).to_string()),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], "manual");
+        assert_eq!(body["trusted"], true);
+        assert_eq!(body["sha256"].as_str(), Some(changed_manual_hash.as_str()));
+        assert_eq!(body["errors"], json!([]));
+        assert!(
+            body["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "manual"),
+            "re-approving changed content must restore the trusted plugin"
+        );
+        let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert_eq!(
+            trusted.get("manual").map(String::as_str),
+            Some(changed_manual_hash.as_str())
+        );
+
         let response = remove_plugin_route(
             State(state.clone()),
             Path("project-demo".to_owned()),
@@ -2417,11 +2473,54 @@ mod tests {
         assert_eq!(untrusted["sha256"].as_str(), Some(alpha_hash.as_str()));
         assert_eq!(untrusted["workspace"], workspace_text);
         assert_eq!(untrusted["protocolVersion"], PROTOCOL_VERSION);
-        assert!(untrusted["errors"].is_array());
-        assert!(untrusted["plugins"].is_array());
+        assert!(
+            !untrusted["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "alpha"),
+            "revoked project plugin must not remain loaded"
+        );
+        assert!(
+            !untrusted["errors"]
+                .as_array()
+                .expect("errors array")
+                .is_empty(),
+            "revoked project plugin must report trust required on reload"
+        );
         let saved = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
             .expect("read trusted hashes");
         assert!(!saved.contains_key("alpha"));
+
+        let response = client
+            .post(format!("{base}/v2/plugins/alpha/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": workspace_text, "trusted": true}))
+            .send()
+            .await
+            .expect("re-trust alpha project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let retrusted: serde_json::Value = response.json().await.expect("re-trust JSON");
+        assert_eq!(retrusted["id"], "alpha");
+        assert_eq!(retrusted["trusted"], true);
+        assert_eq!(retrusted["sha256"].as_str(), Some(alpha_hash.as_str()));
+        assert_eq!(retrusted["workspace"], workspace_text);
+        assert_eq!(retrusted["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(retrusted["errors"], json!([]));
+        assert!(
+            retrusted["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "alpha"),
+            "re-trusting a revoked project plugin must restore it"
+        );
+        let saved = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert_eq!(
+            saved.get("alpha").map(String::as_str),
+            Some(alpha_hash.as_str())
+        );
 
         let alias_dir = workspace.join(".vanora/plugins/alias-dir");
         write_test_plugin(&alias_dir, "alias-manifest", "0.1.0", json!({"tools": []}));

@@ -741,6 +741,9 @@ impl AgentQueueHandle {
                         "name": name,
                         "description": description,
                         "source": kind,
+                        "aliases": [],
+                        "availability": "available",
+                        "conflictPriority": if kind == "prompt" { 20 } else { 10 },
                         "sourceInfo": {
                             "path": path,
                             "source": source,
@@ -767,6 +770,9 @@ impl AgentQueueHandle {
                     "name": command.name,
                     "description": command.description,
                     "source": "plugin",
+                    "aliases": [],
+                    "availability": "available",
+                    "conflictPriority": 5,
                     "argumentHint": command.argument_hint,
                     "sourceInfo": {
                         "source": "plugin",

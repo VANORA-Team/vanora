@@ -217,3 +217,18 @@ impl ConnectionSideQuestions {
         Ok(question_id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ConnectionSideQuestions, lock};
+
+    #[test]
+    fn dropping_connection_cancels_active_side_questions() {
+        let questions = ConnectionSideQuestions::default();
+        let token = crate::runtime::CancellationToken::new();
+        lock(&questions.active).insert("question-1".to_owned(), (1, token.clone()));
+        assert!(!token.is_cancelled());
+        drop(questions);
+        assert!(token.is_cancelled());
+    }
+}
