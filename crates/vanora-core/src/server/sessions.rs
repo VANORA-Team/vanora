@@ -176,6 +176,8 @@ pub(crate) struct SessionWorkerRetirement {
     session_id: SessionId,
     sessions: Weak<RwLock<HashMap<SessionId, SessionWorker>>>,
     attach_gate: Arc<AsyncMutex<()>>,
+    local_plugins: crate::server::local_plugin::LocalPluginRegistry,
+    local_plugin_timers: crate::server::local_plugin::LocalPluginTimers,
 }
 
 impl SessionWorkerRetirement {
@@ -211,6 +213,11 @@ impl SessionWorkerRetirement {
     }
 
     pub(crate) fn finish(&self) {
+        crate::server::local_plugin::clear_session_registrations(
+            &self.local_plugins,
+            &self.local_plugin_timers,
+            self.session_id,
+        );
         if let Some(sessions) = self.sessions.upgrade() {
             write_lock(&sessions).remove(&self.session_id);
         }
@@ -446,11 +453,36 @@ pub struct SessionSupervisor {
     model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
     /// Settled runs for the account's other devices. The account Relay host sends them.
     task_reports: Arc<crate::remote::relay::TaskReports>,
+    local_plugins: crate::server::local_plugin::LocalPluginRegistry,
+    local_plugin_timers: crate::server::local_plugin::LocalPluginTimers,
 }
 
 impl SessionSupervisor {
     pub(crate) fn task_reports(&self) -> Arc<crate::remote::relay::TaskReports> {
         Arc::clone(&self.task_reports)
+    }
+
+    pub(crate) fn local_plugins(&self) -> crate::server::local_plugin::LocalPluginRegistry {
+        Arc::clone(&self.local_plugins)
+    }
+
+    pub(crate) fn local_plugin_timers(&self) -> crate::server::local_plugin::LocalPluginTimers {
+        Arc::clone(&self.local_plugin_timers)
+    }
+
+    fn clear_local_plugin_registrations(&self, session_id: SessionId) {
+        crate::server::local_plugin::clear_session_registrations(
+            &self.local_plugins,
+            &self.local_plugin_timers,
+            session_id,
+        );
+    }
+
+    fn clear_all_local_plugin_registrations(&self) {
+        crate::server::local_plugin::clear_all_registrations(
+            &self.local_plugins,
+            &self.local_plugin_timers,
+        );
     }
 
     fn with_rpc_request_store(
@@ -528,6 +560,7 @@ impl SessionSupervisor {
         if !finished {
             return;
         }
+        self.clear_local_plugin_registrations(session_id);
         if let Some(worker) = sessions.remove(&session_id) {
             self.record_finished_task(worker.task);
         }
@@ -616,6 +649,8 @@ impl SessionSupervisor {
             session_id,
             sessions: Arc::downgrade(&self.sessions),
             attach_gate: self.attach_gate(session_id),
+            local_plugins: Arc::clone(&self.local_plugins),
+            local_plugin_timers: Arc::clone(&self.local_plugin_timers),
         });
         let mut sessions = write_lock(&self.sessions);
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -765,6 +800,7 @@ impl SessionSupervisor {
     /// Stop one worker while its caller holds the session's attachment gate.
     async fn stop_session(&self, session_id: SessionId) {
         let worker = write_lock(&self.sessions).remove(&session_id);
+        self.clear_local_plugin_registrations(session_id);
         Self::shutdown_session_worker(session_id, worker).await;
     }
 
@@ -796,6 +832,7 @@ impl SessionSupervisor {
             }
             sessions.remove(&session_id)
         };
+        self.clear_local_plugin_registrations(session_id);
         let had_worker = worker.is_some();
         Self::shutdown_session_worker(session_id, worker).await;
         Ok(had_worker)
@@ -828,6 +865,7 @@ impl SessionSupervisor {
                 .map(|(_, worker)| worker)
                 .collect::<Vec<_>>()
         };
+        self.clear_all_local_plugin_registrations();
 
         for worker in &workers {
             worker.request_shutdown();

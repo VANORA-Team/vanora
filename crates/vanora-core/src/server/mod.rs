@@ -13,6 +13,7 @@ mod browser;
 mod capabilities;
 mod commands;
 mod compaction_activity;
+mod diagnostics;
 mod durable;
 mod grants;
 mod host_capacity;

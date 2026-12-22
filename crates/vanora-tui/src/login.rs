@@ -452,6 +452,7 @@ fn show_provider_picker(
 
 /// Open the provider list in logout mode: only providers with a stored credential, no
 /// configured/not-configured suffix, and Enter removes the selected credential.
+/// Expired credentials stay listed so they can still be removed.
 fn show_logout_picker(app: &mut App, providers: Vec<LoginProviderInfo>) {
     let items = providers
         .into_iter()
@@ -1765,7 +1766,8 @@ fn provider_picker_title(mode: LoginMode) -> &'static str {
 
 /// One provider row: `→ name ✦ [type] • status`. The cursor and the name take the accent colour
 /// on the selected row; the partner mark, the type and the status stay muted except a status that
-/// names a different configured sign-in (warning) or a stored one (success).
+/// names a different configured sign-in (warning), an expired stored credential (warning), or a
+/// stored one (success).
 fn provider_row(provider: &LoginProviderInfo, mode: LoginMode, selected: bool) -> Line<'static> {
     let name_token = if selected { "accent" } else { "text" };
     let mut spans = vec![
@@ -1788,8 +1790,12 @@ fn provider_row(provider: &LoginProviderInfo, mode: LoginMode, selected: bool) -
             provider_type_label(provider.auth_type, provider.subscription)
         ),
     ));
-    if mode == LoginMode::Login
-        && let Some((token, status)) = provider_status(provider)
+    if let Some((token, status)) = provider_status(provider)
+        && (mode == LoginMode::Login
+            || provider
+                .status
+                .as_ref()
+                .is_some_and(|status| status.expired == Some(true)))
     {
         spans.push(text::span(super::theme::fg(token), status));
     }
@@ -1807,7 +1813,8 @@ fn provider_type_label(auth_type: LoginAuthType, subscription: bool) -> &'static
 }
 
 /// The themed suffix of a login provider row: ` • not configured`, ` ✓ configured`, ` ✓ env: NAME`,
-/// or the warning that another sign-in type is the configured one.
+/// the warning that another sign-in type is the configured one, or an expiry warning for a stored
+/// credential that is expired or inside its refresh window.
 fn provider_status(provider: &LoginProviderInfo) -> Option<(&'static str, String)> {
     let Some(status) = &provider.status else {
         return Some(("muted", " • not configured".to_owned()));
@@ -1815,6 +1822,9 @@ fn provider_status(provider: &LoginProviderInfo) -> Option<(&'static str, String
     if status.auth_type != provider.auth_type {
         let label = provider_type_label(status.auth_type, provider.subscription);
         return Some(("warning", format!(" • {label} configured")));
+    }
+    if status.expired == Some(true) {
+        return Some(("warning", " • expired".to_owned()));
     }
     Some((
         "success",
@@ -2040,7 +2050,11 @@ fn status_label(provider: &LoginProviderInfo) -> String {
     match &provider.status {
         Some(status) => match status.auth_type {
             LoginAuthType::OAuth if status.source == "stored credential" => {
-                "signed in (OAuth)".to_owned()
+                if status.expired == Some(true) {
+                    "signed in (OAuth, expired)".to_owned()
+                } else {
+                    "signed in (OAuth)".to_owned()
+                }
             }
             LoginAuthType::ApiKey if status.source == "stored credential" => {
                 "signed in (API key)".to_owned()
@@ -2153,9 +2167,18 @@ mod tests {
     fn stored_status(
         auth_type: LoginAuthType,
     ) -> Option<vanora_core::runtime::LoginCredentialStatus> {
+        stored_status_with_expiry(auth_type, None)
+    }
+
+    fn stored_status_with_expiry(
+        auth_type: LoginAuthType,
+        expired: Option<bool>,
+    ) -> Option<vanora_core::runtime::LoginCredentialStatus> {
         Some(vanora_core::runtime::LoginCredentialStatus {
             auth_type,
             source: "stored credential".to_owned(),
+            expired,
+            expires_at_ms: None,
         })
     }
 
@@ -2194,6 +2217,55 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn expired_credentials_show_a_warning_and_remain_removable() {
+        init_theme();
+        let expired = LoginProviderInfo {
+            id: "anthropic".to_owned(),
+            name: "Anthropic".to_owned(),
+            auth_type: LoginAuthType::OAuth,
+            status: stored_status_with_expiry(LoginAuthType::OAuth, Some(true)),
+            subscription: false,
+            login_label: None,
+        };
+        let row = provider_row(&expired, LoginMode::Login, false);
+        let text = row_text(&row);
+        assert!(text.contains("expired"), "{text}");
+        assert!(!text.contains("configured"), "{text}");
+        assert_eq!(row.spans.last().unwrap().style, crate::theme::fg("warning"));
+
+        let logout_row = provider_row(&expired, LoginMode::Logout, false);
+        assert!(row_text(&logout_row).contains("expired"));
+
+        let mut app = App::new("OpenAI", None, "gpt", String::new(), None);
+        show_logout_picker(&mut app, vec![expired]);
+        let Some(LoginUi {
+            phase: Phase::Providers { mode, items, .. },
+            ..
+        }) = &app.login
+        else {
+            panic!("the logout picker opens");
+        };
+        assert_eq!(*mode, LoginMode::Logout);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "anthropic");
+
+        let fresh = LoginProviderInfo {
+            id: "openai".to_owned(),
+            name: "OpenAI".to_owned(),
+            auth_type: LoginAuthType::OAuth,
+            status: stored_status(LoginAuthType::OAuth),
+            subscription: false,
+            login_label: None,
+        };
+        let fresh_row = provider_row(&fresh, LoginMode::Login, false);
+        assert!(row_text(&fresh_row).contains("configured"));
+        assert_eq!(
+            fresh_row.spans.last().unwrap().style,
+            crate::theme::fg("success")
+        );
     }
 
     #[tokio::test]

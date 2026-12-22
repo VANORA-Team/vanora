@@ -152,6 +152,83 @@ fn provider_references_match_ids_names_and_unique_prefixes() {
     assert!(super::match_login_provider("does-not-exist").is_empty());
 }
 
+#[test]
+fn provider_status_reports_oauth_expiry_and_unusable_stored_credentials() {
+    let now = crate::runtime::provider::credentials::now_millis().expect("read clock") as u64;
+    let anthropic_window =
+        crate::runtime::provider::credentials::oauth_refresh_window_ms("anthropic") as u64;
+    let vanora_window =
+        crate::runtime::provider::credentials::oauth_refresh_window_ms("vanora") as u64;
+    let fresh_expiry = now + anthropic_window + 60_000;
+    let inside_expiry = now + anthropic_window / 2;
+    let past_expiry = now.saturating_sub(60_000);
+    let cases = [
+        (
+            "fresh",
+            json!({"type": "oauth", "access": "token", "expires": fresh_expiry}),
+            Some(false),
+            Some(fresh_expiry),
+        ),
+        (
+            "inside window",
+            json!({"type": "oauth", "access": "token", "expires": inside_expiry}),
+            Some(true),
+            Some(inside_expiry),
+        ),
+        (
+            "expired",
+            json!({"type": "oauth", "access": "token", "expires": past_expiry}),
+            Some(true),
+            Some(past_expiry),
+        ),
+        (
+            "missing access",
+            json!({"type": "oauth", "expires": fresh_expiry}),
+            Some(true),
+            Some(fresh_expiry),
+        ),
+        (
+            "invalid expiry",
+            json!({"type": "oauth", "access": "token", "expires": "soon"}),
+            Some(true),
+            None,
+        ),
+    ];
+    for (name, credential, expired, expires_at_ms) in cases {
+        let status = super::provider_status("anthropic", &[], Some(&credential))
+            .unwrap_or_else(|| panic!("{name}: stored OAuth credential must stay visible"));
+        assert_eq!(status.auth_type, LoginAuthType::OAuth, "{name}");
+        assert_eq!(status.source, "stored credential", "{name}");
+        assert_eq!(status.expired, expired, "{name}");
+        assert_eq!(status.expires_at_ms, expires_at_ms, "{name}");
+    }
+
+    // Vanora's shorter refresh window keeps a token that is inside
+    // the common window fresh for this provider.
+    assert!(vanora_window < anthropic_window);
+    let vanora = super::provider_status(
+        "vanora",
+        &[],
+        Some(&json!({"type": "oauth", "access": "token", "expires": now + vanora_window * 2})),
+    )
+    .expect("stored Vanora credential");
+    assert_eq!(vanora.expired, Some(false));
+
+    let api_key = super::provider_status(
+        "anthropic",
+        &[],
+        Some(&json!({"type": "api_key", "key": "sk"})),
+    )
+    .expect("stored API key");
+    assert_eq!(api_key.auth_type, LoginAuthType::ApiKey);
+    assert_eq!(api_key.expired, None);
+    assert_eq!(api_key.expires_at_ms, None);
+
+    assert!(super::provider_status("anthropic", &[], Some(&json!({"type": "unknown"}))).is_none());
+    assert!(super::provider_status("anthropic", &[], Some(&json!("not an object"))).is_none());
+    assert!(super::provider_status("anthropic", &[], None).is_none());
+}
+
 #[tokio::test]
 async fn api_key_login_writes_expected_shape_and_preserves_other_entries() {
     let directory = TestDir::new();

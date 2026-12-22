@@ -56,6 +56,17 @@ impl LoginAuthType {
 pub struct LoginCredentialStatus {
     pub auth_type: LoginAuthType,
     pub source: String,
+    /// Whether the stored OAuth credential is expired or inside its refresh window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired: Option<bool>,
+    /// Stored OAuth credential expiry as Unix milliseconds, when present and valid.
+    #[serde(
+        default,
+        rename = "expiresAtMs",
+        alias = "expires_at_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +207,40 @@ pub struct LoginOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_status_expiry_fields_default_and_use_the_wire_name() {
+        let legacy: LoginCredentialStatus = serde_json::from_value(serde_json::json!({
+            "auth_type": "oauth",
+            "source": "stored credential"
+        }))
+        .unwrap();
+        assert_eq!(legacy.expired, None);
+        assert_eq!(legacy.expires_at_ms, None);
+
+        let status = LoginCredentialStatus {
+            auth_type: LoginAuthType::OAuth,
+            source: "stored credential".to_owned(),
+            expired: Some(true),
+            expires_at_ms: Some(1_700_000_000_000),
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["expired"], serde_json::json!(true));
+        assert_eq!(
+            value["expiresAtMs"],
+            serde_json::json!(1_700_000_000_000_u64)
+        );
+        let decoded: LoginCredentialStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, status);
+        let alias: LoginCredentialStatus = serde_json::from_value(serde_json::json!({
+            "auth_type": "oauth",
+            "source": "stored credential",
+            "expired": true,
+            "expires_at_ms": 1_700_000_000_000_u64
+        }))
+        .unwrap();
+        assert_eq!(alias, status);
+    }
 
     #[test]
     fn auth_types_use_the_credential_store_names_on_the_wire() {

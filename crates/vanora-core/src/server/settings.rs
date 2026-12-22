@@ -41,36 +41,50 @@ pub(crate) async fn get_settings(
     let path = state.sessions.user_config_dir().join("settings.json");
     let trust_store = state.sessions.workspace_trust_store();
     let workspace_arg = query.workspace;
-    let (values, user, project, sources, workspace, revision) =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let user = read_settings_value_at(&path)?;
-            let revision = settings_revision_at(&path)?;
-            let (project, sources, workspace) = if let Some(raw) = workspace_arg {
-                let requested = std::path::PathBuf::from(raw);
-                let trust = trust_store.status(&requested)?;
-                let trusted = trust.allows_project_resources();
-                let workspace = trust.workspace;
-                let project_path = workspace.join(".vanora").join("settings.json");
-                let project = if trusted && project_path.is_file() {
-                    read_settings_value_at(&project_path)?
-                } else {
-                    json!({})
-                };
-                let mut sources = serde_json::Map::new();
-                collect_project_sources(&project, "", &mut sources);
-                (project, Value::Object(sources), Some(workspace))
+    let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let user = read_settings_value_at(&path)?;
+        let revision = settings_revision_at(&path)?;
+        let (project, sources, workspace) = if let Some(raw) = workspace_arg {
+            let requested = std::path::PathBuf::from(raw);
+            let trust = trust_store.status(&requested)?;
+            let trusted = trust.allows_project_resources();
+            let workspace = trust.workspace;
+            let project_path = workspace.join(".vanora").join("settings.json");
+            let project = if trusted && project_path.is_file() {
+                read_settings_value_at(&project_path)?
             } else {
-                (json!({}), json!({}), None)
+                json!({})
             };
-            let values = merge_json_values(&user, &project);
-            Ok((values, user, project, sources, workspace, revision))
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|error| {
+            let mut sources = serde_json::Map::new();
+            collect_project_sources(&project, "", &mut sources);
+            (project, Value::Object(sources), Some(workspace))
+        } else {
+            (json!({}), json!({}), None)
+        };
+        let values = merge_json_values(&user, &project);
+        Ok((values, user, project, sources, workspace, revision))
+    })
+    .await;
+    let (values, user, project, sources, workspace, revision) = match loaded {
+        Ok(Ok(loaded)) => loaded,
+        Ok(Err(error)) => {
             eprintln!("vanora: read settings: {error:#}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+            return Ok(session_http_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_read_failed",
+                "The Core settings file could not be read",
+                false,
+            ));
+        }
+        Err(_) => {
+            return Ok(session_http_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_read_failed",
+                "The Core settings read task failed",
+                false,
+            ));
+        }
+    };
     let mut response = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "scope": "user",
@@ -176,8 +190,18 @@ pub(crate) async fn patch_settings(
         }
         patch_user_settings_at(&path, &patch, expected.as_deref())
     })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(_) => {
+            return Ok(session_http_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_write_failed",
+                "The Core settings write task failed",
+                false,
+            ));
+        }
+    };
     match result {
         Ok((revision, values)) => {
             let mut response = json!({
@@ -214,7 +238,12 @@ pub(crate) async fn patch_settings(
                 ))
             } else {
                 eprintln!("vanora: patch user settings: {message}");
-                Ok(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                Ok(session_http_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "settings_write_failed",
+                    "The Core settings file could not be written",
+                    false,
+                ))
             }
         }
     }
@@ -309,6 +338,63 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let error: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(error["error"]["code"], "settings_revision_conflict");
+        sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_errors_are_structured_for_corrupt_and_unwritable_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = crate::server::sessions::test_config::test_config(
+            &workspace,
+            "gpt-4o-mini",
+            ThinkingSelection::Unspecified,
+        );
+        config.agent_user_dir = directory.path().join("user/agents");
+        let sessions =
+            crate::server::SessionManager::new(SessionStore::project(&workspace), config);
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &workspace.join("grants.sqlite"),
+        )
+        .unwrap();
+        let headers = owner_headers(&state.owner_token);
+        let settings_path = state.sessions.user_config_dir().join("settings.json");
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(&settings_path, "{not valid json").unwrap();
+        let response = get_settings(
+            State(state.clone()),
+            Query(SettingsQuery::default()),
+            headers.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "settings_read_failed");
+        assert_eq!(error["error"]["retryable"], false);
+
+        std::fs::remove_file(&settings_path).unwrap();
+        std::fs::create_dir_all(&settings_path).unwrap();
+        let response = patch_settings(
+            State(state.clone()),
+            headers,
+            Json(SettingsPatchRequest {
+                expected_revision: None,
+                scope: Some("user".to_owned()),
+                workspace: None,
+                patch: json!({"images": {"autoResize": false}}),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "settings_write_failed");
+        assert_eq!(error["error"]["retryable"], false);
         sessions.shutdown_workers().await.unwrap();
     }
     #[tokio::test]

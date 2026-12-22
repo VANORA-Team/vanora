@@ -1155,6 +1155,7 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
         (reqwest::Method::GET, "/v2/mcp"),
         (reqwest::Method::GET, "/v2/models/custom"),
         (reqwest::Method::GET, "/v2/permissions"),
+        (reqwest::Method::GET, "/v2/diagnostics/queues"),
     ] {
         for token in [
             None,
@@ -1192,6 +1193,7 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
         (reqwest::Method::GET, "/v2/mcp"),
         (reqwest::Method::GET, "/v2/models/custom"),
         (reqwest::Method::GET, "/v2/permissions"),
+        (reqwest::Method::GET, "/v2/diagnostics/queues"),
     ] {
         let response = http
             .request(method, format!("{url}{path}"))
@@ -1215,6 +1217,87 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
     trusted_server.abort();
     let _ = server.await;
     let _ = trusted_server.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn actual_local_plugin_route_denies_remote_account_and_grant() -> Result<()> {
+    let core = Core::start().await?;
+    core.enable(None)?;
+    let state = core.state.clone();
+    let app = routes(
+        Router::new().route(
+            "/v2/sessions/{session_id}/local-plugin",
+            axum::routing::put(crate::server::local_plugin::register)
+                .delete(crate::server::local_plugin::unregister),
+        ),
+        &state,
+    )
+    .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let url = format!("http://{address}");
+
+    let info = devices::device_info(&core.direct("probe")?).await?;
+    let request = ChallengeRequest::new(&CLIENT)?;
+    let duplicate = serde_json::from_value(serde_json::to_value(&request)?)?;
+    let challenge = {
+        let mut current = mutex_lock(&core.discovery().remote.current);
+        let Current {
+            info: current_info,
+            account,
+            ..
+        } = &mut *current;
+        account
+            .issue(request, current_info)
+            .map_err(|status| anyhow::anyhow!("issue account challenge failed: {status}"))?
+    };
+    let answer = Authentication::answer(
+        &duplicate,
+        challenge,
+        &info.host_id,
+        &info.certificate,
+        &KEY,
+        &CLIENT,
+    )?;
+    let session = {
+        let mut current = mutex_lock(&core.discovery().remote.current);
+        let Current {
+            info: current_info,
+            account,
+            ..
+        } = &mut *current;
+        account
+            .authenticate(answer, current_info)
+            .map_err(|status| anyhow::anyhow!("authenticate account session failed: {status}"))?
+    };
+    let grant = super::super::pair_device_for_test(&core.state.grants)?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let body = serde_json::json!({"pluginPath": "/tmp/not-local-plugin"});
+    for token in [session.bearer_token.as_str(), grant.bearer_token.as_str()] {
+        for method in [reqwest::Method::PUT, reqwest::Method::DELETE] {
+            let response = http
+                .request(method.clone(), format!("{url}/v2/sessions/s1/local-plugin"))
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{method} local-plugin must be rejected before the owner-only handler for remote token"
+            );
+        }
+    }
+    server.abort();
+    let _ = server.await;
     Ok(())
 }
 
@@ -1263,6 +1346,10 @@ async fn start_gated_session_control_server(
             .route(
                 "/v2/workspaces/trust",
                 axum::routing::get(|| async { StatusCode::OK }).put(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v2/diagnostics/queues",
+                get(crate::server::diagnostics::queue_diagnostics),
             ),
         state,
     )

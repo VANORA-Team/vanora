@@ -123,6 +123,7 @@ pub(crate) struct ServerState {
             std::collections::HashMap<String, crate::server::local_plugin::LocalPluginRegistration>,
         >,
     >,
+    pub(crate) ws_queues: Arc<crate::server::diagnostics::WsQueueMetrics>,
 }
 
 impl ServerState {
@@ -139,6 +140,7 @@ pub(crate) fn lan_state_for_test(
     let core = sessions.supervisor.core_database(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
     let task_reports = sessions.supervisor.task_reports();
+    let local_plugins = sessions.supervisor.local_plugins();
     Ok(ServerState {
         im: None,
         sessions,
@@ -158,7 +160,8 @@ pub(crate) fn lan_state_for_test(
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
-        local_plugins: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        local_plugins,
+        ws_queues: Arc::new(crate::server::diagnostics::WsQueueMetrics::default()),
     })
 }
 
@@ -406,6 +409,7 @@ pub async fn serve_inner(
         None
     };
     let task_reports = sessions.supervisor.task_reports();
+    let local_plugins = sessions.supervisor.local_plugins();
     let state = ServerState {
         im: im.clone(),
         sessions,
@@ -427,7 +431,8 @@ pub async fn serve_inner(
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
-        local_plugins: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        local_plugins,
+        ws_queues: Arc::new(crate::server::diagnostics::WsQueueMetrics::default()),
     };
     let shutdown_signal: ShutdownTrigger = match shutdown {
         Some(trigger) => trigger,
@@ -438,6 +443,10 @@ pub async fn serve_inner(
         .route(
             "/v2/host-capacity",
             get(crate::server::host_capacity::capacity),
+        )
+        .route(
+            "/v2/diagnostics/queues",
+            get(crate::server::diagnostics::queue_diagnostics),
         )
         .route("/v2/models", get(list_models))
         .route("/v2/tools", get(crate::server::admin::get_tools))

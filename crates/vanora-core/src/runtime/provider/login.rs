@@ -258,14 +258,23 @@ fn provider_status(
     stored: Option<&Value>,
 ) -> Option<LoginCredentialStatus> {
     if let Some(credential) = stored {
+        let Some(credential) = credential.as_object() else {
+            return None;
+        };
         let auth_type = match credential.get("type").and_then(Value::as_str) {
             Some("oauth") => LoginAuthType::OAuth,
             Some("api_key") => LoginAuthType::ApiKey,
             _ => return None,
         };
+        let (expired, expires_at_ms) = match auth_type {
+            LoginAuthType::OAuth => stored_oauth_expiry(provider_id, credential),
+            LoginAuthType::ApiKey => (None, None),
+        };
         return Some(LoginCredentialStatus {
             auth_type,
             source: "stored credential".to_owned(),
+            expired,
+            expires_at_ms,
         });
     }
     if provider_id == super::llama_cpp::ID {
@@ -275,6 +284,8 @@ fn provider_status(
             .map(|_| LoginCredentialStatus {
                 auth_type: LoginAuthType::ApiKey,
                 source: "LLAMA_BASE_URL".into(),
+                expired: None,
+                expires_at_ms: None,
             });
     }
     if let Some(source) = api_key_env.iter().find(|name| {
@@ -285,12 +296,45 @@ fn provider_status(
         return Some(LoginCredentialStatus {
             auth_type: LoginAuthType::ApiKey,
             source: (*source).to_owned(),
+            expired: None,
+            expires_at_ms: None,
         });
     }
     ambient_status(provider_id).map(|source| LoginCredentialStatus {
         auth_type: LoginAuthType::ApiKey,
         source,
+        expired: None,
+        expires_at_ms: None,
     })
+}
+
+/// Report stored OAuth expiry using the resolver's refresh window.
+///
+/// A credential inside the window will be refreshed before use, so it gets the
+/// same warning as an already-expired one. Missing access or expiry fields
+/// cannot be resolved and are reported as expired so the credential remains
+/// visible for removal instead of looking configured.
+fn stored_oauth_expiry(
+    provider_id: &str,
+    credential: &Map<String, Value>,
+) -> (Option<bool>, Option<u64>) {
+    let expires_at_ms = credential.get("expires").and_then(Value::as_u64);
+    let has_access = credential
+        .get("access")
+        .and_then(Value::as_str)
+        .is_some_and(|access| !access.is_empty());
+    let expired = if !has_access {
+        true
+    } else {
+        match (expires_at_ms, credentials::now_millis()) {
+            (Some(expires), Ok(now)) => {
+                u128::from(expires)
+                    <= now.saturating_add(credentials::oauth_refresh_window_ms(provider_id))
+            }
+            _ => true,
+        }
+    };
+    (Some(expired), expires_at_ms)
 }
 
 fn ambient_status(provider_id: &str) -> Option<String> {

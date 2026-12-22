@@ -55,7 +55,7 @@ mod xai;
 
 const OAUTH_REFRESH_WINDOW_MS: u128 = 5 * 60 * 1000;
 
-fn oauth_refresh_window_ms(provider_id: &str) -> u128 {
+pub(super) fn oauth_refresh_window_ms(provider_id: &str) -> u128 {
     if provider_id == super::vanora_api::ID {
         // The desktop access token can expire within the common refresh window.
         30_000
@@ -1448,28 +1448,44 @@ async fn refresh_provider_credential(
     let _lock = AuthFileLock::acquire(target_path).await?;
 
     // Another Vanora process may have refreshed into the target while this one
-    // waited for the lock. Prefer that token over rotating the same credential.
+    // waited for the lock. Prefer that token over rotating the same credential,
+    // but never overwrite a credential that changed type or lineage or return an
+    // already-expired access just because its refresh token changed.
     let mut target_data = read_auth_data(target_path)?.unwrap_or_else(|| Value::Object(Map::new()));
-    if let Some(existing) = target_data.get(provider_id).and_then(Value::as_object) {
-        if provider_id == super::vanora_api::ID
-            && existing.get("type").and_then(Value::as_str) != Some("oauth")
-        {
-            bail!("Vanora account changed during OAuth refresh");
+    if let Some(existing_value) = target_data.get(provider_id) {
+        let existing = existing_value.as_object().with_context(|| {
+            format!("credential for provider {provider_id:?} changed during OAuth refresh")
+        })?;
+        if existing.get("type").and_then(Value::as_str) != Some("oauth") {
+            if provider_id == super::vanora_api::ID {
+                bail!("Vanora account changed during OAuth refresh");
+            }
+            bail!("credential for provider {provider_id:?} changed during OAuth refresh");
         }
         let existing_access = existing.get("access").and_then(Value::as_str).unwrap_or("");
         let existing_refresh = existing
             .get("refresh")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let existing_expires = existing.get("expires").and_then(Value::as_u64).unwrap_or(0) as u128;
+        let existing_expires = existing
+            .get("expires")
+            .and_then(Value::as_u64)
+            .map(u128::from);
         let existing_client_id = existing.get("clientId").and_then(Value::as_str);
+        let replaced = existing_refresh != observed_refresh_token
+            || observed_client_id.is_some_and(|observed| existing_client_id != Some(observed));
         let now = now_millis()?;
-        if !existing_access.is_empty()
-            && (existing_refresh != observed_refresh_token
-                || observed_client_id.is_some_and(|observed| existing_client_id != Some(observed))
-                || existing_expires > now.saturating_add(oauth_refresh_window_ms(provider_id)))
-        {
-            return Ok(existing_access.to_owned());
+        if !existing_access.is_empty() {
+            let not_expired = existing_expires.is_some_and(|expires| expires > now);
+            let outside_window = existing_expires.is_some_and(|expires| {
+                expires > now.saturating_add(oauth_refresh_window_ms(provider_id))
+            });
+            if (replaced && not_expired) || (!replaced && outside_window) {
+                return Ok(existing_access.to_owned());
+            }
+        }
+        if replaced {
+            bail!("credential for provider {provider_id:?} changed during OAuth refresh");
         }
     }
 
@@ -1507,10 +1523,15 @@ async fn refresh_provider_credential(
         .get("clientId")
         .and_then(Value::as_str)
         .filter(|client_id| !client_id.trim().is_empty());
-    if current_refresh != observed_refresh_token
-        || observed_client_id.is_some_and(|observed| current_client_id != Some(observed))
-        || expires > now.saturating_add(oauth_refresh_window_ms(provider_id))
-    {
+    let replaced_source = current_refresh != observed_refresh_token
+        || observed_client_id.is_some_and(|observed| current_client_id != Some(observed));
+    if replaced_source {
+        if expires > now {
+            return Ok(current_access.to_owned());
+        }
+        bail!("credential for provider {provider_id:?} changed during OAuth refresh");
+    }
+    if expires > now.saturating_add(oauth_refresh_window_ms(provider_id)) {
         return Ok(current_access.to_owned());
     }
 
@@ -1845,7 +1866,7 @@ async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedTok
     ))
 }
 
-fn now_millis() -> Result<u128> {
+pub(super) fn now_millis() -> Result<u128> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("read system clock for OAuth credential")?
@@ -2192,6 +2213,11 @@ fn valid_env_name(name: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::oneshot,
+    };
 
     #[cfg(unix)]
     #[tokio::test]
@@ -2412,5 +2438,220 @@ mod tests {
                     .all(|model| model.id == expected_copilot_model),
             "availableModelIds filtering should be preserved during local check: {copilot_models:?}"
         );
+    }
+
+    const REFRESH_SUCCESS: &str = r#"{"access_token":"refreshed-access","refresh_token":"rotated-refresh","expires_in":3600}"#;
+
+    /// Serves one token request unless shutdown wins, so a test can prove the
+    /// refresh endpoint was never contacted after the credential was replaced.
+    async fn serve_token_once(
+        listener: TcpListener,
+        status: u16,
+        body: &'static str,
+        shutdown: oneshot::Receiver<()>,
+    ) -> Option<String> {
+        tokio::select! {
+            _ = shutdown => None,
+            accepted = listener.accept() => {
+                let (mut stream, _) = accepted.ok()?;
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let count = stream.read(&mut chunk).await.ok()?;
+                    if count == 0 {
+                        return None;
+                    }
+                    buffer.extend_from_slice(&chunk[..count]);
+                    if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break position;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buffer[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = header_end + 4;
+                while buffer.len() < body_start + content_length {
+                    let count = stream.read(&mut chunk).await.ok()?;
+                    if count == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..count]);
+                }
+                let request_body = buffer
+                    .get(body_start..body_start + content_length)
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    if (200..300).contains(&status) { "OK" } else { "Error" },
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.ok()?;
+                stream.shutdown().await.ok()?;
+                Some(request_body)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_leaves_stored_credential_untouched() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("auth.json");
+        let original = json!({
+            "radius": {
+                "type": "oauth",
+                "access": "old-access",
+                "refresh": "old-refresh",
+                "expires": 1
+            }
+        });
+        write(&path, original.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let gateway = format!("http://{}", listener.local_addr()?);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(serve_token_once(
+            listener,
+            400,
+            r#"{"error":"invalid_grant"}"#,
+            shutdown_rx,
+        ));
+
+        let result = refresh_provider_credential(
+            &path,
+            &path,
+            "radius",
+            "old-refresh",
+            None,
+            Some(&gateway),
+        )
+        .await;
+        let _ = shutdown_tx.send(());
+        let request = server.await?;
+
+        let error = result.expect_err("failed refresh must not return a token");
+        assert!(error.to_string().contains("invalid_grant"), "{error:#}");
+        assert!(request.is_some(), "the refresh endpoint must be called");
+        assert_eq!(read_auth_data(&path)?.unwrap(), original);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaced_api_key_credential_is_not_overwritten_while_waiting_for_lock() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("agent/auth.json");
+        let target = directory.path().join("auth.json");
+        write(
+            &source,
+            json!({
+                "radius": {
+                    "type": "oauth",
+                    "access": "old-access",
+                    "refresh": "old-refresh",
+                    "expires": 1
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let gateway = format!("http://{}", listener.local_addr()?);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(serve_token_once(
+            listener,
+            200,
+            REFRESH_SUCCESS,
+            shutdown_rx,
+        ));
+        let lock = AuthFileLock::acquire(&target).await?;
+        let source_for_task = source.clone();
+        let target_for_task = target.clone();
+        let gateway_for_task = gateway.clone();
+        let task = tokio::spawn(async move {
+            refresh_provider_credential(
+                &source_for_task,
+                &target_for_task,
+                "radius",
+                "old-refresh",
+                None,
+                Some(&gateway_for_task),
+            )
+            .await
+        });
+        let replacement = json!({"radius": {"type": "api_key", "key": "replacement-key"}});
+        write(&target, replacement.clone());
+        drop(lock);
+
+        let result = task.await?;
+        let _ = shutdown_tx.send(());
+        let request = server.await?;
+
+        assert!(
+            result.is_err(),
+            "a replaced API-key credential must not be overwritten: {result:?}"
+        );
+        assert!(request.is_none(), "must not refresh after replacement");
+        assert_eq!(read_auth_data(&target)?.unwrap(), replacement);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_replacement_is_not_returned_after_refresh_token_changed() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("agent/auth.json");
+        let target = directory.path().join("auth.json");
+        write(
+            &source,
+            json!({
+                "radius": {
+                    "type": "oauth",
+                    "access": "old-access",
+                    "refresh": "old-refresh",
+                    "expires": 1
+                }
+            }),
+        );
+        let replacement = json!({
+            "radius": {
+                "type": "oauth",
+                "access": "expired-replacement-access",
+                "refresh": "new-refresh",
+                "expires": 1
+            }
+        });
+        write(&target, replacement.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let gateway = format!("http://{}", listener.local_addr()?);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(serve_token_once(
+            listener,
+            200,
+            REFRESH_SUCCESS,
+            shutdown_rx,
+        ));
+
+        let result = refresh_provider_credential(
+            &source,
+            &target,
+            "radius",
+            "old-refresh",
+            None,
+            Some(&gateway),
+        )
+        .await;
+        let _ = shutdown_tx.send(());
+        let request = server.await?;
+
+        assert!(
+            result.is_err(),
+            "expired replacement access must not be returned: {result:?}"
+        );
+        assert!(request.is_none(), "must not refresh after replacement");
+        assert_eq!(read_auth_data(&target)?.unwrap(), replacement);
+        Ok(())
     }
 }

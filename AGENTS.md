@@ -162,8 +162,8 @@ it.
 
 ## Git and reviews
 
-- Commit only when the user asks. Check `git status` and stage only the paths
-  changed for the current task. Use a concise subject such as `fix(tui): restore focus`.
+- Check `git status` and stage only the paths changed for the current task. Use a
+  concise subject such as `fix(tui): restore focus`.
 - Keep commits atomic within each submodule. At the end of the task, update
   all affected submodule pins together in a single commit in the parent
   repository.

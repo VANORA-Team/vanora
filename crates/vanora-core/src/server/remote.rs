@@ -25,6 +25,7 @@ use crate::server::access::{
     AuthenticatedPrincipal, RpcAccess, active_grant_for_connection, authorize_rpc_input,
     grant_recheck_delay,
 };
+use crate::server::diagnostics::WsQueueMetrics;
 use crate::server::grants::{SessionGrantId, SessionGrantPermission, SessionGrantStore};
 use crate::server::participants::{ParticipantLease, resolve_connection_author};
 use crate::server::sessions::{
@@ -41,7 +42,7 @@ use crate::server::side_questions::ConnectionSideQuestions;
 
 use futures_util::{SinkExt, StreamExt};
 
-const SOCKET_OUTBOUND_CAPACITY: usize = 128;
+pub(crate) const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
 const SUBAGENT_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 const SUBAGENT_METADATA_BYTES: usize = 256;
@@ -160,6 +161,7 @@ pub(crate) async fn session_websocket(
                 revocations,
                 options,
                 access,
+                state.ws_queues.clone(),
             )
         }))
 }
@@ -218,6 +220,62 @@ pub(crate) enum SocketOutput {
     Close,
 }
 
+impl SocketOutput {
+    /// Estimated wire bytes for queue accounting before the writer encodes it.
+    fn queued_bytes(&self) -> usize {
+        match self {
+            Self::Record(record) => serde_json::to_string(record).map_or(0, |json| json.len()),
+            Self::SessionEvent {
+                record: SessionOutput::Event { event, .. },
+                ..
+            } => event.json().len() + 96,
+            Self::SessionEvent {
+                record: SessionOutput::Record(record),
+                ..
+            } => serde_json::to_string(record).map_or(64, |json| json.len() + 64),
+            Self::SetSession { .. } => 128,
+            Self::Ping | Self::Flush | Self::Close => 64,
+        }
+    }
+}
+
+/// Bounded per-connection outbound queue with Core-wide queue diagnostics.
+#[derive(Clone)]
+pub(crate) struct SocketOutbound {
+    sender: mpsc::Sender<SocketOutput>,
+    metrics: Arc<WsQueueMetrics>,
+}
+
+impl SocketOutbound {
+    pub(crate) fn new(sender: mpsc::Sender<SocketOutput>, metrics: Arc<WsQueueMetrics>) -> Self {
+        Self { sender, metrics }
+    }
+
+    async fn send(
+        &self,
+        output: SocketOutput,
+    ) -> std::result::Result<(), mpsc::error::SendError<SocketOutput>> {
+        let bytes = output.queued_bytes();
+        let result = self.sender.send(output).await;
+        if result.is_ok() {
+            self.metrics.enqueued(bytes);
+        }
+        result
+    }
+
+    fn try_send(
+        &self,
+        output: SocketOutput,
+    ) -> std::result::Result<(), mpsc::error::TrySendError<SocketOutput>> {
+        let bytes = output.queued_bytes();
+        let result = self.sender.try_send(output);
+        if result.is_ok() {
+            self.metrics.enqueued(bytes);
+        }
+        result
+    }
+}
+
 /// One record from a session subscription on its way to the socket writer.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SessionOutput {
@@ -250,7 +308,7 @@ enum DrainSubscriptionResult {
 }
 
 async fn send_published_event(
-    sender: &mpsc::Sender<SocketOutput>,
+    sender: &SocketOutbound,
     session_id: SessionId,
     event: PublishedSessionEvent,
     last_cursor: &mut Option<u64>,
@@ -288,7 +346,7 @@ async fn send_published_event(
 }
 
 async fn drain_subscription_pending(
-    sender: &mpsc::Sender<SocketOutput>,
+    sender: &SocketOutbound,
     session_id: SessionId,
     subscription: &mut SessionSubscription,
     last_cursor: &mut Option<u64>,
@@ -314,7 +372,7 @@ async fn drain_subscription_pending(
 }
 
 async fn recover_event_subscription(
-    sender: &mpsc::Sender<SocketOutput>,
+    sender: &SocketOutbound,
     session: &SessionHandle,
     subscription: &mut SessionSubscription,
     last_cursor: &mut Option<u64>,
@@ -543,6 +601,7 @@ async fn websocket_connection(
     mut revocations: broadcast::Receiver<SessionGrantId>,
     options: SessionWebSocketQuery,
     access: Option<axum::Extension<super::pairing::remote::SocketAccess>>,
+    ws_queues: Arc<WsQueueMetrics>,
 ) {
     let is_owner = matches!(principal, AuthenticatedPrincipal::Owner);
     let resume_after = options.after;
@@ -573,7 +632,8 @@ async fn websocket_connection(
     let (session_shutdown_updates, mut session_shutdown) = watch::channel(session.shutdown.clone());
     let mut subscription = session.subscribe_from(resume_after);
     let initial_cursor = subscription.base_cursor;
-    let (outbound, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
+    let (outbound_sender, mut outbound_receiver) = mpsc::channel(SOCKET_OUTBOUND_CAPACITY);
+    let outbound = SocketOutbound::new(outbound_sender, ws_queues);
     let (subscription_switches, mut subscription_switch_receiver) = mpsc::channel(1);
     let event_sender = outbound.clone();
     let mut event_session_id = session.session_id();
@@ -700,11 +760,13 @@ async fn websocket_connection(
         crate::runtime::session_rpc::SessionHistoryFormat::VanoraWebSocket
     };
     let mut writer_session_id = session.session_id();
+    let writer_metrics = Arc::clone(&outbound.metrics);
     let mut writer_task = tokio::spawn(async move {
         loop {
             let Some(output) = outbound_receiver.recv().await else {
                 break;
             };
+            writer_metrics.dequeued(output.queued_bytes());
             if writer_revoked.load(Ordering::SeqCst) {
                 let _ = socket_sender.send(Message::Close(None)).await;
                 break;
@@ -1012,7 +1074,7 @@ async fn websocket_connection(
         }
         () = read_socket => {}
         // This deadline also cancels reads stalled on an output or command queue.
-        () = wait_for_websocket_idle(frame_activity, &outbound) => {}
+        () = wait_for_websocket_idle(frame_activity, &outbound.sender) => {}
     }
 
     let revoked = connection_revoked.load(Ordering::SeqCst);
@@ -1052,7 +1114,7 @@ async fn wait_for_attached_worker_stop(
 async fn switch_websocket_session(
     current_session: &mut SessionHandle,
     new_session: SessionHandle,
-    outbound: &mpsc::Sender<SocketOutput>,
+    outbound: &SocketOutbound,
     subscription_switches: &mpsc::Sender<SubscriptionSwitch>,
 ) -> bool {
     let (prepare_acknowledged, prepare_response) = oneshot::channel();
@@ -1100,7 +1162,7 @@ async fn switch_websocket_session(
 async fn dispatch_requests(
     mut requests: mpsc::Receiver<SocketInput>,
     mut session: SessionHandle,
-    outbound: mpsc::Sender<SocketOutput>,
+    outbound: SocketOutbound,
     sessions: SessionManager,
     host_tasks: crate::server::host_tasks::HostTasks,
     subscription_switches: mpsc::Sender<SubscriptionSwitch>,
@@ -1132,7 +1194,10 @@ async fn dispatch_requests(
         let input = match input {
             SocketInput::Rpc(input) => input,
             SocketInput::SideQuestion(request) => {
-                if !side_questions.handle(request, &session, &outbound).await {
+                if !side_questions
+                    .handle(request, &session, &outbound.sender)
+                    .await
+                {
                     return;
                 }
                 continue;
@@ -1525,10 +1590,7 @@ fn can_influence_prompt(record: &RpcInputRecord) -> bool {
     )
 }
 
-async fn send_socket_reply(
-    outbound: &mpsc::Sender<SocketOutput>,
-    reply: Option<RpcOutputRecord>,
-) -> bool {
+async fn send_socket_reply(outbound: &SocketOutbound, reply: Option<RpcOutputRecord>) -> bool {
     match reply {
         Some(reply) => outbound.send(SocketOutput::Record(reply)).await.is_ok(),
         None => true,

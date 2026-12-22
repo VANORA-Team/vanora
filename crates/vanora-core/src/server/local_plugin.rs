@@ -5,7 +5,14 @@
 //! is revoked explicitly by the owner (or when the Desktop tears down its
 //! plugin directory).
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Json,
@@ -22,7 +29,16 @@ use crate::server::access::{AuthenticatedPrincipal, authenticate_host};
 use crate::server::http::{attach_http_session, session_http_error_response};
 use crate::server::{ServerState, SessionHttpError};
 
-#[derive(Clone, Debug)]
+pub(crate) type LocalPluginRegistry = Arc<Mutex<HashMap<String, LocalPluginRegistration>>>;
+pub(crate) type LocalPluginTimers = Arc<Mutex<HashMap<String, LocalPluginTimer>>>;
+
+pub(crate) struct LocalPluginTimer {
+    session_id: SessionId,
+    token: u64,
+    abort: tokio::task::AbortHandle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LocalPluginRegistration {
     pub(crate) session_id: SessionId,
     pub(crate) plugin_path: String,
@@ -100,19 +116,114 @@ fn validate_plugin_path(raw: &str) -> Result<String, Response> {
     Ok(trimmed.to_owned())
 }
 
-/// Remove a registration only when it is still the exact expiry-tagged
-/// registration that scheduled this timer. A replacement registered with a
-/// different expiry (or a newer instance) must survive the older timer.
+const LOCAL_PLUGIN_REVOKE_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const LOCAL_PLUGIN_REVOKE_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+static NEXT_LOCAL_PLUGIN_TIMER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_timer_token() -> u64 {
+    NEXT_LOCAL_PLUGIN_TIMER_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Remove a registration only when it is still the exact registration that
+/// scheduled this work. A replacement registered with a different expiry,
+/// instance, or lifecycle must survive the older timer.
 fn remove_registration_if_current(
-    registry: &mut std::collections::HashMap<String, LocalPluginRegistration>,
+    registry: &mut HashMap<String, LocalPluginRegistration>,
     key: &str,
-    expires_at_ms: Option<u64>,
+    expected: &LocalPluginRegistration,
 ) -> Option<LocalPluginRegistration> {
-    let current = registry.get(key)?;
-    if current.expires_at_ms == Some(expires_at_ms?) {
+    if registry.get(key) == Some(expected) {
         registry.remove(key)
     } else {
         None
+    }
+}
+
+fn registration_matches_instance(
+    registration: &LocalPluginRegistration,
+    instance_id: Option<&str>,
+) -> bool {
+    registration.instance_id.as_deref() == instance_id
+}
+
+pub(crate) fn cancel_timer(timers: &LocalPluginTimers, key: &str) {
+    if let Ok(mut timers) = timers.lock()
+        && let Some(timer) = timers.remove(key)
+    {
+        timer.abort.abort();
+    }
+}
+
+fn track_timer(
+    timers: &LocalPluginTimers,
+    key: String,
+    session_id: SessionId,
+    token: u64,
+    abort: tokio::task::AbortHandle,
+) {
+    if let Ok(mut timers) = timers.lock() {
+        let previous = timers.insert(
+            key,
+            LocalPluginTimer {
+                session_id,
+                token,
+                abort,
+            },
+        );
+        if let Some(previous) = previous
+            && previous.token != token
+        {
+            previous.abort.abort();
+        }
+    }
+}
+
+fn forget_timer(timers: &LocalPluginTimers, key: &str, token: u64) {
+    if let Ok(mut timers) = timers.lock()
+        && timers.get(key).is_some_and(|timer| timer.token == token)
+    {
+        timers.remove(key);
+    }
+}
+
+fn timer_is_current(timers: &LocalPluginTimers, key: &str, token: u64) -> bool {
+    timers
+        .lock()
+        .ok()
+        .is_some_and(|timers| timers.get(key).is_some_and(|timer| timer.token == token))
+}
+
+pub(crate) fn clear_session_registrations(
+    registry: &LocalPluginRegistry,
+    timers: &LocalPluginTimers,
+    session_id: SessionId,
+) {
+    if let Ok(mut registry) = registry.lock() {
+        registry.retain(|_, registration| registration.session_id != session_id);
+    }
+    if let Ok(mut timers) = timers.lock() {
+        let keys = timers
+            .iter()
+            .filter(|(_, timer)| timer.session_id == session_id)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(timer) = timers.remove(&key) {
+                timer.abort.abort();
+            }
+        }
+    }
+}
+
+pub(crate) fn clear_all_registrations(registry: &LocalPluginRegistry, timers: &LocalPluginTimers) {
+    if let Ok(mut registry) = registry.lock() {
+        registry.clear();
+    }
+    if let Ok(mut timers) = timers.lock() {
+        for (_, timer) in timers.drain() {
+            timer.abort.abort();
+        }
     }
 }
 
@@ -122,7 +233,10 @@ fn spawn_local_plugin_revoke(
     plugin_path: String,
 ) {
     tokio::spawn(async move {
-        let Ok(session) = sessions.attach_session(session_id).await else {
+        // Only revoke from a live worker. A retired session already shut its
+        // plugins down, and reopening it cold would resurrect it just to
+        // unregister a plugin it no longer holds.
+        let Some(session) = sessions.supervisor.get(session_id) else {
             return;
         };
         let _ = session
@@ -132,6 +246,72 @@ fn spawn_local_plugin_revoke(
             }))
             .await;
     });
+}
+
+async fn expire_local_plugin(
+    sessions: crate::server::SessionManager,
+    registry: LocalPluginRegistry,
+    timers: LocalPluginTimers,
+    key: String,
+    expected: LocalPluginRegistration,
+    token: u64,
+) {
+    if let Some(expires_at_ms) = expected.expires_at_ms {
+        let now = now_ms();
+        if expires_at_ms > now {
+            tokio::time::sleep(Duration::from_millis(expires_at_ms - now)).await;
+        }
+    }
+    let mut backoff = LOCAL_PLUGIN_REVOKE_INITIAL_BACKOFF;
+    loop {
+        if !timer_is_current(&timers, &key, token) {
+            break;
+        }
+        let still_current = registry
+            .lock()
+            .ok()
+            .is_some_and(|registry| registry.get(&key) == Some(&expected));
+        if !still_current {
+            break;
+        }
+        let Some(session) = sessions.supervisor.get(expected.session_id) else {
+            // The worker is gone, so no plugin remains loaded there. Drop a
+            // stale entry without reopening the session cold.
+            if let Ok(mut registry) = registry.lock() {
+                remove_registration_if_current(&mut registry, &key, &expected);
+            }
+            break;
+        };
+        let response = session
+            .request(RpcInputRecord::Command(RpcCommand::UnregisterLocalPlugin {
+                id: None,
+                plugin_path: expected.plugin_path.clone(),
+            }))
+            .await;
+        let succeeded = matches!(
+            &response,
+            Ok(Some(RpcOutputRecord::Response(response))) if response.success
+        );
+        if succeeded {
+            if let Ok(mut registry) = registry.lock() {
+                remove_registration_if_current(&mut registry, &key, &expected);
+            }
+            break;
+        }
+        // A busy session rejects workspace resource reloads. Keep the
+        // registration in the registry so expiry is retried with bounded
+        // exponential backoff while this exact registration stays current.
+        let still_current = registry
+            .lock()
+            .ok()
+            .is_some_and(|registry| registry.get(&key) == Some(&expected));
+        if !still_current || !timer_is_current(&timers, &key, token) {
+            break;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(LOCAL_PLUGIN_REVOKE_MAX_BACKOFF);
+    }
+    forget_timer(&timers, &key, token);
 }
 
 async fn authorize_local_owner(
@@ -186,6 +366,14 @@ pub(crate) async fn register(
     match response {
         Some(RpcOutputRecord::Response(response)) if response.success => {
             let key = format!("{session_id}\0{plugin_path}");
+            let registration = LocalPluginRegistration {
+                session_id,
+                plugin_path: plugin_path.clone(),
+                instance_id: instance_id.clone(),
+                expires_at_ms,
+            };
+            let timers = state.sessions.supervisor.local_plugin_timers();
+            cancel_timer(&timers, &key);
             let mut stale = Vec::new();
             if let Ok(mut registry) = state.local_plugins.lock() {
                 if let Some(instance_id) = instance_id.as_deref() {
@@ -196,52 +384,44 @@ pub(crate) async fn register(
                                 existing_key.as_str() != key.as_str()
                                     && registration.instance_id.as_deref() == Some(instance_id)
                             })
-                            .map(|(_, registration)| registration.clone()),
+                            .map(|(existing_key, registration)| {
+                                (existing_key.clone(), registration.clone())
+                            }),
                     );
                     registry.retain(|existing_key, registration| {
                         existing_key.as_str() == key.as_str()
                             || registration.instance_id.as_deref() != Some(instance_id)
                     });
                 }
-                registry.insert(
-                    key,
-                    LocalPluginRegistration {
-                        session_id,
-                        plugin_path: plugin_path.clone(),
-                        instance_id: instance_id.clone(),
-                        expires_at_ms,
-                    },
-                );
+                registry.insert(key.clone(), registration.clone());
             }
-            for registration in stale {
+            for (stale_key, registration) in stale {
+                cancel_timer(&timers, &stale_key);
                 spawn_local_plugin_revoke(
                     state.sessions.clone(),
                     registration.session_id,
                     registration.plugin_path,
                 );
             }
-            if let Some(expires_at_ms) = expires_at_ms {
+            if expires_at_ms.is_some() {
+                let token = next_timer_token();
                 let sessions = state.sessions.clone();
-                let state_for_expiry = state.clone();
-                let path_for_expiry = plugin_path.clone();
-                let key = format!("{session_id}\0{path_for_expiry}");
-                tokio::spawn(async move {
-                    let now = now_ms();
-                    if expires_at_ms > now {
-                        tokio::time::sleep(Duration::from_millis(expires_at_ms - now)).await;
-                    }
-                    let still_current = state_for_expiry
-                        .local_plugins
-                        .lock()
-                        .ok()
-                        .and_then(|mut registry| {
-                            remove_registration_if_current(&mut registry, &key, Some(expires_at_ms))
-                        })
-                        .is_some();
-                    if still_current {
-                        spawn_local_plugin_revoke(sessions, session_id, path_for_expiry);
-                    }
+                let registry = Arc::clone(&state.local_plugins);
+                let timers_for_task = Arc::clone(&timers);
+                let key_for_timer = key.clone();
+                let expected = registration;
+                let task = tokio::spawn(async move {
+                    expire_local_plugin(
+                        sessions,
+                        registry,
+                        timers_for_task,
+                        key_for_timer,
+                        expected,
+                        token,
+                    )
+                    .await;
                 });
+                track_timer(&timers, key, session_id, token, task.abort_handle());
             }
             Ok((
                 [(header::CACHE_CONTROL, "no-store")],
@@ -285,7 +465,32 @@ pub(crate) async fn unregister(
         Ok(path) => path,
         Err(response) => return Ok(response),
     };
+    let instance_id = match validate_instance_id(request.instance_id.as_deref()) {
+        Ok(value) => value,
+        Err(response) => return Ok(response),
+    };
     let session = attach_http_session(&state, &principal, &raw_session_id).await?;
+    let session_id = session.session_id();
+    let key = format!("{session_id}\0{plugin_path}");
+    let stale_instance = state.local_plugins.lock().ok().is_some_and(|registry| {
+        registry.get(&key).is_some_and(|registration| {
+            !registration_matches_instance(registration, instance_id.as_deref())
+        })
+    });
+    if stale_instance {
+        // A stale Desktop instance must not revoke the registration a newer
+        // instance installed for the same session and plugin path.
+        return Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "sessionId": session_id.to_string(),
+                "pluginPath": plugin_path,
+                "registered": false,
+            })),
+        )
+            .into_response());
+    }
     let response = match session
         .request(RpcInputRecord::Command(RpcCommand::UnregisterLocalPlugin {
             id: None,
@@ -305,17 +510,24 @@ pub(crate) async fn unregister(
     };
     match response {
         Some(RpcOutputRecord::Response(response)) if response.success => {
-            if let Ok(mut registry) = state.local_plugins.lock() {
-                registry.retain(|_, registration| {
-                    !(registration.session_id == session.session_id()
-                        && registration.plugin_path == plugin_path)
-                });
+            let timers = state.sessions.supervisor.local_plugin_timers();
+            let mut removed = false;
+            if let Ok(mut registry) = state.local_plugins.lock()
+                && registry.get(&key).is_some_and(|registration| {
+                    registration_matches_instance(registration, instance_id.as_deref())
+                })
+            {
+                registry.remove(&key);
+                removed = true;
+            }
+            if removed {
+                cancel_timer(&timers, &key);
             }
             Ok((
                 [(header::CACHE_CONTROL, "no-store")],
                 Json(json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    "sessionId": session.session_id().to_string(),
+                    "sessionId": session_id.to_string(),
                     "pluginPath": plugin_path,
                     "registered": false,
                 })),
@@ -357,7 +569,7 @@ mod tests {
 
     #[test]
     fn expiry_timer_only_removes_matching_registration() {
-        let mut registry = std::collections::HashMap::new();
+        let mut registry = HashMap::new();
         let key = "s1\0/tmp/plugin".to_owned();
         let registration = LocalPluginRegistration {
             session_id: SessionId::new(),
@@ -366,21 +578,48 @@ mod tests {
             expires_at_ms: Some(200),
         };
         registry.insert(key.clone(), registration.clone());
-        assert!(remove_registration_if_current(&mut registry, &key, Some(100)).is_none());
+        let older = LocalPluginRegistration {
+            expires_at_ms: Some(100),
+            ..registration.clone()
+        };
+        assert!(remove_registration_if_current(&mut registry, &key, &older).is_none());
         assert!(registry.contains_key(&key));
 
-        registry.insert(
-            key.clone(),
-            LocalPluginRegistration {
-                expires_at_ms: Some(300),
-                ..registration
-            },
-        );
-        assert!(remove_registration_if_current(&mut registry, &key, Some(200)).is_none());
+        let newer = LocalPluginRegistration {
+            expires_at_ms: Some(300),
+            ..registration.clone()
+        };
+        registry.insert(key.clone(), newer.clone());
+        assert!(remove_registration_if_current(&mut registry, &key, &registration).is_none());
         assert!(registry.contains_key(&key));
 
-        assert!(remove_registration_if_current(&mut registry, &key, Some(300)).is_some());
+        assert!(remove_registration_if_current(&mut registry, &key, &newer).is_some());
         assert!(!registry.contains_key(&key));
+    }
+
+    #[test]
+    fn unregister_instance_matches_exact_registration() {
+        let registration = LocalPluginRegistration {
+            session_id: SessionId::new(),
+            plugin_path: "/tmp/plugin".to_owned(),
+            instance_id: Some("desktop-2".to_owned()),
+            expires_at_ms: None,
+        };
+        assert!(registration_matches_instance(
+            &registration,
+            Some("desktop-2")
+        ));
+        assert!(!registration_matches_instance(
+            &registration,
+            Some("desktop-1")
+        ));
+        assert!(!registration_matches_instance(&registration, None));
+        let legacy = LocalPluginRegistration {
+            instance_id: None,
+            ..registration
+        };
+        assert!(registration_matches_instance(&legacy, None));
+        assert!(!registration_matches_instance(&legacy, Some("desktop-2")));
     }
 
     #[test]

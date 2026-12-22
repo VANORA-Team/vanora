@@ -719,14 +719,16 @@ fn plugin_error_response(error: PluginError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
     use crate::runtime::plugins::read_plugins_lock;
-    use crate::runtime::{SessionId, SessionStore, ThinkingSelection};
+    use crate::runtime::{RunConfig, SessionId, SessionStore, ThinkingSelection};
     use crate::server::SessionManager;
     use axum::Json;
     use axum::body::to_bytes;
     use axum::extract::Path as AxumPath;
     use std::fs;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     #[test]
     fn forwarded_headers_strip_owner_and_webhook_credentials() {
@@ -753,6 +755,12 @@ mod tests {
     }
 
     async fn package_test_state() -> PackageTestState {
+        package_test_state_with_config(|_| {}).await
+    }
+
+    async fn package_test_state_with_config(
+        configure: impl FnOnce(&mut RunConfig),
+    ) -> PackageTestState {
         let directory = tempfile::tempdir().expect("tempdir");
         let workspace = directory.path().join("workspace");
         fs::create_dir_all(&workspace).expect("create workspace");
@@ -761,6 +769,7 @@ mod tests {
             "gpt-4o-mini",
             ThinkingSelection::Unspecified,
         );
+        configure(&mut config);
         config.agent_user_dir = directory.path().join("user/agents");
         let sessions = SessionManager::new(SessionStore::project(&workspace), config);
         let state = crate::server::http::lan_state_for_test(
@@ -773,6 +782,47 @@ mod tests {
             workspace,
             state,
         }
+    }
+
+    async fn register_local_plugin(
+        state: &ServerState,
+        session_id: SessionId,
+        plugin_path: &str,
+        instance_id: Option<&str>,
+        expires_in_ms: Option<u64>,
+    ) -> Response {
+        crate::server::local_plugin::register(
+            State(state.clone()),
+            AxumPath(session_id.to_string()),
+            owner_headers(state),
+            Json(crate::server::local_plugin::LocalPluginRequest {
+                plugin_path: plugin_path.to_owned(),
+                instance_id: instance_id.map(str::to_owned),
+                expires_in_ms,
+            }),
+        )
+        .await
+        .expect("register local plugin")
+    }
+
+    async fn unregister_local_plugin(
+        state: &ServerState,
+        session_id: SessionId,
+        plugin_path: &str,
+        instance_id: Option<&str>,
+    ) -> Response {
+        crate::server::local_plugin::unregister(
+            State(state.clone()),
+            AxumPath(session_id.to_string()),
+            owner_headers(state),
+            Json(crate::server::local_plugin::LocalPluginRequest {
+                plugin_path: plugin_path.to_owned(),
+                instance_id: instance_id.map(str::to_owned),
+                expires_in_ms: None,
+            }),
+        )
+        .await
+        .expect("unregister local plugin")
     }
 
     fn owner_headers(state: &ServerState) -> HeaderMap {
@@ -874,6 +924,49 @@ mod tests {
             .expect("shutdown workers");
     }
 
+    #[derive(Clone)]
+    struct HeldModelState {
+        received: tokio::sync::mpsc::UnboundedSender<()>,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    async fn held_model_reply(State(mut state): State<HeldModelState>) -> impl IntoResponse {
+        let _ = state.received.send(());
+        let _ = state.release.wait_for(|released| *released).await;
+        let chunk = |delta: serde_json::Value, finish_reason: Option<&str>| {
+            let value = json!({
+                "id": "local-plugin-busy-test",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-mini",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }]
+            });
+            format!("data: {value}\n\n")
+        };
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!(
+                "{}{}data: [DONE]\n\n",
+                chunk(json!({"role": "assistant", "content": "Done."}), None),
+                chunk(json!({}), Some("stop")),
+            ),
+        )
+    }
+
+    async fn wait_for_workspace_resources_reloaded(
+        events: &mut crate::server::SessionSubscription,
+    ) {
+        loop {
+            match events.recv().await.expect("session event") {
+                RpcOutputRecord::Event(event)
+                    if event["type"] == crate::protocol::EVENT_WORKSPACE_RESOURCES_RELOADED =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[tokio::test]
     async fn local_plugin_registration_expires_and_auto_revokes() {
         let test = package_test_state().await;
@@ -886,31 +979,304 @@ mod tests {
         let session_id = session.session_id();
         let plugin_dir = test.workspace.join("desktop-expiry-plugin");
         write_test_plugin(&plugin_dir, "desktop-expiry", "0.1.0", json!({"tools": []}));
-        let response = crate::server::local_plugin::register(
-            State(state.clone()),
-            AxumPath(session_id.to_string()),
-            owner_headers(&state),
-            Json(crate::server::local_plugin::LocalPluginRequest {
-                plugin_path: plugin_dir.to_string_lossy().into_owned(),
-                instance_id: Some("desktop-expiry-1".to_owned()),
-                expires_in_ms: Some(50),
-            }),
+        let expires_in_ms = 86_400_000;
+        let response = register_local_plugin(
+            &state,
+            session_id,
+            &plugin_dir.to_string_lossy(),
+            Some("desktop-expiry-1"),
+            Some(expires_in_ms),
         )
-        .await
-        .expect("register local plugin");
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(state.local_plugins.lock().expect("registry").len(), 1);
+        let mut events = session.subscribe();
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
-            if state.local_plugins.lock().expect("registry").is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(expires_in_ms + 1)).await;
+        wait_for_workspace_resources_reloaded(&mut events).await;
         assert!(
             state.local_plugins.lock().expect("registry").is_empty(),
             "expired local plugin registration was not revoked"
+        );
+        tokio::time::resume();
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn expired_local_plugin_waits_for_busy_turn_then_unregisters() {
+        let (received, mut received_requests) = tokio::sync::mpsc::unbounded_channel();
+        let (release, release_model) = tokio::sync::watch::channel(false);
+        let model_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind model stub");
+        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+        let model_routes = Router::new()
+            .route("/v1/chat/completions", post(held_model_reply))
+            .with_state(HeldModelState {
+                received,
+                release: release_model,
+            });
+        let model = tokio::spawn(async move {
+            let _ = axum::serve(model_listener, model_routes).await;
+        });
+        let test = package_test_state_with_config(|config| {
+            config.provider = "deepseek".parse().expect("DeepSeek provider");
+            config.base_url = Some(model_url.clone());
+            config.base_url_override = Some(model_url);
+        })
+        .await;
+        let state = test.state.clone();
+        let session = state
+            .sessions
+            .create_workspace_session(SessionId::new(), &test.workspace)
+            .await
+            .expect("create workspace session");
+        let session_id = session.session_id();
+        let plugin_dir = test.workspace.join("desktop-busy-plugin");
+        write_test_plugin(&plugin_dir, "desktop-busy", "0.1.0", json!({"tools": []}));
+        let expires_in_ms = 30_000;
+        let response = register_local_plugin(
+            &state,
+            session_id,
+            &plugin_dir.to_string_lossy(),
+            Some("desktop-busy-1"),
+            Some(expires_in_ms),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.local_plugins.lock().expect("registry").len(), 1);
+        let mut events = session.subscribe();
+
+        let prompt = session
+            .request(RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some("busy-run".to_owned()),
+                message: "hold the session busy".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            }))
+            .await
+            .expect("start prompt");
+        assert!(matches!(
+            prompt,
+            Some(RpcOutputRecord::Response(ref response)) if response.success
+        ));
+        received_requests
+            .recv()
+            .await
+            .expect("model request received");
+
+        // The session is busy in a model run. Expiring the registration must
+        // keep it tracked until the worker can actually unregister it.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(expires_in_ms + 1)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            state.local_plugins.lock().expect("registry").len(),
+            1,
+            "expired registration must remain registered while the busy worker rejects unregister"
+        );
+
+        release.send_replace(true);
+        wait_for_workspace_resources_reloaded(&mut events).await;
+        assert!(
+            state.local_plugins.lock().expect("registry").is_empty(),
+            "expired registration must be revoked after the busy turn settles"
+        );
+        tokio::time::resume();
+        model.abort();
+        let _ = model.await;
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn closing_session_clears_local_plugin_registrations_and_stops_timer() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let session = state
+            .sessions
+            .create_workspace_session(SessionId::new(), &test.workspace)
+            .await
+            .expect("create workspace session");
+        let session_id = session.session_id();
+        let plugin_dir = test.workspace.join("desktop-close-plugin");
+        write_test_plugin(&plugin_dir, "desktop-close", "0.1.0", json!({"tools": []}));
+        let expires_in_ms = 86_400_000;
+        let response = register_local_plugin(
+            &state,
+            session_id,
+            &plugin_dir.to_string_lossy(),
+            Some("desktop-close-1"),
+            Some(expires_in_ms),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.local_plugins.lock().expect("registry").len(), 1);
+        drop(session);
+
+        state.sessions.close_session(session_id).await;
+        assert!(
+            state.local_plugins.lock().expect("registry").is_empty(),
+            "closing a session must clear its local plugin registrations"
+        );
+        assert!(state.sessions.supervisor.session_ids().is_empty());
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(expires_in_ms + 1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            state.sessions.supervisor.session_ids().is_empty(),
+            "an expiry timer must not reopen a closed session"
+        );
+        assert!(state.local_plugins.lock().expect("registry").is_empty());
+        tokio::time::resume();
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retiring_session_clears_local_plugin_registrations_and_stops_timer() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let session = state
+            .sessions
+            .create_workspace_session(SessionId::new(), &test.workspace)
+            .await
+            .expect("create workspace session");
+        let session_id = session.session_id();
+        let plugin_dir = test.workspace.join("desktop-retire-plugin");
+        write_test_plugin(&plugin_dir, "desktop-retire", "0.1.0", json!({"tools": []}));
+        let expires_in_ms = 86_400_000;
+        let response = register_local_plugin(
+            &state,
+            session_id,
+            &plugin_dir.to_string_lossy(),
+            Some("desktop-retire-1"),
+            Some(expires_in_ms),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.local_plugins.lock().expect("registry").len(), 1);
+        drop(session);
+
+        for _ in 0..12 {
+            tokio::time::advance(crate::server::sessions::SESSION_WORKER_IDLE_CHECK).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            state.sessions.supervisor.session_ids().is_empty(),
+            "idle worker should retire"
+        );
+        assert!(
+            state.local_plugins.lock().expect("registry").is_empty(),
+            "retiring a worker must clear its local plugin registrations"
+        );
+
+        tokio::time::advance(Duration::from_millis(expires_in_ms + 1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            state.sessions.supervisor.session_ids().is_empty(),
+            "an expiry timer must not reopen a retired session"
+        );
+        assert!(state.local_plugins.lock().expect("registry").is_empty());
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn stale_local_plugin_instance_delete_does_not_revoke_newer_registration() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let session = state
+            .sessions
+            .create_workspace_session(SessionId::new(), &test.workspace)
+            .await
+            .expect("create workspace session");
+        let session_id = session.session_id();
+        let plugin_dir = test.workspace.join("desktop-stale-delete-plugin");
+        write_test_plugin(
+            &plugin_dir,
+            "desktop-stale-delete",
+            "0.1.0",
+            json!({"tools": []}),
+        );
+        let plugin_path = plugin_dir.to_string_lossy().into_owned();
+
+        let response =
+            unregister_local_plugin(&state, session_id, &plugin_path, Some("bad\ninstance")).await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "local_plugin_instance_invalid");
+
+        for instance in ["desktop-old", "desktop-new"] {
+            let response = register_local_plugin(
+                &state,
+                session_id,
+                &plugin_path,
+                Some(instance),
+                Some(60_000),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        {
+            let registry = state.local_plugins.lock().expect("registry");
+            assert_eq!(registry.len(), 1);
+            assert_eq!(
+                registry
+                    .values()
+                    .next()
+                    .and_then(|registration| registration.instance_id.as_deref()),
+                Some("desktop-new")
+            );
+        }
+
+        let response =
+            unregister_local_plugin(&state, session_id, &plugin_path, Some("desktop-old")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        {
+            let registry = state.local_plugins.lock().expect("registry");
+            assert_eq!(
+                registry.len(),
+                1,
+                "a stale instance DELETE must not revoke the newer registration"
+            );
+            assert_eq!(
+                registry
+                    .values()
+                    .next()
+                    .and_then(|registration| registration.instance_id.as_deref()),
+                Some("desktop-new")
+            );
+        }
+
+        let response =
+            unregister_local_plugin(&state, session_id, &plugin_path, Some("desktop-new")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            state.local_plugins.lock().expect("registry").is_empty(),
+            "the current instance DELETE must still unregister"
         );
         state
             .sessions

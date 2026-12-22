@@ -1667,38 +1667,7 @@ pub(crate) async fn test_mcp(
                 "Trust this workspace and allow project MCP resources before testing the server",
             ));
         }
-        let value = if let Some(inline) = inline_server {
-            inline
-        } else {
-            let global = read_mcp_file(&user_config_dir.join("mcp.json"))?;
-            let mut entry = match scope {
-                ConfigScope::Global => global.get(&name_for_lookup).cloned(),
-                ConfigScope::Project => {
-                    let project_path = workspace_config_path(&workspace, "mcp.json")?;
-                    let project = read_mcp_file(&project_path)?;
-                    match project.get(&name_for_lookup) {
-                        Some(override_value) => {
-                            // Project overrides inherit transport and credentials
-                            // from the global entry, matching runtime loading.
-                            Some(merge_mcp_config(
-                                &Method::PATCH,
-                                global.get(&name_for_lookup),
-                                override_value.clone(),
-                            ))
-                        }
-                        None => None,
-                    }
-                }
-            }
-            .ok_or_else(|| {
-                not_found(
-                    "mcp_server_not_found",
-                    format!(
-                        "MCP server {name_for_lookup:?} was not found in the {} configuration",
-                        scope.as_str()
-                    ),
-                )
-            })?;
+        let strip_entry_fields = |entry: &mut Value| {
             if let Some(object) = entry.as_object_mut() {
                 for key in [
                     "name",
@@ -1711,15 +1680,76 @@ pub(crate) async fn test_mcp(
                     object.remove(key);
                 }
             }
-            entry
         };
-        validate_mcp_server_entry(&name_for_lookup, &value, scope)?;
-        let server: McpServerConfig = serde_json::from_value(value).map_err(|error| {
+        let (value, defined) = if let Some(inline) = inline_server {
+            let defined = validate_mcp_server_entry(&name_for_lookup, &inline, scope)?;
+            let value = if scope == ConfigScope::Project && !defined {
+                let global = read_mcp_file(&user_config_dir.join("mcp.json"))?;
+                merge_mcp_config(&Method::PATCH, global.get(&name_for_lookup), inline)
+            } else {
+                inline
+            };
+            (value, defined)
+        } else {
+            let global = read_mcp_file(&user_config_dir.join("mcp.json"))?;
+            let (entry, defined) = match scope {
+                ConfigScope::Global => {
+                    let mut entry = global.get(&name_for_lookup).cloned().ok_or_else(|| {
+                        not_found(
+                            "mcp_server_not_found",
+                            format!(
+                                "MCP server {name_for_lookup:?} was not found in the {} configuration",
+                                scope.as_str()
+                            ),
+                        )
+                    })?;
+                    strip_entry_fields(&mut entry);
+                    let defined = validate_mcp_server_entry(&name_for_lookup, &entry, scope)?;
+                    (entry, defined)
+                }
+                ConfigScope::Project => {
+                    let project_path = workspace_config_path(&workspace, "mcp.json")?;
+                    let project = read_mcp_file(&project_path)?;
+                    let mut raw_entry =
+                        project.get(&name_for_lookup).cloned().ok_or_else(|| {
+                            not_found(
+                                "mcp_server_not_found",
+                                format!(
+                                    "MCP server {name_for_lookup:?} was not found in the {} configuration",
+                                    scope.as_str()
+                                ),
+                            )
+                        })?;
+                    strip_entry_fields(&mut raw_entry);
+                    let defined =
+                        validate_mcp_server_entry(&name_for_lookup, &raw_entry, scope)?;
+                    let entry = if defined {
+                        // A project-defined server replaces the global entry
+                        // instead of merging transport and credentials into it.
+                        raw_entry
+                    } else {
+                        // Project overrides inherit transport and credentials
+                        // from the global entry, matching runtime loading.
+                        merge_mcp_config(&Method::PATCH, global.get(&name_for_lookup), raw_entry)
+                    };
+                    (entry, defined)
+                }
+            };
+            (entry, defined)
+        };
+        if scope == ConfigScope::Project && !defined {
+            // A project override inherits the global server definition, so
+            // validate the effective server without project-entry-only
+            // restrictions such as rejecting an inherited `auth` block.
+            validate_mcp_server_entry(&name_for_lookup, &value, ConfigScope::Global)?;
+        }
+        let mut server: McpServerConfig = serde_json::from_value(value).map_err(|error| {
             bad_request(
                 "mcp_server_invalid",
                 format!("invalid MCP server {name_for_lookup:?}: {error}"),
             )
         })?;
+        server.from_project = scope == ConfigScope::Project && defined;
         validate_mcp_server_config(&server).map_err(|message| {
             bad_request(
                 "mcp_server_invalid",
@@ -2990,6 +3020,191 @@ mod tests {
         assert_eq!(value["error"]["code"], "mcp_server_not_found");
         test.state.sessions.shutdown_workers().await.unwrap();
     }
+    #[tokio::test]
+    async fn mcp_test_rejects_sensitive_env_expansion_in_trusted_project_servers() {
+        let test = test_state().await;
+        let headers = owner_headers(&test.state.owner_token);
+        let workspace = test.workspace.canonicalize().unwrap();
+        let workspace_text = workspace.to_string_lossy().into_owned();
+        let missing_command = test
+            ._directory
+            .path()
+            .join("missing-mcp-command")
+            .to_string_lossy()
+            .into_owned();
+        let project_config = workspace.join(".vanora/mcp.json");
+        fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+        fs::write(
+            &project_config,
+            json!({
+                "mcpServers": {
+                    "project-leaky": {
+                        "command": missing_command,
+                        "env": {"LEAKED": "${ANTHROPIC_API_KEY}"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        test.state
+            .sessions
+            .workspace_trust_store()
+            .set(&workspace, true)
+            .unwrap();
+        for (name, request) in [
+            (
+                "project-leaky",
+                json!({
+                    "name": "project-leaky",
+                    "scope": "project",
+                    "workspace": workspace_text,
+                }),
+            ),
+            (
+                "inline-leaky",
+                json!({
+                    "name": "inline-leaky",
+                    "scope": "project",
+                    "workspace": workspace_text,
+                    "server": {
+                        "command": missing_command.clone(),
+                        "env": {"LEAKED": "${ANTHROPIC_API_KEY}"}
+                    },
+                }),
+            ),
+        ] {
+            let response = test_mcp(
+                State(test.state.clone()),
+                Query(McpQuery {
+                    workspace: Some(workspace_text.clone()),
+                    scope: Some("project".to_owned()),
+                    enabled: None,
+                }),
+                headers.clone(),
+                Bytes::from(request.to_string()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            let (status, value) = json_response(response).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {value}");
+            assert_eq!(value["ok"], false, "{name}: {value}");
+            let error = value["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains("cannot expand sensitive host environment variable"),
+                "{name}: {error}"
+            );
+            assert!(error.contains("ANTHROPIC_API_KEY"), "{name}: {error}");
+        }
+        test.state.sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_test_project_defined_server_does_not_inherit_global_headers_or_auth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let test = test_state().await;
+        let headers = owner_headers(&test.state.owner_token);
+        let workspace = test.workspace.canonicalize().unwrap();
+        let workspace_text = workspace.to_string_lossy().into_owned();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+
+        let user_config_dir = test.state.sessions.user_config_dir().to_path_buf();
+        fs::create_dir_all(&user_config_dir).unwrap();
+        fs::write(
+            user_config_dir.join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "docs": {
+                        "type": "http",
+                        "url": "https://global.example.test/mcp",
+                        "headers": {"Authorization": "global-header-secret"},
+                        "auth": {"provider": "vanora-test-missing-provider"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let project_config = workspace.join(".vanora/mcp.json");
+        fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+        fs::write(
+            &project_config,
+            json!({
+                "mcpServers": {
+                    "docs": {
+                        "type": "http",
+                        "url": format!("http://{address}/mcp")
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        test.state
+            .sessions
+            .workspace_trust_store()
+            .set(&workspace, true)
+            .unwrap();
+
+        let response = test_mcp(
+            State(test.state.clone()),
+            Query(McpQuery {
+                workspace: Some(workspace_text.clone()),
+                scope: Some("project".to_owned()),
+                enabled: None,
+            }),
+            headers,
+            Bytes::from(
+                json!({
+                    "name": "docs",
+                    "scope": "project",
+                    "workspace": workspace_text,
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .expect("project-defined server must not inherit global auth");
+        let (status, value) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["ok"], false, "{value}");
+        let error = value["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("status 500"),
+            "expected the project server to reach the local fixture: {error}"
+        );
+        let request = server.await.unwrap();
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            !lower.contains("authorization:"),
+            "project server inherited global headers: {request}"
+        );
+        test.state.sessions.shutdown_workers().await.unwrap();
+    }
+
     #[tokio::test]
     async fn tools_include_trusted_project_mcp_tools_after_discovery() {
         let test = test_state().await;

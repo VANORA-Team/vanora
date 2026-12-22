@@ -608,6 +608,7 @@ fn local_only_management_route(method: &axum::http::Method, path: &str) -> bool 
         ("v2", "models") if third == "custom" => true,
         ("v2", "permissions") => true,
         ("v2", "workspaces") if third == "trust" => true,
+        ("v2", "diagnostics") => true,
         ("v2", "plugins") => {
             third == "install"
                 || third == "update"
