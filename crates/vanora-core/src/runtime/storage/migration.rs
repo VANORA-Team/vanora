@@ -312,18 +312,26 @@ fn import_state(directory: &Path, retiring: &mut Vec<PathBuf>) -> Result<()> {
         retiring.extend([hosts, directory.join("paired-hosts.lock")]);
     }
     let relay = directory.join("grants.relay-identity.json");
-    if let Some(identity) = contents::<state::StoredRelayIdentity>(&relay)? {
-        let payload = serde_json::to_string(&identity)?;
+    // Earlier builds stored more than the device seed here. Keep the whole
+    // document, but tell two identities apart only by the seed, which is all
+    // that identifies this computer.
+    if let Some(document) = contents::<Value>(&relay)? {
+        let identity = state::StoredRelayIdentity::deserialize(&document)
+            .with_context(|| format!("read legacy JSON {}", relay.display()))?;
         transaction.execute(
             "INSERT INTO relay_identity VALUES (1, ?1) ON CONFLICT(id) DO NOTHING",
-            [&payload],
+            [serde_json::to_string(&document)?],
         )?;
         let saved: String = transaction.query_row(
             "SELECT identity FROM relay_identity WHERE id = 1",
             [],
             |row| row.get(0),
         )?;
-        ensure!(saved == payload, "conflicting Relay host identity");
+        let saved: state::StoredRelayIdentity = serde_json::from_str(&saved)?;
+        ensure!(
+            saved.device_seed == identity.device_seed,
+            "conflicting Relay host identity"
+        );
         retiring.push(relay);
     }
     import_teams(&transaction, directory, retiring)?;
@@ -977,6 +985,45 @@ mod tests {
             Some(json!({"hostname": "example"}))
         );
         assert_eq!(cache::catalog(&cache::path(root), "openai")?, Some(catalog));
+        Ok(())
+    }
+
+    #[test]
+    fn a_relay_identity_keeps_the_fields_of_earlier_builds() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let legacy = root.join("grants.relay-identity.json");
+        let identity = json!({"device_seed": vec![7; 32], "circle_seed": vec![9; 32]});
+        let saved = || -> Result<Value> {
+            let connection = state::open(&state::path(root))?;
+            let saved: String =
+                connection
+                    .query_row("SELECT identity FROM relay_identity", [], |row| row.get(0))?;
+            Ok(serde_json::from_str(&saved)?)
+        };
+        fs::write(&legacy, serde_json::to_vec(&identity)?)?;
+        migrate_if_needed(root)?;
+        assert!(!legacy.exists());
+        assert_eq!(saved()?, identity);
+
+        // The same computer's identity, written again by a later build that
+        // knew only the seed, is not another identity.
+        fs::write(
+            &legacy,
+            serde_json::to_vec(&json!({"device_seed": vec![7; 32]}))?,
+        )?;
+        migrate_if_needed(root)?;
+        assert!(!legacy.exists());
+        assert_eq!(saved()?, identity);
+
+        fs::write(
+            &legacy,
+            serde_json::to_vec(&json!({"device_seed": vec![8; 32]}))?,
+        )?;
+        assert!(
+            format!("{:#}", migrate_if_needed(root).unwrap_err()).contains("conflicting Relay")
+        );
+        assert!(legacy.exists());
         Ok(())
     }
 
