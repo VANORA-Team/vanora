@@ -153,10 +153,137 @@ Sign `device-v1-{metadataHash}-{resume}` with a fresh timestamp and nonce.
 Keep the original metadata and omit the connection ID from the query.
 Never retry a pending 403 as a resume. Static-token clients ignore this flow.
 
-The local launcher uses `PUT /v2/remote/settings` with its local owner token.
-The body contains `switches` (`enabled` and `relay`), `name`, and `settings`
-(`null` when Relay is off, otherwise `{url,token?}`). Only this computer
-can enable access. Do not persist a static Relay token in the switch file.
+## Direct paths (P2P)
+
+P2P is an optional data path between a controller and a Core of the same
+Vanora account. It is not another kind of device: the pairing, the identity,
+the pinned Core certificate, the bearer token, the session and its cursor are
+the ones the Relay tunnel uses. Relay stays on for signaling and fallback.
+
+1. The controller learns its public UDP address with STUN and creates a
+   self-signed certificate for `peer.vanora.invalid`, with a new key for every
+   negotiation. It keeps the socket it asked STUN from.
+2. It sends `POST /v2/remote/peer` with its account session, over the Relay
+   tunnel or LAN, and gets the Core's own description in reply:
+
+   ```json
+   {"version": 1, "candidates": ["203.0.113.7:50123"], "certificate": "<base64 DER>"}
+   ```
+
+   `candidates` has at most one IPv4 and one IPv6 address. They must be public,
+   with a port of 1024 or higher. `certificate` is at most 2048 characters.
+   Other fields are rejected.
+3. The Core sends one UDP datagram to the controller's address to open its own
+   NAT, and then accepts one QUIC connection from that IP within 12 seconds.
+   Both sides use TLS 1.3 with ALPN `vanora.peer.v1` and trust only the
+   certificate from the exchange; the controller presents its own as the client
+   certificate. Try each address family both sides have.
+4. The Core opens a unidirectional stream with the single byte `1`. The path
+   counts as established once the controller has read it, so both sides choose
+   the same one when two families race.
+5. Every bidirectional stream, up to 32 at a time, carries one TCP connection
+   to the Core's own listener. Run the normal pinned TLS inside it. Finishing a
+   stream closes that direction only, like a TCP half-close. The connection
+   sends keep-alives and closes after 25 seconds of silence.
+6. Authenticate again inside the path and reopen the session with its last
+   cursor. Close the old route after the new stream is ready.
+
+| Reply | Meaning |
+| --- | --- |
+| 400 | The description is invalid |
+| 403 | Not a same-account session, or P2P is off, Relay is still connecting or uses a token |
+| 429 | The Core already negotiates or serves 8 direct paths |
+| 503 | The Core found no public UDP address |
+
+After any failure, or when an established path closes, stay on or return to
+the Relay tunnel and reopen the session there with its cursor. Open approvals
+are offered again on every new stream. Never repeat a write whose outcome is
+unknown.
+
+The Core closes a direct path when P2P, Relay or Remote is turned off, the
+Relay changes or the account signs out, and after 12 hours at the latest.
+Turning P2P off leaves the Relay tunnel open.
+
+The Core asks its STUN servers in order and stops at the first answer, within
+3 seconds. The default is `stun.cloudflare.com:3478`. A STUN server may be on a
+private network, but the address it reports has to be public.
+
+## Remote settings
+
+`GET` and `PUT /v2/remote/settings` need the owner token and work only on this
+computer, so no other device can turn access on.
+
+A `GET` reports what the user asked for next to what the Core does now:
+
+```json
+{
+  "switches": {"enabled": true, "relay": true, "p2p": true},
+  "name": "office",
+  "relayUrl": "wss://relay.vanora.dev/",
+  "relayConfigured": true,
+  "relay": {
+    "configured": true, "url": "wss://relay.vanora.dev/", "usesVanoraAccount": true,
+    "tokenConfigured": false, "token": null, "redacted": true, "state": "connected"
+  },
+  "revision": 4,
+  "restoring": false,
+  "state": "enabled",
+  "stun": {"configured": false, "servers": ["stun.cloudflare.com:3478"], "source": "core-default"},
+  "p2p": {
+    "enabled": true, "available": true, "negotiating": 0,
+    "active": true, "connections": 1, "reason": null
+  },
+  "fallback": {"available": true, "active": false, "transport": "relay-tunnel", "reason": null},
+  "connections": {"current": 2},
+  "coreDefaults": {"p2p": false, "stun": ["stun.cloudflare.com:3478"], "source": "core"}
+}
+```
+
+- `switches` is the saved intent. `relay` can be on while `relay.configured` is
+  false: the token of a custom Relay is never saved, so a restarted Core waits
+  for a client to send it again.
+- `relay.state` is `off`, `restoring` (the account Relay is being reached for
+  the first time and remote access waits for it), `connecting` or `connected`.
+- `stun.servers` are the ones the next negotiation asks. `source` is `user`
+  when the user set them.
+- `p2p.negotiating` and `p2p.connections` count negotiations in progress and
+  established direct paths. `reason` says why P2P is not available: `disabled`,
+  `relay-unavailable`, `relay-restoring`, `relay-account-required` (a Relay with
+  a token does not identify an account) or `account-signed-out`.
+- `fallback.active` is true while a client is connected through the Relay tunnel
+  and no direct path is established. `reason` is why the last negotiation
+  failed, `stun-unavailable` or `peer-unreachable`, until one succeeds or the
+  P2P, STUN or Relay settings change.
+- `connections.current` counts remote connections that carry a request or a
+  stream now, over LAN, Relay or a direct path.
+- `revision` changes with every change to the settings.
+
+Ignore fields you do not know. An older Core leaves out `stun`, `p2p`,
+`fallback`, `connections` or `relay.state`; treat them as unknown, not as off.
+
+A `PUT` changes what it names, and everything it leaves out keeps its value. It
+returns 204, or 400 without changing anything if the result would be invalid.
+
+| Field | Value |
+| --- | --- |
+| `switches.enabled` | `false` also turns Relay and P2P off |
+| `switches.relay` | Needs Remote; `false` also turns P2P off. `true` without `settings` returns to the Relay used last |
+| `switches.p2p` | Needs Relay |
+| `name` | This computer's name |
+| `settings` | `{"url", "token"}` for the Relay, or `null` for none |
+| `stun` | `{"servers": ["host:port"]}` with 1 to 4 servers, or `null` for the default |
+
+A new Relay token replaces the stored one. A custom Relay at its current URL
+without a token, or with the token `<redacted>` that a `GET` returns, keeps it;
+`<redacted>` with another URL is refused. The official Relay without a token
+uses the Vanora account.
+
+A change closes only the connections that depend on it: turning Remote off
+closes all of them, a Relay change closes its tunnels and direct paths, turning
+P2P off closes the direct paths, and new STUN servers close nothing.
+
+The Core saves the switches, the name, the Relay URL and the STUN servers in
+`remote-switches.json`, never the token, and keeps fields it does not know.
 
 ## Conversation list
 

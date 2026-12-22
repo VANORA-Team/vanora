@@ -26,7 +26,7 @@ use super::{
 };
 use crate::client::{
     devices::{
-        RemoteProfile, RemoteSwitches, RemoteUpdate, identity_at,
+        RemoteProfile, RemoteSwitches, identity_at,
         proof::{Authentication, Challenge, ChallengeRequest, DeviceInfo, Session, nonce},
         resolve,
     },
@@ -34,8 +34,13 @@ use crate::client::{
     validate_pairing_name,
 };
 use crate::protocol::remote::{
-    ConnectionStatus, CoreDefaultsStatus, FallbackStatus, P2pStatus, RelayStatus,
-    RemoteSettingsStatus, StunStatus,
+    ConnectionStatus, CoreDefaultsStatus, DEFAULT_STUN_SERVER, FallbackStatus, P2pStatus,
+    REDACTED_TOKEN, RelayStatus, RemoteSettingsStatus, RemoteSettingsUpdate, StunStatus,
+};
+use crate::remote::{
+    p2p,
+    relay::{Tunnel, TunnelKind, relay_carries_client},
+    stun,
 };
 use crate::server::access::authenticate_host;
 
@@ -44,6 +49,8 @@ mod tests;
 
 const MAX_CHALLENGES: usize = 256;
 const MAX_SESSIONS: usize = 1024;
+/// Direct paths one Core negotiates or serves at once.
+const MAX_PEERS: usize = 8;
 const CHALLENGE_TTL: Duration = Duration::from_secs(60);
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 
@@ -51,20 +58,151 @@ pub(super) struct Remote {
     directory: PathBuf,
     identity: RelayHostIdentity,
     current: Mutex<Current>,
+    admitted: Arc<Admitted>,
+    peer_activity: Arc<p2p::Activity>,
+    /// Only limits direct paths; [`Self::peer_activity`] says what they do.
     peer_slots: Arc<Semaphore>,
     wake: Notify,
 }
 
 struct Current {
     enabled: bool,
+    /// The Relay switch. Relay can be on without a usable `relay`: a custom
+    /// Relay's token is not saved, so a restarted Core waits to get it again.
+    relay_on: bool,
     p2p: bool,
     restoring: bool,
     revision: u64,
     info: DeviceInfo,
     relay: Option<RelaySettings>,
+    /// The Relay used last, which switching Relay on again returns to.
+    last_relay: Option<RelaySettings>,
+    /// The user's STUN servers; `None` for the Core default.
+    stun: Option<Vec<String>>,
     account: Account,
     connections: watch::Sender<()>,
     peers: watch::Sender<()>,
+}
+
+/// A complete Remote configuration, checked and ready to apply.
+struct Configuration {
+    switches: RemoteSwitches,
+    name: String,
+    relay: Option<RelaySettings>,
+    stun: Option<Vec<String>>,
+}
+
+/// An update that asks for something Remote cannot be set to.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid Remote settings: {0:#}")]
+struct InvalidSettings(anyhow::Error);
+
+impl Current {
+    fn stun_servers(&self) -> Vec<String> {
+        self.stun
+            .clone()
+            .unwrap_or_else(|| vec![DEFAULT_STUN_SERVER.to_owned()])
+    }
+
+    /// The configuration `update` leads to. What it leaves out keeps its
+    /// value, except that turning Remote off turns Relay off, and turning
+    /// Relay off turns P2P off.
+    fn merge(&self, directory: &Path, update: RemoteSettingsUpdate) -> Result<Configuration> {
+        let RemoteSettingsUpdate {
+            switches,
+            name,
+            settings,
+            stun,
+        } = update;
+        let name = name.unwrap_or_else(|| self.info.name.clone());
+        validate_pairing_name(&name)?;
+        let enabled = switches.enabled.unwrap_or(self.enabled);
+        let relay_on = switches
+            .relay
+            .unwrap_or(enabled && self.relay_on && settings != Some(None));
+        ensure!(enabled || !relay_on, "Relay needs Remote");
+        let p2p = switches.p2p.unwrap_or(relay_on && self.p2p);
+        ensure!(relay_on || !p2p, "P2P needs Relay");
+        let relay = match settings {
+            Some(Some(relay)) => {
+                ensure!(relay_on, "Relay settings were sent with Relay off");
+                Some(RelaySettings::from_update(relay, self.last_relay.as_ref())?)
+            }
+            Some(None) => {
+                ensure!(!relay_on, "Relay needs its settings");
+                None
+            }
+            None if !relay_on => None,
+            // Changing something else must not depend on the Relay.
+            None if self.relay_on => self.relay.clone(),
+            None => Some(match &self.last_relay {
+                Some(relay) => relay.clone(),
+                None => RemoteProfile::saved(directory).last_relay()?,
+            }),
+        };
+        let stun = match stun {
+            None => self.stun.clone(),
+            Some(update) => Some(stun::parse_servers(&update.unwrap_or_default().servers)?)
+                .filter(|servers| !servers.is_empty()),
+        };
+        Ok(Configuration {
+            switches: RemoteSwitches {
+                enabled,
+                relay: relay_on,
+                p2p,
+            },
+            name,
+            relay,
+            stun,
+        })
+    }
+
+    /// Remote off, with everything that can be switched on again kept.
+    fn off(&self) -> Configuration {
+        Configuration {
+            switches: RemoteSwitches::default(),
+            name: self.info.name.clone(),
+            relay: None,
+            stun: self.stun.clone(),
+        }
+    }
+}
+
+/// The remote connections that carry an admitted request or stream now.
+#[derive(Default)]
+struct Admitted(Mutex<HashMap<SocketAddr, usize>>);
+
+/// One admitted request or stream. A connection counts once however many it
+/// carries, and until the last of them ends.
+struct AdmittedUse {
+    admitted: Arc<Admitted>,
+    peer: SocketAddr,
+}
+
+impl Admitted {
+    fn enter(self: &Arc<Self>, peer: SocketAddr) -> Arc<AdmittedUse> {
+        *mutex_lock(&self.0).entry(peer).or_default() += 1;
+        Arc::new(AdmittedUse {
+            admitted: Arc::clone(self),
+            peer,
+        })
+    }
+
+    fn connections(&self) -> usize {
+        mutex_lock(&self.0).len()
+    }
+}
+
+impl Drop for AdmittedUse {
+    fn drop(&mut self) {
+        let mut connections = mutex_lock(&self.admitted.0);
+        if let Some(uses) = connections.get_mut(&self.peer) {
+            *uses -= 1;
+            if *uses == 0 {
+                connections.remove(&self.peer);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -168,15 +306,25 @@ impl Remote {
         Ok(Self {
             directory,
             identity,
-            peer_slots: Arc::new(Semaphore::new(8)),
+            admitted: Arc::default(),
+            peer_activity: Arc::default(),
+            peer_slots: Arc::new(Semaphore::new(MAX_PEERS)),
             current: Mutex::new(Current {
                 enabled,
-                p2p: profile.switches.p2p,
+                relay_on: enabled && profile.switches.relay,
+                p2p: enabled && profile.switches.relay && profile.switches.p2p,
                 restoring: relay
                     .as_ref()
                     .is_some_and(RelaySettings::uses_vanora_account),
                 revision: 0,
                 info,
+                last_relay: relay.clone(),
+                // Servers another version saved that this one rejects are as
+                // good as none.
+                stun: profile
+                    .stun_servers
+                    .and_then(|servers| stun::parse_servers(&servers).ok())
+                    .filter(|servers| !servers.is_empty()),
                 relay,
                 account: Account::default(),
                 connections: watch::channel(()).0,
@@ -450,7 +598,9 @@ impl PairingDiscovery {
     }
 
     fn disable_from_relay(&self, grants: &SessionGrantStore, revision: u64) -> bool {
-        match self.apply(grants, None, Some(revision), None) {
+        // Newer settings are not the ones Relay asked to turn off.
+        let off = |current: &Current| Ok((current.revision == revision).then(|| current.off()));
+        match self.apply(grants, off, None) {
             Ok(applied) => applied,
             Err(error) => {
                 eprintln!("Failed to persist Remote shutdown: {error:#}");
@@ -459,25 +609,36 @@ impl PairingDiscovery {
         }
     }
 
-    fn configure(&self, grants: &SessionGrantStore, update: Option<RemoteUpdate>) -> Result<()> {
-        self.apply(grants, update, None, None).map(|_| ())
+    fn update(&self, grants: &SessionGrantStore, update: RemoteSettingsUpdate) -> Result<()> {
+        let merge = |current: &Current| {
+            current
+                .merge(&self.remote.directory, update)
+                .map(Some)
+                .map_err(|error| InvalidSettings(error).into())
+        };
+        self.apply(grants, merge, None).map(drop)
     }
 
+    /// Switch to the configuration `next` derives from the current one, if
+    /// any. Both happen under one lock, so concurrent updates cannot undo each
+    /// other. Only the connections that depend on what changed are closed.
     fn apply(
         &self,
         grants: &SessionGrantStore,
-        update: Option<RemoteUpdate>,
-        revision: Option<u64>,
+        next: impl FnOnce(&Current) -> Result<Option<Configuration>>,
         drain: Option<Arc<Notify>>,
     ) -> Result<bool> {
         let mut state = mutex_lock(&self.state);
         let mut current = mutex_lock(&self.remote.current);
-        if revision.is_some_and(|expected| current.revision != expected) {
+        let Some(Configuration {
+            switches,
+            name,
+            relay: settings,
+            stun,
+        }) = next(&current)?
+        else {
             return Ok(false);
-        }
-        let switches = update
-            .as_ref()
-            .map_or_else(RemoteSwitches::default, |update| update.switches);
+        };
         // A Core started on loopback listens on the LAN only while Remote is
         // on. Relay needs no LAN listener, so it still works when the Core
         // cannot listen; without Relay, Remote cannot work and nothing changes.
@@ -491,37 +652,56 @@ impl PairingDiscovery {
                 "vanora: Remote is on through Relay; the Core cannot listen on the LAN: {error:#}"
             );
         }
-        let name = update
-            .as_ref()
-            .map_or_else(|| current.info.name.clone(), |update| update.name.clone());
-        let settings = update.and_then(|update| update.settings);
         let info = DeviceInfo::signed(
             &self.remote.identity.seed(),
             name,
             current.info.certificate.clone(),
             settings.as_ref().map(|settings| settings.url().to_owned()),
         )?;
-        let persisted = RemoteProfile {
+        // Start from the saved profile: it holds the Relay to return to and
+        // fields this version does not know.
+        let mut profile = RemoteProfile {
             switches,
             name: Some(info.name.clone()),
-            relay_url: info.relay_url.clone(),
-            static_token: settings
-                .as_ref()
-                .is_some_and(|relay| !relay.uses_vanora_account()),
+            stun_servers: stun.clone(),
+            ..RemoteProfile::saved(&self.remote.directory)
+        };
+        if let Some(relay) = &settings {
+            profile.relay_url = Some(relay.url().to_owned());
+            profile.static_token = !relay.uses_vanora_account();
         }
-        .save_at(&self.remote.directory);
+        let persisted = profile.save_at(&self.remote.directory);
         if switches.enabled
             && let Err(error) = persisted
         {
             return Err(error);
         }
-        if settings != current.relay
-            || info.name != current.info.name
-            || switches.p2p != current.p2p
-            || !switches.enabled
+        let off = !switches.enabled;
+        let relay_changed = off || switches.relay != current.relay_on || settings != current.relay;
+        let p2p_changed = switches.p2p != current.p2p;
+        let renamed = info.name != current.info.name;
+        let stun_changed = stun != current.stun;
+        if relay_changed
+            || p2p_changed
+            || renamed
+            || stun_changed
+            || switches.enabled != current.enabled
         {
             current.revision += 1;
+        }
+        // Relay signals for a direct path and the P2P switch permits it, so
+        // both have to stay for the path to stay. New STUN servers only matter
+        // to the next negotiation.
+        if relay_changed || !switches.p2p {
             current.peers.send_replace(());
+        }
+        if relay_changed || p2p_changed || stun_changed {
+            self.remote.peer_activity.forget_failure();
+        }
+        // The Relay host announces this computer by name, so a new name
+        // reconnects it. A P2P change leaves its tunnels alone: sessions that
+        // lose their direct path continue there.
+        if relay_changed || renamed {
             current.restoring = settings
                 .as_ref()
                 .is_some_and(RelaySettings::uses_vanora_account);
@@ -535,10 +715,15 @@ impl PairingDiscovery {
             );
         }
         current.enabled = switches.enabled;
+        current.relay_on = switches.relay;
         current.p2p = switches.p2p;
         current.info = info;
+        if settings.is_some() {
+            current.last_relay.clone_from(&settings);
+        }
         current.relay = settings;
-        if !switches.enabled {
+        current.stun = stun;
+        if off {
             current.connections.send_replace(());
             current.account = Account::default();
             state.clear();
@@ -560,12 +745,17 @@ impl PairingDiscovery {
     }
 }
 
+/// The access of one remote request, which a stream keeps until it closes.
 #[derive(Clone)]
-pub(crate) struct SocketAccess(watch::Receiver<()>);
+pub(crate) struct SocketAccess {
+    revoked: watch::Receiver<()>,
+    /// Counts the connection for as long as the request or stream lasts.
+    _admitted: Option<Arc<AdmittedUse>>,
+}
 
 pub(crate) async fn revoked(access: Option<Extension<SocketAccess>>) {
-    if let Some(Extension(SocketAccess(mut receiver))) = access {
-        let _ = receiver.changed().await;
+    if let Some(Extension(mut access)) = access {
+        let _ = access.revoked.changed().await;
     } else {
         std::future::pending::<()>().await;
     }
@@ -690,7 +880,11 @@ async fn admission(
         {
             return Err(StatusCode::NOT_FOUND);
         }
-        let access = if let Ok(token) = bearer(request.headers())
+        // Discovery probes carry no credential and are not a connection yet.
+        let admitted = peer
+            .filter(|_| bearer(request.headers()).is_ok())
+            .map(|peer| discovery.remote.admitted.enter(peer));
+        let revoked = if let Ok(token) = bearer(request.headers())
             && token.starts_with("vacc_")
         {
             if !current.account.permits(token) {
@@ -709,7 +903,10 @@ async fn admission(
         } else {
             current.connections.subscribe()
         };
-        request.extensions_mut().insert(SocketAccess(access));
+        request.extensions_mut().insert(SocketAccess {
+            revoked,
+            _admitted: admitted,
+        });
     }
     Ok(next.run(request).await)
 }
@@ -751,11 +948,11 @@ struct AccountPeer(watch::Receiver<()>);
 async fn peer_offer(
     State(state): State<ServerState>,
     account: Option<Extension<AccountPeer>>,
-    Json(offer): Json<crate::remote::p2p::Description>,
-) -> Result<PrivateJson<crate::remote::p2p::Description>, StatusCode> {
+    Json(offer): Json<p2p::Description>,
+) -> Result<PrivateJson<p2p::Description>, StatusCode> {
     let Extension(AccountPeer(mut account)) = account.ok_or(StatusCode::FORBIDDEN)?;
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
-    let mut peers = {
+    let (mut peers, stun_servers) = {
         let current = mutex_lock(&discovery.remote.current);
         if !current.enabled
             || !current.p2p
@@ -767,7 +964,7 @@ async fn peer_offer(
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        current.peers.subscribe()
+        (current.peers.subscribe(), current.stun_servers())
     };
     offer.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
     let slot = discovery
@@ -776,30 +973,38 @@ async fn peer_offer(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let mut route = discovery.remote.peer_activity.negotiate();
     let prepared = tokio::select! {
         biased;
         _ = account.changed() => return Err(StatusCode::UNAUTHORIZED),
         _ = peers.changed() => return Err(StatusCode::FORBIDDEN),
-        result = crate::remote::p2p::Prepared::discover() => result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        result = p2p::Prepared::discover(&stun_servers) => result,
+    };
+    let Ok(prepared) = prepared else {
+        route.failed("stun-unavailable");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
     let answer = prepared.description();
     let target = discovery.address;
     tokio::spawn(async move {
         let _slot = slot;
-        // Dropping the forwarding future also aborts its per-stream tasks.
+        // Dropping the forwarding future also aborts its per-stream tasks and
+        // ends the route's place in the activity counts.
         tokio::select! {
             biased;
             _ = account.changed() => {}
             _ = peers.changed() => {}
             _ = tokio::time::sleep(SESSION_TTL) => {}
             _ = async {
-                if let Ok(connection) = prepared.accept(offer).await {
-                    let _ = crate::remote::p2p::serve(
-                        connection,
-                        target,
-                        crate::remote::relay::Tunnel::register,
-                    )
-                    .await;
+                match prepared.accept(offer).await {
+                    Ok(connection) => {
+                        route.established();
+                        let _ = p2p::serve(connection, target, |stream| {
+                            Tunnel::register(stream, TunnelKind::Peer)
+                        })
+                        .await;
+                    }
+                    Err(_) => route.failed("peer-unreachable"),
                 }
             } => {}
         }
@@ -807,97 +1012,122 @@ async fn peer_offer(
     Ok(private(answer))
 }
 
+impl PairingDiscovery {
+    /// The settings the user asked for next to what the transports do now.
+    fn settings_status(&self) -> RemoteSettingsStatus {
+        let current = mutex_lock(&self.remote.current);
+        let peers = self.remote.peer_activity.counts();
+        let account_relay = current
+            .relay
+            .as_ref()
+            .is_some_and(RelaySettings::uses_vanora_account);
+        let relay_state = if current.relay.is_none() {
+            "off"
+        } else if current.restoring {
+            "restoring"
+        } else if mutex_lock(&self.relay.host)
+            .as_ref()
+            .is_some_and(|host| host.connected())
+        {
+            "connected"
+        } else {
+            "connecting"
+        };
+        let relay = current
+            .relay
+            .as_ref()
+            .map(|settings| {
+                let static_token = !settings.uses_vanora_account();
+                RelayStatus {
+                    configured: true,
+                    url: Some(settings.url().to_owned()),
+                    uses_vanora_account: !static_token,
+                    token_configured: static_token,
+                    token: static_token.then(|| REDACTED_TOKEN.to_owned()),
+                    ..RelayStatus::default()
+                }
+            })
+            .unwrap_or_default();
+        let unavailable = if !current.p2p {
+            Some("disabled")
+        } else if current.relay.is_none() {
+            // Relay is on, since P2P needs it, but waits for its token.
+            Some("relay-unavailable")
+        } else if current.restoring {
+            Some("relay-restoring")
+        } else if !account_relay {
+            Some("relay-account-required")
+        } else if current.account.key.is_none() {
+            Some("account-signed-out")
+        } else {
+            None
+        };
+        let direct = peers.connections > 0;
+        RemoteSettingsStatus {
+            switches: RemoteSwitches {
+                enabled: current.enabled,
+                relay: current.relay_on,
+                p2p: current.p2p,
+            },
+            name: current.info.name.clone(),
+            relay_url: current.info.relay_url.clone(),
+            relay_configured: current.relay.is_some(),
+            relay: RelayStatus {
+                state: Some(relay_state.to_owned()),
+                ..relay
+            },
+            revision: current.revision,
+            restoring: current.restoring,
+            state: if !current.enabled {
+                "disabled"
+            } else if current.restoring {
+                "restoring"
+            } else {
+                "enabled"
+            }
+            .to_owned(),
+            stun: Some(StunStatus {
+                configured: current.stun.is_some(),
+                servers: current.stun_servers(),
+                source: if current.stun.is_some() {
+                    "user"
+                } else {
+                    "core-default"
+                }
+                .to_owned(),
+            }),
+            p2p: Some(P2pStatus {
+                enabled: current.p2p,
+                available: unavailable.is_none(),
+                negotiating: peers.negotiating,
+                active: direct,
+                connections: peers.connections,
+                reason: unavailable.map(str::to_owned),
+            }),
+            fallback: Some(FallbackStatus {
+                available: current.relay.is_some(),
+                active: !direct && relay_carries_client(self.address),
+                transport: current.relay.is_some().then(|| "relay-tunnel".to_owned()),
+                reason: peers.failure.map(str::to_owned),
+            }),
+            connections: Some(ConnectionStatus {
+                current: self.remote.admitted.connections(),
+            }),
+            core_defaults: CoreDefaultsStatus::default(),
+        }
+    }
+}
+
 async fn get_settings(
     State(state): State<ServerState>,
     headers: HeaderMap,
-) -> Result<PrivateJson<serde_json::Value>, StatusCode> {
+) -> Result<PrivateJson<RemoteSettingsStatus>, StatusCode> {
     if headers.contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
     authorize(&headers, &state.owner_token)?;
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
-    let current = mutex_lock(&discovery.remote.current);
-    let relay_enabled = current.relay.is_some();
-    let relay = current
-        .relay
-        .as_ref()
-        .map(|settings| {
-            let static_token = !settings.uses_vanora_account();
-            RelayStatus {
-                configured: true,
-                url: Some(settings.url().to_owned()),
-                uses_vanora_account: !static_token,
-                token_configured: static_token,
-                token: static_token.then_some("<redacted>".to_owned()),
-                redacted: true,
-            }
-        })
-        .unwrap_or_default();
-    let state_label = if !current.enabled {
-        "disabled"
-    } else if current.restoring {
-        "restoring"
-    } else {
-        "enabled"
-    };
-    let p2p_connections = discovery.remote.peer_slots.available_permits();
-    let p2p_connections = 8usize.saturating_sub(p2p_connections);
-    let p2p_reason = if !current.p2p {
-        Some("disabled".to_owned())
-    } else if !relay_enabled {
-        Some("relay-disabled".to_owned())
-    } else if current.restoring {
-        Some("relay-restoring".to_owned())
-    } else {
-        None
-    };
-    let status = RemoteSettingsStatus {
-        switches: crate::protocol::remote::RemoteSwitches {
-            enabled: current.enabled,
-            relay: relay_enabled,
-            p2p: current.p2p,
-        },
-        name: current.info.name.clone(),
-        relay_url: current.info.relay_url.clone(),
-        relay_configured: relay_enabled,
-        relay,
-        revision: current.revision,
-        restoring: current.restoring,
-        state: state_label.to_owned(),
-        stun: StunStatus::default(),
-        p2p: P2pStatus {
-            enabled: current.p2p,
-            active: p2p_connections > 0,
-            available: current.p2p
-                && relay_enabled
-                && !current.restoring
-                && current
-                    .relay
-                    .as_ref()
-                    .is_some_and(RelaySettings::uses_vanora_account)
-                && current.account.key.is_some(),
-            connections: p2p_connections,
-            reason: p2p_reason,
-        },
-        fallback: FallbackStatus {
-            available: relay_enabled,
-            active: relay_enabled && current.p2p && p2p_connections == 0,
-            transport: relay_enabled.then(|| "relay-tunnel".to_owned()),
-        },
-        connections: ConnectionStatus {
-            current: current.connections.receiver_count()
-                + current.account.connections.receiver_count(),
-        },
-        core_defaults: CoreDefaultsStatus::default(),
-    };
-    let mut value = serde_json::to_value(status).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert(
-            "protocolVersion".to_owned(),
-            serde_json::json!(crate::protocol::PROTOCOL_VERSION),
-        );
-    }
-    Ok(private(value))
+    Ok(private(discovery.settings_status()))
 }
 
 async fn settings(
@@ -907,27 +1137,13 @@ async fn settings(
 ) -> Result<StatusCode, StatusCode> {
     authorize(&headers, &state.owner_token)?;
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
-    let p2p_provided = value.pointer("/switches/p2p").is_some();
-    let mut update: RemoteUpdate =
-        serde_json::from_value(value).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !p2p_provided {
-        let current_p2p = mutex_lock(&discovery.remote.current).p2p;
-        update.switches.p2p = current_p2p && update.switches.enabled && update.switches.relay;
-    }
-    validate_pairing_name(&update.name).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if (!update.switches.enabled && update.switches.relay)
-        || update.switches.relay != update.settings.is_some()
-        || (update.switches.p2p && (!update.switches.enabled || !update.switches.relay))
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    update.settings = update
-        .settings
-        .map(RelaySettings::validate)
-        .transpose()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    super::blocking(move || discovery.configure(&state.grants, Some(update))).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let update = serde_json::from_value(value).map_err(|_| StatusCode::BAD_REQUEST)?;
+    super::blocking(move || match discovery.update(&state.grants, update) {
+        Ok(()) => Ok(Ok(StatusCode::NO_CONTENT)),
+        Err(error) if error.is::<InvalidSettings>() => Ok(Err(StatusCode::BAD_REQUEST)),
+        Err(error) => Err(error),
+    })
+    .await?
 }
 
 #[derive(Clone)]
@@ -941,7 +1157,10 @@ async fn disable(
     authenticate_host(&headers, &state)?;
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
     let drain = tunnel.map(|Extension(ReplyTunnel(finished))| finished);
-    super::blocking(move || discovery.apply(&state.grants, None, None, drain)).await?;
+    super::blocking(move || {
+        discovery.apply(&state.grants, |current| Ok(Some(current.off())), drain)
+    })
+    .await?;
     Ok((StatusCode::NO_CONTENT, [(header::CONNECTION, "close")]))
 }
 

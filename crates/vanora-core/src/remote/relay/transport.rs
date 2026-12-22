@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, LazyLock, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -66,39 +66,53 @@ type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type DeviceAllowlist = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 type TunnelKey = (SocketAddr, SocketAddr);
-static TUNNELS: LazyLock<Mutex<HashMap<TunnelKey, Arc<Notify>>>> = LazyLock::new(Mutex::default);
+type Tunnels = HashMap<TunnelKey, (TunnelKind, Arc<Notify>)>;
+static TUNNELS: LazyLock<Mutex<Tunnels>> = LazyLock::new(Mutex::default);
+
+fn tunnels() -> MutexGuard<'static, Tunnels> {
+    TUNNELS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// What opened a loopback connection to the Core on a remote client's behalf.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum TunnelKind {
+    /// A paired or same-account client, through Relay.
+    Relay,
+    /// A device that is pairing through Relay and has no access yet.
+    RelayPairing,
+    /// A stream of a direct P2P connection.
+    Peer,
+}
 
 pub(crate) struct Tunnel(TunnelKey);
 
 impl Tunnel {
-    pub(crate) fn register(stream: &TcpStream) -> Result<Self> {
+    pub(crate) fn register(stream: &TcpStream, kind: TunnelKind) -> Result<Self> {
         let key = (stream.peer_addr()?, stream.local_addr()?);
-        TUNNELS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(key, Arc::default());
+        tunnels().insert(key, (kind, Arc::default()));
         Ok(Self(key))
     }
 }
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        if let Some(finished) = TUNNELS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.0)
-        {
+        if let Some((_, finished)) = tunnels().remove(&self.0) {
             finished.notify_one();
         }
     }
 }
 
 pub(crate) fn tunnel_finished(local: SocketAddr, peer: SocketAddr) -> Option<Arc<Notify>> {
-    TUNNELS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    tunnels()
         .get(&(local, peer))
-        .cloned()
+        .map(|(_, finished)| Arc::clone(finished))
+}
+
+/// Whether a client reaches the Core listening on `local` through Relay now.
+pub(crate) fn relay_carries_client(local: SocketAddr) -> bool {
+    tunnels()
+        .iter()
+        .any(|((core, _), (kind, _))| *core == local && *kind == TunnelKind::Relay)
 }
 
 use crate::runtime::storage::state::StoredRelayIdentity;
@@ -263,6 +277,12 @@ impl RelayHost {
 
     pub(crate) fn stop(&self) {
         self.task.0.abort();
+    }
+
+    /// Whether Relay holds this host's Control connection now.
+    pub(crate) fn connected(&self) -> bool {
+        // The task owns the receiver, so a stopped host has closed it.
+        !self.registrations.is_closed() && self.status.borrow().state == HostState::Ready
     }
 
     pub(super) fn control_login(&self) -> Result<(RelaySettings, HeaderValue)> {
@@ -852,7 +872,7 @@ async fn standby_tunnel(
     }
     let _ = async {
         let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(local)).await??;
-        let _tunnel = Tunnel::register(&stream)?;
+        let _tunnel = Tunnel::register(&stream, TunnelKind::Relay)?;
         bridge(stream, socket).await
     }
     .await;
@@ -1077,11 +1097,16 @@ async fn serve_control(
             active.insert(id.clone());
             let endpoint = Arc::clone(endpoint);
             let host_id = host_id.to_owned();
+            let kind = if matches!(role, Role::PairingHost) {
+                TunnelKind::RelayPairing
+            } else {
+                TunnelKind::Relay
+            };
             tunnels.spawn(async move {
                 let _ = async {
                     let socket = endpoint.connect(role, &host_id, &id).await?;
                     let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(local)).await??;
-                    let _tunnel = Tunnel::register(&stream)?;
+                    let _tunnel = Tunnel::register(&stream, kind)?;
                     bridge(stream, socket).await
                 }
                 .await;

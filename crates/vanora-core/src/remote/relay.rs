@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::remote::{REDACTED_TOKEN, RelayUpdate};
 use crate::remote::RemotePeer;
 use transport::{Route, Task, peer_listener};
 
@@ -25,7 +26,7 @@ pub use task_reports::{
     TaskReports,
 };
 pub use transport::{RelayHost, RelayHostIdentity, RelayRemoteDisabled};
-pub(crate) use transport::{Tunnel, tunnel_finished};
+pub(crate) use transport::{Tunnel, TunnelKind, relay_carries_client, tunnel_finished};
 
 const OFFICIAL_RELAY_URL: &str = "wss://relay.vanora.dev";
 
@@ -128,6 +129,25 @@ impl RelaySettings {
         Ok(url)
     }
 
+    /// The settings an update asks for. `stored` is the Relay this Core used
+    /// last: an update that names the same custom Relay without a new token
+    /// keeps its token, since a client only ever sees it redacted.
+    pub(crate) fn from_update(update: RelayUpdate, stored: Option<&Self>) -> Result<Self> {
+        let url = service_url(&update.url)?;
+        let stored = || {
+            stored
+                .filter(|relay| relay.token.is_some() && relay.url == url.as_str())
+                .cloned()
+                .context("no access token is stored for this Relay")
+        };
+        match update.token {
+            Some(token) if token != REDACTED_TOKEN => Self::new(url.as_str(), token),
+            Some(_) => stored(),
+            None if url == service_url(OFFICIAL_RELAY_URL)? => Self::official(),
+            None => stored(),
+        }
+    }
+
     /// Recheck values from the owner API before using their credentials.
     pub fn validate(mut self) -> Result<Self> {
         if let Some(token) = self.token {
@@ -135,6 +155,15 @@ impl RelaySettings {
         }
         self.url = self.checked_url()?.to_string();
         Ok(self)
+    }
+}
+
+impl From<&RelaySettings> for RelayUpdate {
+    fn from(settings: &RelaySettings) -> Self {
+        Self {
+            url: settings.url.clone(),
+            token: settings.token.clone(),
+        }
     }
 }
 

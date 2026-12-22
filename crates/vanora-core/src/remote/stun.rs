@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::net::{UdpSocket, lookup_host};
 use tokio::time::timeout;
@@ -60,11 +60,69 @@ fn mapped(frame: &[u8], request: &[u8; 20]) -> Option<SocketAddr> {
     None
 }
 
-pub(crate) async fn discover(v6: bool) -> Result<(std::net::UdpSocket, SocketAddr)> {
+/// Whether a peer may offer `addr` as a UDP candidate. Tests exchange
+/// loopback candidates.
+pub(crate) fn candidate(addr: SocketAddr) -> bool {
+    public(addr) || cfg!(test) && addr.ip().is_loopback()
+}
+
+/// The most STUN servers a user can set: they share one discovery deadline.
+pub(crate) const MAX_SERVERS: usize = 4;
+/// How long discovery may take for one address family, over all servers.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Check a user's `host:port` STUN servers and drop repeated ones.
+pub(crate) fn parse_servers(servers: &[String]) -> Result<Vec<String>> {
+    let mut parsed = Vec::new();
+    for server in servers {
+        let server = server.trim();
+        let (host, port) = server
+            .rsplit_once(':')
+            .context("a STUN server needs a port")?;
+        ensure!(
+            port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0),
+            "invalid STUN server port"
+        );
+        // An IPv6 address keeps its brackets, so its colons cannot be read
+        // as the port separator.
+        url::Host::parse(host).context("invalid STUN server host")?;
+        let server = server.to_ascii_lowercase();
+        if !parsed.contains(&server) {
+            parsed.push(server);
+        }
+    }
+    ensure!(
+        parsed.len() <= MAX_SERVERS,
+        "at most {MAX_SERVERS} STUN servers can be set"
+    );
+    Ok(parsed)
+}
+
+/// Learn this computer's public address of one family from the first server
+/// that answers, and return the socket it belongs to.
+pub(crate) async fn discover(
+    servers: &[String],
+    v6: bool,
+) -> Result<(std::net::UdpSocket, SocketAddr)> {
     let socket = UdpSocket::bind(if v6 { "[::]:0" } else { "0.0.0.0:0" }).await?;
-    let server = lookup_host(crate::protocol::remote::DEFAULT_STUN_SERVER)
+    // Every server gets its share of the deadline, name lookup included, so
+    // one that never answers cannot use up the time of those after it.
+    let share = DISCOVERY_TIMEOUT / servers.len().max(1) as u32;
+    for server in servers {
+        if let Ok(Ok(address)) = timeout(share, query(&socket, server, v6)).await {
+            return Ok((socket.into_std()?, address));
+        }
+    }
+    bail!("STUN unavailable")
+}
+
+async fn query(socket: &UdpSocket, server: &str, v6: bool) -> Result<SocketAddr> {
+    // The user may run a STUN server on a private network. Only the address
+    // it reports has to be public.
+    let server = lookup_host(server)
         .await?
-        .find(|a| a.is_ipv6() == v6 && public(*a))
+        .find(|a| a.is_ipv6() == v6 && !a.ip().is_unspecified() && !a.ip().is_multicast())
         .context("STUN address unavailable")?;
     let mut request = [0; 20];
     request[1] = 1;
@@ -80,12 +138,12 @@ pub(crate) async fn discover(v6: bool) -> Result<(std::net::UdpSocket, SocketAdd
             && from == server
             && let Some(addr) = mapped(&reply[..n], &request)
             && addr.is_ipv6() == v6
-            && public(addr)
+            && candidate(addr)
         {
-            return Ok((socket.into_std()?, addr));
+            return Ok(addr);
         }
     }
-    bail!("STUN unavailable")
+    bail!("STUN server did not answer")
 }
 
 #[cfg(test)]

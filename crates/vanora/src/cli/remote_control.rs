@@ -307,7 +307,7 @@ async fn restore_if_enabled(tool_dir: Option<PathBuf>) -> Result<()> {
         return Ok(());
     }
     let name = pairing_name(options.hostname, &endpoint.url)?;
-    if let Err(error) = client.set_remote_switches(switches, name, relay).await {
+    if let Err(error) = client.enable_remote(name, relay.as_ref()).await {
         if client.legacy_remote_settings(&error).await {
             anyhow::bail!("Open /remote to restart the outdated local Core and restore Remote.");
         }
@@ -396,7 +396,7 @@ async fn configure_remote(
     mut args: StartArgs,
     restart: Restart,
 ) -> Result<()> {
-    let (endpoint, client, name, settings) = if switches.enabled {
+    let (endpoint, client, enable) = if switches.enabled {
         let options = RemoteOptions::load()?;
         let settings = switches
             .relay
@@ -428,14 +428,14 @@ async fn configure_remote(
             let (endpoint, _, client) = pairing_admin(path)?;
             let name = pairing_name(options.hostname, &endpoint.url)?;
             return client
-                .set_remote_switches(switches, name, settings)
+                .enable_remote(name, settings.as_ref())
                 .await
                 .context("update Remote access on the local Core");
         }
         ensure_managed_core(path, &args, &options).await?;
         let (endpoint, _, client) = pairing_admin(path)?;
         let name = pairing_name(options.hostname, &endpoint.url)?;
-        (endpoint, client, name, settings)
+        (endpoint, client, Some((name, settings)))
     } else {
         let Some(endpoint) = live_daemon_endpoint(path)? else {
             return switches.save();
@@ -445,14 +445,14 @@ async fn configure_remote(
             eprintln!("The unmanaged Core is still running. Use `vanora daemon stop` to exit.");
             return Ok(());
         };
-        let name = default_pair_name(host_ip(&Url::parse(&endpoint.url)?)?);
         let client = managed_client(&endpoint, &certificate)?;
-        (endpoint, client, name, None)
+        (endpoint, client, None)
     };
-    let Err(error) = client
-        .set_remote_switches(switches, name.clone(), settings.clone())
-        .await
-    else {
+    let change = async |client: &RemoteServerClient| match &enable {
+        Some((name, settings)) => client.enable_remote(name.clone(), settings.as_ref()).await,
+        None => client.disable_remote().await,
+    };
+    let Err(error) = change(&client).await else {
         return Ok(());
     };
     if !client.legacy_remote_settings(&error).await {
@@ -473,8 +473,7 @@ async fn configure_remote(
         .context("restart the local Core")?;
     // The replacement has a new owner credential. Only retry this update once.
     let (_, _, client) = pairing_admin(path)?;
-    client
-        .set_remote_switches(switches, name, settings)
+    change(&client)
         .await
         .context("update Remote access after restarting the local Core")
 }

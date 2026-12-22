@@ -59,23 +59,94 @@ pub struct RemoteSwitches {
     pub p2p: bool,
 }
 
-/// STUN configuration and the source of the effective value.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// What a Relay token reads as in a status response. Sent back in an update it
+/// means the stored token, never a token of this value.
+pub const REDACTED_TOKEN: &str = "<redacted>";
+
+/// A change to the Remote settings, sent to [`REMOTE_SETTINGS_PATH`].
+///
+/// Core merges it into the current settings: an absent field keeps its value.
+/// `settings` and `stun` also accept `null`, which the outer `Option` tells
+/// apart from an absent field. Clients that always send every field they know
+/// need no change.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct StunStatus {
-    pub configured: bool,
-    pub servers: Vec<String>,
-    pub source: String,
+pub struct RemoteSettingsUpdate {
+    pub switches: RemoteSwitchesUpdate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The Relay to use; `null` for none.
+    #[serde(
+        deserialize_with = "null_or_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub settings: Option<Option<RelayUpdate>>,
+    /// The STUN servers to use; `null` or an empty list for the Core default.
+    #[serde(
+        deserialize_with = "null_or_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stun: Option<Option<StunUpdate>>,
 }
 
-impl Default for StunStatus {
-    fn default() -> Self {
-        Self {
-            configured: true,
-            servers: vec![DEFAULT_STUN_SERVER.to_owned()],
-            source: "core-default".to_owned(),
-        }
+fn null_or_value<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
+}
+
+/// The switches an update changes.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RemoteSwitchesUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p2p: Option<bool>,
+}
+
+/// A Relay in a settings update.
+///
+/// Without a token, or with [`REDACTED_TOKEN`], a custom Relay at its current
+/// URL keeps the stored token. The official Relay without a token uses the
+/// Vanora account.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RelayUpdate {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for RelayUpdate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RelayUpdate")
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| REDACTED_TOKEN))
+            .finish()
     }
+}
+
+/// The STUN servers in a settings update, as `host:port`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct StunUpdate {
+    pub servers: Vec<String>,
+}
+
+/// The STUN servers the next P2P negotiation uses and where they come from.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StunStatus {
+    /// Whether the user set the servers.
+    pub configured: bool,
+    pub servers: Vec<String>,
+    /// `core-default` or `user`.
+    pub source: String,
 }
 
 /// Relay control state returned by the Remote settings endpoint.
@@ -88,6 +159,9 @@ pub struct RelayStatus {
     pub token_configured: bool,
     pub token: Option<String>,
     pub redacted: bool,
+    /// `off`, `connecting`, `connected` or `restoring`. An older Core does not
+    /// report it.
+    pub state: Option<String>,
 }
 
 impl Default for RelayStatus {
@@ -99,6 +173,7 @@ impl Default for RelayStatus {
             token_configured: false,
             token: None,
             redacted: true,
+            state: None,
         }
     }
 }
@@ -107,10 +182,17 @@ impl Default for RelayStatus {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct P2pStatus {
+    /// The P2P switch.
     pub enabled: bool,
-    pub active: bool,
+    /// Whether a controller of the same account could negotiate now.
     pub available: bool,
+    /// Negotiations in progress.
+    pub negotiating: usize,
+    /// Whether at least one direct connection is established.
+    pub active: bool,
+    /// Established direct connections.
     pub connections: usize,
+    /// Why P2P is not available.
     pub reason: Option<String>,
 }
 
@@ -119,11 +201,16 @@ pub struct P2pStatus {
 #[serde(default, rename_all = "camelCase")]
 pub struct FallbackStatus {
     pub available: bool,
+    /// Whether a Relay tunnel carries a client while no direct path exists.
     pub active: bool,
     pub transport: Option<String>,
+    /// Why the last negotiation failed, until one succeeds or the P2P, STUN
+    /// or Relay settings change.
+    pub reason: Option<String>,
 }
 
-/// Number of currently admitted Remote connections.
+/// Remote connections that are carrying an admitted request or stream now,
+/// whichever path they took.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ConnectionStatus {
@@ -153,10 +240,12 @@ impl Default for CoreDefaultsStatus {
 ///
 /// Every newly added field has a default. A client can therefore decode a
 /// response from an older Core, and an older client can ignore fields added by
-/// a newer Core without rejecting the complete response.
+/// a newer Core without rejecting the complete response. A state an older Core
+/// does not report stays `None`: it is unknown, not off.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RemoteSettingsStatus {
+    /// What the user asked for, whether or not it works now.
     pub switches: RemoteSwitches,
     pub name: String,
     pub relay_url: Option<String>,
@@ -165,10 +254,10 @@ pub struct RemoteSettingsStatus {
     pub revision: u64,
     pub restoring: bool,
     pub state: String,
-    pub stun: StunStatus,
-    pub p2p: P2pStatus,
-    pub fallback: FallbackStatus,
-    pub connections: ConnectionStatus,
+    pub stun: Option<StunStatus>,
+    pub p2p: Option<P2pStatus>,
+    pub fallback: Option<FallbackStatus>,
+    pub connections: Option<ConnectionStatus>,
     pub core_defaults: CoreDefaultsStatus,
 }
 
@@ -183,10 +272,10 @@ impl Default for RemoteSettingsStatus {
             revision: 0,
             restoring: false,
             state: "disabled".to_owned(),
-            stun: StunStatus::default(),
-            p2p: P2pStatus::default(),
-            fallback: FallbackStatus::default(),
-            connections: ConnectionStatus::default(),
+            stun: None,
+            p2p: None,
+            fallback: None,
+            connections: None,
             core_defaults: CoreDefaultsStatus::default(),
         }
     }
@@ -210,8 +299,39 @@ mod tests {
         assert!(status.switches.enabled);
         assert!(status.switches.relay);
         assert!(!status.switches.p2p);
-        assert_eq!(status.stun.servers, [DEFAULT_STUN_SERVER]);
-        assert_eq!(status.p2p.connections, 0);
-        assert_eq!(status.core_defaults.source, "core");
+        // Nothing a Core left out may read as a known state.
+        assert_eq!(status.stun, None);
+        assert_eq!(status.p2p, None);
+        assert_eq!(status.fallback, None);
+        assert_eq!(status.connections, None);
+        assert_eq!(status.relay.state, None);
+        assert_eq!(status.core_defaults.stun, [DEFAULT_STUN_SERVER]);
+    }
+
+    #[test]
+    fn an_update_tells_an_absent_field_from_null() {
+        let decode = |value| serde_json::from_value::<RemoteSettingsUpdate>(value).unwrap();
+        assert_eq!(decode(json!({})), RemoteSettingsUpdate::default());
+        let cleared = decode(json!({"settings": null, "stun": null, "later": 1}));
+        assert_eq!(cleared.settings, Some(None));
+        assert_eq!(cleared.stun, Some(None));
+
+        // An absent field must stay absent on the wire, where `null` would
+        // clear it.
+        let p2p_only = RemoteSettingsUpdate {
+            switches: RemoteSwitchesUpdate {
+                p2p: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&p2p_only).unwrap(),
+            json!({"switches": {"p2p": true}})
+        );
+        assert_eq!(
+            serde_json::to_value(&cleared).unwrap(),
+            json!({"switches": {}, "settings": null, "stun": null})
+        );
     }
 }

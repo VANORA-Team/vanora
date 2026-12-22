@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::remote::RemoteSettingsStatus;
+use crate::protocol::remote::{RemoteSettingsStatus, RemoteSettingsUpdate, RemoteSwitchesUpdate};
 
 use super::{
     RemotePeer, RemoteServerHttpError, http_client_builder, read_json_with_limit,
@@ -68,23 +68,38 @@ impl RemoteSwitches {
         Ok(RemoteProfile::at(directory)?.unwrap_or_default().switches)
     }
 
+    /// Change the saved switches while no Core runs that could apply them. The
+    /// rest of the saved Remote configuration stays.
     pub fn save(self) -> Result<()> {
+        self.save_at(&config_dir()?)
+    }
+
+    pub(crate) fn save_at(self, directory: &Path) -> Result<()> {
         RemoteProfile {
             switches: self,
-            ..Default::default()
+            ..RemoteProfile::saved(directory)
         }
-        .save_at(&config_dir()?)
+        .save_at(directory)
     }
 }
 
+/// The Remote configuration saved in `remote-switches.json`.
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct RemoteProfile {
     #[serde(flatten)]
     pub switches: RemoteSwitches,
     pub name: Option<String>,
+    /// The Relay used last. It stays while Relay is off.
     pub relay_url: Option<String>,
+    /// Whether that Relay uses an access token, which is never saved here.
     #[serde(default)]
     pub static_token: bool,
+    /// The user's STUN servers; absent for the Core default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stun_servers: Option<Vec<String>>,
+    /// Fields another version of Vanora saved.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RemoteProfile {
@@ -96,11 +111,23 @@ impl RemoteProfile {
         }
     }
 
+    /// What is saved now, to change some of it and save it again. A file that
+    /// cannot be read is replaced.
+    pub(crate) fn saved(directory: &Path) -> Self {
+        Self::at(directory).ok().flatten().unwrap_or_default()
+    }
+
     pub(crate) fn relay_settings(&self) -> Result<RelaySettings> {
         ensure!(
             self.switches.enabled && self.switches.relay,
             "Relay is off on this computer"
         );
+        self.last_relay()
+    }
+
+    /// The Relay used last, whether or not Relay is on now. The token of a
+    /// custom Relay comes from the environment.
+    pub(crate) fn last_relay(&self) -> Result<RelaySettings> {
         let settings = RelaySettings::from_configured_url(self.relay_url.as_deref())?;
         ensure!(
             settings.uses_vanora_account() != self.static_token,
@@ -117,13 +144,6 @@ impl RemoteProfile {
         staged.persist(directory.join("remote-switches.json"))?;
         Ok(())
     }
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct RemoteUpdate {
-    pub switches: RemoteSwitches,
-    pub name: String,
-    pub settings: Option<RelaySettings>,
 }
 
 pub(crate) fn resolve() -> Pin<Box<dyn Future<Output = Result<String>> + Send>> {
@@ -255,23 +275,33 @@ impl RemotePeer {
             .is_err_and(|error| not_found(&error))
     }
 
-    pub async fn set_remote_switches(
-        &self,
-        switches: RemoteSwitches,
-        name: String,
-        settings: Option<RelaySettings>,
-    ) -> Result<()> {
+    /// Change the Core's Remote settings. Fields the update leaves out keep
+    /// their values; see [`RemoteSettingsUpdate`].
+    pub async fn update_remote_settings(&self, update: &RemoteSettingsUpdate) -> Result<()> {
         let url = self.endpoint(&["v2", "remote", "settings"])?;
-        self.send_request(self.http.put(url).json(&RemoteUpdate {
-            switches,
-            name,
-            settings,
-        }))
-        .await
-        .context("change Remote settings")?;
+        self.send_request(self.http.put(url).json(update))
+            .await
+            .context("change Remote settings")?;
         Ok(())
     }
 
+    /// Turn Remote on under `name`, with `relay` as its Relay if any. The P2P
+    /// and STUN settings are left out, so they stay as another client set them.
+    pub async fn enable_remote(&self, name: String, relay: Option<&RelaySettings>) -> Result<()> {
+        self.update_remote_settings(&RemoteSettingsUpdate {
+            switches: RemoteSwitchesUpdate {
+                enabled: Some(true),
+                relay: Some(relay.is_some()),
+                p2p: None,
+            },
+            name: Some(name),
+            settings: Some(relay.map(Into::into)),
+            stun: None,
+        })
+        .await
+    }
+
+    /// Turn Remote off. The Core keeps its name, Relay and STUN servers.
     pub async fn disable_remote(&self) -> Result<()> {
         let url = self.endpoint(&["v2", "remote", "disable"])?;
         self.send_request(self.http.post(url)).await?;

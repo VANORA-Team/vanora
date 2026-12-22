@@ -56,7 +56,7 @@ mod lan;
 pub use lan::validate_pairing_name;
 mod lan_discovery;
 pub mod options;
-pub mod p2p;
+pub(crate) mod p2p;
 mod paired_hosts;
 mod pairing_qr;
 mod provider_auth;

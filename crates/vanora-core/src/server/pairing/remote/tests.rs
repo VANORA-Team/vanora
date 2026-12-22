@@ -15,6 +15,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+mod direct_path;
+mod settings;
+
 const KEY: [u8; 32] = [9; 32];
 const CLIENT: [u8; 32] = [7; 32];
 const LOGIN: RelayAccountToken = || Box::pin(async { Ok("fixture-alice".to_owned()) });
@@ -98,12 +101,15 @@ impl Drop for Core {
 
 impl Core {
     async fn start() -> Result<Self> {
+        Self::start_with(|_| {}).await
+    }
+
+    async fn start_with(configure: impl FnOnce(&mut crate::runtime::RunConfig)) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let database = dir.path().join("grants.sqlite");
-        let sessions = SessionManager::new(
-            SessionStore::project(dir.path()),
-            test_config(dir.path(), "gpt-4o-mini", ThinkingSelection::Unspecified),
-        );
+        let mut config = test_config(dir.path(), "gpt-4o-mini", ThinkingSelection::Unspecified);
+        configure(&mut config);
+        let sessions = SessionManager::new(SessionStore::project(dir.path()), config);
         let mut state = lan_state_for_test(sessions, &database)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let keys =
@@ -166,39 +172,38 @@ impl Core {
     }
 
     fn enable(&self, settings: Option<RelaySettings>) -> Result<()> {
-        self.discovery().configure(
-            &self.state.grants,
-            Some(RemoteUpdate {
+        self.configure(settings, false)
+    }
+
+    fn enable_p2p(&self, settings: RelaySettings) -> Result<()> {
+        self.configure(Some(settings), true)
+    }
+
+    /// Apply a configuration directly, since the settings API accepts an
+    /// account Relay only at the official address.
+    fn configure(&self, relay: Option<RelaySettings>, p2p: bool) -> Result<()> {
+        let configure = |current: &Current| {
+            Ok(Some(Configuration {
                 switches: RemoteSwitches {
                     enabled: true,
-                    relay: settings.is_some(),
-                    p2p: false,
+                    relay: relay.is_some(),
+                    p2p,
                 },
                 name: "office".into(),
-                settings,
-            }),
-        )?;
+                relay,
+                stun: current.stun.clone(),
+            }))
+        };
+        self.discovery()
+            .apply(&self.state.grants, configure, None)?;
         self.discovery()
             .refresh_account(Some("alice".into()), Some(KEY));
         Ok(())
     }
 
-    fn enable_p2p(&self, settings: RelaySettings) -> Result<()> {
-        self.discovery().configure(
-            &self.state.grants,
-            Some(RemoteUpdate {
-                switches: RemoteSwitches {
-                    enabled: true,
-                    relay: true,
-                    p2p: true,
-                },
-                name: "office".into(),
-                settings: Some(settings),
-            }),
-        )?;
-        self.discovery()
-            .refresh_account(Some("alice".into()), Some(KEY));
-        Ok(())
+    /// The client a local frontend manages this Core with.
+    fn local(&self) -> Result<RemoteServerClient> {
+        self.direct(&self.state.owner_token)
     }
 }
 
@@ -277,16 +282,17 @@ async fn offline_account_tls_owner_logout_and_remote_disable_keep_manual_access_
     assert!(matches!(account.access().await?, RemoteAccess::Owner));
     assert!(
         account
-            .set_remote_switches(RemoteSwitches::default(), "office".into(), None)
+            .update_remote_settings(&RemoteSettingsUpdate::default())
             .await
             .is_err()
     );
-    let access = SocketAccess(
-        mutex_lock(&core.discovery().remote.current)
+    let access = SocketAccess {
+        revoked: mutex_lock(&core.discovery().remote.current)
             .account
             .connections
             .subscribe(),
-    );
+        _admitted: None,
+    };
     core.discovery().refresh_account(None, None);
     timeout(Duration::from_secs(1), revoked(Some(Extension(access)))).await?;
     assert!(account.access().await.is_err());
@@ -405,81 +411,6 @@ async fn peer_signaling_requires_current_account_and_rejects_private_candidates(
     assert_eq!(signed().send().await?.status(), StatusCode::FORBIDDEN);
     discovery.refresh_account(None, None);
     assert_eq!(signed().send().await?.status(), StatusCode::UNAUTHORIZED);
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires public STUN and a network supporting NAT hairpinning or public IPv6"]
-async fn peer_quic_forwards_pinned_core_tls_and_closes_on_logout() -> Result<()> {
-    let core = Core::start().await?;
-    let discovery = core.discovery();
-    core.enable_p2p(RelaySettings::official()?)?;
-    let revision = mutex_lock(&discovery.remote.current).revision;
-    discovery.finish_restore(revision);
-    let info = devices::device_info(&core.direct("probe")?).await?;
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .add_root_certificate(reqwest::Certificate::from_pem(info.certificate.as_bytes())?)
-        .build()?;
-    let url = format!("https://{}/v2/remote", discovery.address);
-    let request = ChallengeRequest::new(&CLIENT)?;
-    let challenge = http
-        .post(format!("{url}/challenge"))
-        .json(&request)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let answer = Authentication::answer(
-        &request,
-        challenge,
-        &info.host_id,
-        &info.certificate,
-        &KEY,
-        &CLIENT,
-    )?;
-    let token: Session = http
-        .post(format!("{url}/authenticate"))
-        .json(&answer)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let phone = crate::remote::p2p::Prepared::discover()
-        .await
-        .context("controller STUN")?;
-    let initial = core.direct(&token.bearer_token)?;
-    let id = initial.create_session().await?;
-    let (_writer, mut original) = initial.connect_session(&id).await?.into_parts();
-    let before = ready_cursor(&mut original).await?;
-    let response = http
-        .post(format!("{url}/peer"))
-        .bearer_auth(token.bearer_token)
-        .json(&phone.description())
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let channel = phone.connect(response).await.context("UDP path")?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("https://{}", listener.local_addr()?);
-    let forwarding = tokio::spawn(crate::remote::p2p::forward(channel, listener));
-    let peer =
-        RemoteServerClient::with_core_pairing_certificate(&endpoint, "probe", &info.certificate)?;
-    let owner =
-        devices::authenticate(&peer, &info.host_id, &info.certificate, &KEY, &CLIENT).await?;
-    assert!(owner.access().await?.is_owner());
-    let (_new_writer, mut migrated) = owner
-        .connect_session_after(&id, Some(before))
-        .await?
-        .into_parts();
-    assert!(ready_cursor(&mut migrated).await? >= before);
-    discovery.refresh_account(None, None);
-    timeout(Duration::from_secs(4), forwarding).await???;
-    assert!(owner.access().await.is_err());
     Ok(())
 }
 
@@ -662,7 +593,10 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
         body["stun"]["servers"][0],
         crate::protocol::remote::DEFAULT_STUN_SERVER
     );
-    assert_eq!(body["protocolVersion"], crate::protocol::PROTOCOL_VERSION);
+    assert_eq!(body["stun"]["configured"], false);
+    assert_eq!(body["stun"]["source"], "core-default");
+    assert_eq!(body["relay"]["state"], "off");
+    assert_eq!(body.get("protocolVersion"), None);
 
     // Enabling LAN-only Remote updates the revision and host name.
     let response = put(serde_json::json!({
@@ -709,7 +643,9 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
     assert_eq!(body["relay"]["tokenConfigured"], true);
     assert_eq!(body["relay"]["token"], "<redacted>");
     assert_eq!(body["relay"]["redacted"], true);
+    assert_eq!(body["relay"]["state"], "connecting");
     assert!(!body.to_string().contains(token));
+    assert_eq!(body["p2p"]["reason"], "relay-account-required");
     assert_eq!(body["revision"], 3);
     assert_eq!(body["restoring"], false);
     assert_eq!(body["state"], "enabled");
@@ -735,10 +671,23 @@ async fn remote_settings_status_reports_switches_relay_redaction_and_revision() 
     assert_eq!(body["revision"], 4);
     assert_eq!(body["restoring"], true);
     assert_eq!(body["state"], "restoring");
+    assert_eq!(body["relay"]["state"], "restoring");
+    // The update did not mention P2P, so it stays on, but no controller can
+    // negotiate before the Relay is back.
+    assert_eq!(body["switches"]["p2p"], true);
+    assert_eq!(body["p2p"]["available"], false);
+    assert_eq!(body["p2p"]["reason"], "relay-restoring");
     core.discovery().finish_restore(4);
     let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
     assert_eq!(body["restoring"], false);
     assert_eq!(body["state"], "enabled");
+    assert_eq!(body["relay"]["state"], "connecting");
+    // Turning Remote off above forgot the account until it is read again.
+    assert_eq!(body["p2p"]["reason"], "account-signed-out");
+    core.discovery()
+        .refresh_account(Some("alice".into()), Some(KEY));
+    let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(body["p2p"]["available"], true);
 
     // Existing disable behavior is preserved.
     let response = http
