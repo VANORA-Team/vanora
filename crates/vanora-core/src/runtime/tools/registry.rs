@@ -458,7 +458,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "Call planner when planning input would help, such as comparing approaches or proposing dependencies and role assignments. Include available roles when asking for assignments. ",
                 "Context can be fresh or forked. Explorer and planner read in place by default. Writable built-in roles default to isolated Git worktrees. Direct isolation works in the specified directory. ",
                 "Worktree results include the branch and diff for the parent. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
-                "Background runs return a taskId. task_get reads progress and results, send_message delivers input and task_stop requests cancellation. Resume continues a saved run from its conversation and worktree.",
+                "A launch returns a taskId once registered, while the children continue running. task_get reads progress and results, send_message delivers input and task_stop requests cancellation. Resume continues a saved run from its conversation and worktree.",
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
@@ -474,8 +474,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "context":{"type":"string","enum":["fresh","fork"],"description":"fresh starts with the assignment. fork also includes the available parent conversation."},
                     "schema":{"type":"object"},
                     "agentScope":{"type":"string","enum":["user","project","both"]},
-                    "model":{"type":"string","minLength":1,"description":"Optional configured model selector for a new launch. A resumed run keeps its saved model."},
-                    "background":{"type":"boolean","description":"true returns a task ID while the run continues (default). false waits for the result."}
+                    "model":{"type":"string","minLength":1,"description":"Optional configured model selector for a new launch. A resumed run keeps its saved model."}
                 },
                 "oneOf":[
                     {"required":["agent","task"],"not":{"anyOf":[{"required":["resume"]},{"required":["tasks"]},{"required":["chain"]}]}},

@@ -8,8 +8,8 @@ definitions, and both override built-in roles (`default`, `worker`, `explorer`,
 Model-facing tools:
 
 - `agent`: start a single task, parallel `tasks` array, ordered `chain`, or
-  `resume` an existing task ID (with optional follow-up `task`). Runs in the
-  background by default.
+  `resume` an existing task ID (with optional follow-up `task`). Returns the
+  task ID once registered so the parent can continue while the children run.
 - `task_list`, `task_get`, `task_stop`, `send_message`: inspect, stop, and
   message tasks.
 - `list_agents`: list available roles.
@@ -87,10 +87,11 @@ For a standalone text plan, pass this input to `agent`.
 ```json
 {
   "agent": "planner",
-  "task": "Plan the settings migration, including verification and rollback.",
-  "background": false
+  "task": "Plan the settings migration, including verification and rollback."
 }
 ```
+
+Read the plan with `task_get` using the returned task ID.
 
 One session can coordinate several children without a shared board. Each
 assignment can carry the same interface requirements and its own `owns`
@@ -160,9 +161,8 @@ session reclamation.
 ## Background tasks and persistence
 
 Up to 8 background invocations and 8 child agents can run concurrently per
-session (exceeding the cap fails before creating a worktree). Both background
-and foreground (`background: false`) runs persist atomically under
-`<workspace>/.vanora/subagents/`:
+session (exceeding the cap fails before creating a worktree). Subagent runs
+persist atomically under `<workspace>/.vanora/subagents/`:
 
 - `tasks.json`: up to 64 records (oldest terminal records and their companion
   files are pruned first; summaries/results capped at 4,000 characters).
@@ -170,9 +170,9 @@ and foreground (`background: false`) runs persist atomically under
 - `history/<task_id>.jsonl`: owner-readable append log (rewritten from the
   bounded in-memory history once past 4 MB and on completion).
 
-`agent` returns a background task ID once it is registered. The child starts
-after the initial save, so an abrupt exit before that save can lose queued
-work. If a resume reports that the task store is busy, retry the same resume.
+The child starts after the initial save, so an abrupt exit before that save
+can lose queued work. If a resume reports that the task store is busy, retry
+the same resume.
 
 In memory, each agent keeps up to 400 history entries (~768 KB): messages/replies
 capped at 16,000 chars, tool results at 12,000 chars (head + tail), and tool

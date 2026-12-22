@@ -30,6 +30,7 @@ pub struct InteractionClient {
     subagent_step: Option<crate::runtime::subagent_runtime::StepProgress>,
     tool_call_id: Option<Arc<str>>,
     background: bool,
+    background_author: Option<crate::protocol::MessageAuthor>,
     submission_ref: Option<Arc<str>>,
     multi_user: Option<Arc<crate::runtime::multi_user::MultiUserContext>>,
     redactor: Option<Arc<crate::runtime::privacy::SecretRedactor>>,
@@ -168,6 +169,7 @@ impl InteractionClient {
                 subagent_step: None,
                 tool_call_id: None,
                 background: false,
+                background_author: None,
                 submission_ref: None,
                 multi_user: None,
                 redactor: None,
@@ -251,6 +253,13 @@ impl InteractionClient {
     /// foreground turn completion does not discard its pending approvals.
     pub fn for_background(&self) -> Self {
         let mut client = self.blocking_only();
+        if !self.background {
+            // The initiating turn may end before a child requests approval.
+            client.background_author = self
+                .multi_user
+                .as_ref()
+                .and_then(|ctx| ctx.active_trigger_author());
+        }
         client.background = true;
         client
     }
@@ -329,10 +338,13 @@ impl InteractionClient {
         {
             *owner_only = true;
             if requested_by.is_none() {
-                *requested_by = self
-                    .multi_user
-                    .as_ref()
-                    .and_then(|ctx| ctx.active_trigger_author());
+                *requested_by = if self.background {
+                    self.background_author.clone()
+                } else {
+                    self.multi_user
+                        .as_ref()
+                        .and_then(|ctx| ctx.active_trigger_author())
+                };
             }
             if let Some(redactor) = &self.redactor {
                 let original = scoped.then(|| input.clone());

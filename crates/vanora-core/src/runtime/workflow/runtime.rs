@@ -970,11 +970,21 @@ async fn start_with_seed(
     definitions.retain(|tool| WORKFLOW_TOOLS.contains(&tool.name.as_str()));
     let manifest = definitions
         .into_iter()
-        .map(|tool| WorkflowToolManifestEntry {
-            js_name: to_codemode_identifier(&tool.name),
-            name: tool.name,
-            description: tool.description,
-            input_schema: tool.input_schema,
+        .map(|mut tool| {
+            if tool.name == "agent" {
+                // A workflow can use a child result to compute a later step.
+                tool.input_schema["properties"]["background"] = serde_json::json!({
+                    "type": "boolean",
+                    "description": "true returns a launch receipt. false waits for the result, as the agent helper does by default."
+                });
+                tool.description.push_str(" In a workflow, use `await agent(input)` to wait for the result.");
+            }
+            WorkflowToolManifestEntry {
+                js_name: to_codemode_identifier(&tool.name),
+                name: tool.name,
+                description: tool.description,
+                input_schema: tool.input_schema,
+            }
         })
         .collect::<Vec<_>>();
 

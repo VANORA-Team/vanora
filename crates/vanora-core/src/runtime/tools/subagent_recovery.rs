@@ -150,7 +150,7 @@ impl SubagentRecovery<'_> {
         let call = ToolCall {
             id: format!("recover-{reference}"),
             name: "agent".to_owned(),
-            input: json!({"resume":reference,"background":true,"agentScope":input["agentScope"].as_str().unwrap_or("user")}),
+            input: json!({"resume":reference,"agentScope":input["agentScope"].as_str().unwrap_or("user")}),
             arguments_error: None,
         };
         // Apply the current wrapper policy even if the original delegation was direct.

@@ -783,14 +783,6 @@ mod session_initialization_tests {
                     json!({"path":"note.txt","offset":"2","limit":1}),
                 ),
                 call_tool(
-                    "delegate",
-                    "tool_call",
-                    json!({"name":"agent","arguments":{
-                        "agent":"explorer","task":"Report","background":"false","isolation":"direct"
-                    }}),
-                ),
-                completion(json!({"content":"child result"})),
-                call_tool(
                     "legacy_workflow",
                     "tool_call",
                     json!({"name":"workflow","arguments":{"code":"return 'legacy workflow';","yield_time_ms":120000}}),
@@ -835,20 +827,16 @@ mod session_initialization_tests {
                 .1
                 .contains("1 entries limit reached")
         );
-        assert!(!results["delegate"].0, "{}", results["delegate"].1);
         assert!(
             !results["legacy_workflow"].0,
             "{}",
             results["legacy_workflow"].1
         );
         assert!(results["legacy_workflow"].1.contains("legacy workflow"));
-        let runs = session.subagent_runs();
-        assert_eq!(
-            runs.len(),
-            1,
+        assert!(
+            session.subagent_runs().is_empty(),
             "invalid assignments must not launch children"
         );
-        assert_eq!(runs[0].steps[0].output.as_deref(), Some("child result"));
         Ok(())
     }
 
@@ -3930,16 +3918,22 @@ mod session_initialization_tests {
         let reply = json!({"id":"child","object":"chat.completion.chunk","model":"gpt-4o-mini",
             "choices":[{"index":0,"delta":{"content":"result"},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":80,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":60}}});
-        config.request_options.http_transport = Some(MockTransport::with_responses(vec![
-            call_tool("search", "tool_search", json!({"query":"agent"})),
-            call_tool(
-                "delegate",
-                "tool_call",
-                json!({"name":"agent","arguments":{"agent":"explorer", "task":"report", "isolation":"direct", "background":false}}),
-            ),
-            MockResponse::new(200, format!("data: {reply}\n\ndata: [DONE]\n\n")),
-            completion(json!({"content":"done"})),
-        ]));
+        config.request_options.http_transport = Some(MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            match last["content"].as_str() {
+                Some("delegate") => call_tool("search", "tool_search", json!({"query":"agent"})),
+                Some("report") => {
+                    MockResponse::new(200, format!("data: {reply}\n\ndata: [DONE]\n\n"))
+                }
+                _ if last["tool_call_id"] == "search" => call_tool(
+                    "delegate",
+                    "tool_call",
+                    json!({"name":"agent","arguments":{"agent":"explorer", "task":"report", "isolation":"direct"}}),
+                ),
+                _ => completion(json!({"content":"done"})),
+            }
+        }));
         let mut session = AgentSession::create(config.clone(), store.clone())?;
         let id = session.session_id().unwrap();
         session
@@ -3954,6 +3948,11 @@ mod session_initialization_tests {
             })
             .await?;
         let task = session.subagent_runs().pop().expect("delegated run");
+        let task = session
+            .background_subagents
+            .wait(&task.task_id, &CancellationToken::new(), None)
+            .await?
+            .context("missing delegated result")?;
         assert_eq!(task.steps[0].output.as_deref(), Some("result"));
         let stats = session.session_stats();
         assert_eq!(stats.tokens.total, 87);

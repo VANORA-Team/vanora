@@ -74,7 +74,7 @@ async fn a_team_task_owner_can_share_subagent_outcomes() -> anyhow::Result<()> {
 
     let dispatch_result = team_call(
         "agent",
-        json!({"background":false, "tasks":[
+        json!({"tasks":[
             {"agent":"explorer", "task":"Report runtime findings"},
             {"agent":"explorer", "task":"Report TUI findings"}
         ]}),
@@ -84,6 +84,9 @@ async fn a_team_task_owner_can_share_subagent_outcomes() -> anyhow::Result<()> {
     .await;
     let details = dispatch_result.details.expect("dispatch details");
     let dispatch = details["taskId"].as_str().expect("dispatch reference");
+    manager
+        .wait(dispatch, &crate::runtime::CancellationToken::new(), None)
+        .await?;
 
     let created = team_call(
         "team_task_create",
@@ -133,11 +136,9 @@ async fn a_team_task_owner_can_share_subagent_outcomes() -> anyhow::Result<()> {
         "{}",
         shared.content
     );
-    for step in details["steps"].as_array().expect("subagents") {
+    for index in 1..=2 {
         assert!(
-            shared
-                .content
-                .contains(step["agentRef"].as_str().expect("subagent reference")),
+            shared.content.contains(&format!("{dispatch}/{index}")),
             "{}",
             shared.content
         );

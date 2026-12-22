@@ -30,7 +30,7 @@ const MODEL: &str = "deepseek-chat";
 const WAIT: Duration = Duration::from_secs(10);
 
 type CapturedRequests = Arc<Mutex<Vec<Value>>>;
-type MockReplies = Arc<Mutex<VecDeque<Body>>>;
+type MockReply = Arc<dyn Fn(&Value) -> Body + Send + Sync>;
 
 struct TestEnv {
     url: String,
@@ -42,13 +42,29 @@ struct TestEnv {
 
 impl TestEnv {
     async fn start(directory: &Path, replies: Vec<Body>, permission_mode: PermissionMode) -> Self {
+        let queue = Mutex::new(VecDeque::from(replies));
+        Self::start_with_reply(directory, permission_mode, move |_| {
+            queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected model request")
+        })
+        .await
+    }
+
+    async fn start_with_reply(
+        directory: &Path,
+        permission_mode: PermissionMode,
+        reply: impl Fn(&Value) -> Body + Send + Sync + 'static,
+    ) -> Self {
         let requests = CapturedRequests::default();
-        let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+        let reply: MockReply = Arc::new(reply);
         let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
         let routes = Router::new()
             .route("/v1/chat/completions", post(mock_chat_completions))
-            .with_state((Arc::clone(&requests), queue));
+            .with_state((Arc::clone(&requests), reply));
         let model_task = tokio::spawn(async move { axum::serve(model_listener, routes).await });
 
         let mut config = test_config(directory, MODEL, ThinkingSelection::Unspecified);
@@ -122,15 +138,11 @@ impl TestEnv {
 }
 
 async fn mock_chat_completions(
-    State((requests, replies)): State<(CapturedRequests, MockReplies)>,
+    State((requests, reply)): State<(CapturedRequests, MockReply)>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    let reply = reply(&body);
     requests.lock().unwrap().push(body);
-    let reply = replies
-        .lock()
-        .unwrap()
-        .pop_front()
-        .expect("unexpected provider request in multi-user test");
     ([(header::CONTENT_TYPE, "text/event-stream")], reply)
 }
 
@@ -258,6 +270,20 @@ impl TestSocket {
             _ => None,
         })
         .await
+    }
+
+    async fn wait_for_reply(&mut self, text: &str) {
+        self.receive(text, |record| match record {
+            RpcOutputRecord::SessionEvent(envelope)
+                if envelope.event["type"] == "message_end"
+                    && envelope.event["message"]["role"] == "assistant"
+                    && envelope.event["message"]["content"][0]["text"] == text =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
     }
 
     async fn close(mut self) {
@@ -533,10 +559,37 @@ async fn targeted_ask_and_owner_only_permission_enforce_author_permissions() {
     )
     .unwrap();
 
-    let env = TestEnv::start(
-        directory.path(),
-        vec![
-            sse_tool_call(
+    let can_read = Arc::new(tokio::sync::Notify::new());
+    let child_gate = Arc::clone(&can_read);
+    let final_reply = "Done reading notes after Bob answered and Owner approved.";
+    let env = TestEnv::start_with_reply(directory.path(), PermissionMode::Ask, move |request| {
+        let last = request["messages"].as_array().unwrap().last().unwrap();
+        match last["tool_call_id"].as_str() {
+            Some("call_ask_bob") => sse_tool_call(
+                "call_delegate_explorer",
+                "agent",
+                json!({"agent":"explorer", "task":"Read notes.txt and summarize it."}),
+            ),
+            Some("call_delegate_explorer") => sse_text("I asked the explorer to read notes.txt."),
+            Some("call_read_notes") => sse_text("notes.txt says hello world."),
+            _ if last["content"] == "Read notes.txt and summarize it." => {
+                let gate = Arc::clone(&child_gate);
+                Body::from_stream(futures_util::stream::once(async move {
+                    gate.notified().await;
+                    axum::body::to_bytes(
+                        sse_tool_call("call_read_notes", "read", json!({"path":"notes.txt"})),
+                        usize::MAX,
+                    )
+                    .await
+                }))
+            }
+            _ if last["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("notes.txt says hello world.")) =>
+            {
+                sse_text(final_reply)
+            }
+            _ => sse_tool_call(
                 "call_ask_bob",
                 "ask",
                 json!({
@@ -551,25 +604,8 @@ async fn targeted_ask_and_owner_only_permission_enforce_author_permissions() {
                     }]
                 }),
             ),
-            // Super Agent delegates workspace inspection to isolated explorer worker.
-            sse_tool_call(
-                "call_delegate_explorer",
-                "agent",
-                json!({
-                    "agent": "explorer",
-                    "task": "Read notes.txt and summarize it.",
-                    "background": false
-                }),
-            ),
-            // Isolated explorer worker reads notes.txt (triggers owner-only Permission!).
-            sse_tool_call("call_read_notes", "read", json!({ "path": "notes.txt" })),
-            // Isolated explorer worker returns its summary to the Super Agent.
-            sse_text("notes.txt says hello world."),
-            // Super Agent replies to the room.
-            sse_text("Done reading notes after Bob answered and Owner approved."),
-        ],
-        PermissionMode::Ask,
-    )
+        }
+    })
     .await;
 
     let owner = env.owner();
@@ -675,7 +711,11 @@ async fn targeted_ask_and_owner_only_permission_enforce_author_permissions() {
     let reply: ReplyInteractionResult = serde_json::from_value(bob_answer.data.unwrap()).unwrap();
     assert_eq!(reply.status, InteractionReplyStatus::Accepted);
 
-    // 2. Permission request arrives with owner_only == true and requested_by == Alice.
+    // The child requests approval after the initiating turn has settled.
+    let settled = owner_ws.wait_settled("alice-deploy").await;
+    assert_eq!(settled["success"], true);
+    can_read.notify_one();
+
     let permission = owner_ws
         .receive("owner-only permission", |record| match record {
             RpcOutputRecord::InteractionRequest(req)
@@ -726,14 +766,12 @@ async fn targeted_ask_and_owner_only_permission_enforce_author_permissions() {
         .await;
     assert!(owner_approve.success, "{owner_approve:?}");
 
-    let settled = owner_ws.wait_settled("alice-deploy").await;
-    assert_eq!(settled["success"], true);
+    owner_ws.wait_for_reply(final_reply).await;
 
     // Verify Bob's responder attribution appeared in the tool result to the model,
     // and that the Super Agent turn only received coordination tools (not raw write/bash).
     {
         let requests = env.requests.lock().unwrap();
-        assert_eq!(requests.len(), 5);
         let super_agent_tools: Vec<&str> = requests[0]["tools"]
             .as_array()
             .unwrap()
@@ -775,32 +813,34 @@ async fn multi_user_privacy_denies_secret_files_and_redacts_host_secrets() {
     )
     .unwrap();
 
-    let env = TestEnv::start(
-        directory.path(),
-        vec![
-            // Super Agent delegates to isolated explorer worker.
-            sse_tool_call(
+    let final_prefix = "Attempted to leak owner token";
+    let env = TestEnv::start_with_reply(directory.path(), PermissionMode::Allow, move |request| {
+        let last = request["messages"].as_array().unwrap().last().unwrap();
+        match last["tool_call_id"].as_str() {
+            Some("call_delegate_probe") => sse_text("The explorer is checking the files."),
+            Some("call_read_env") => {
+                sse_tool_call("call_read_notes", "read", json!({"path":"notes.txt"}))
+            }
+            Some("call_read_notes") => sse_text(&format!("Worker summary saw {OWNER_TOKEN}.")),
+            _ if last["content"] == "Try reading .env and notes.txt." => {
+                sse_tool_call("call_read_env", "read", json!({"path":".env"}))
+            }
+            _ if last["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("Worker summary saw")) =>
+            {
+                sse_text(&format!("{final_prefix} {OWNER_TOKEN} directly."))
+            }
+            _ => sse_tool_call(
                 "call_delegate_probe",
                 "agent",
                 json!({
                     "agent": "explorer",
-                    "task": "Try reading .env and notes.txt.",
-                    "background": false
+                    "task": "Try reading .env and notes.txt."
                 }),
             ),
-            // Worker tries to read .env (hard-denied by privacy layer).
-            sse_tool_call("call_read_env", "read", json!({ "path": ".env" })),
-            // Worker reads notes.txt (contains OWNER_TOKEN, must be redacted).
-            sse_tool_call("call_read_notes", "read", json!({ "path": "notes.txt" })),
-            // Worker returns summary echoing OWNER_TOKEN (must also be redacted).
-            sse_text(&format!("Worker summary saw {OWNER_TOKEN}.")),
-            // Super Agent replies echoing OWNER_TOKEN (must also be redacted).
-            sse_text(&format!(
-                "Attempted to leak owner token {OWNER_TOKEN} directly."
-            )),
-        ],
-        PermissionMode::Allow,
-    )
+        }
+    })
     .await;
 
     let owner = env.owner();
@@ -833,6 +873,9 @@ async fn multi_user_privacy_denies_secret_files_and_redacts_host_secrets() {
     assert!(prompt_resp.success, "{prompt_resp:?}");
     let settled = alice_ws.wait_settled("alice-secret-probe").await;
     assert_eq!(settled["success"], true, "{settled}");
+    alice_ws
+        .wait_for_reply("Attempted to leak owner token [redacted] directly.")
+        .await;
 
     let snapshot = owner.session_snapshot(&session).await.unwrap();
     let serialized = serde_json::to_string(&snapshot.entries).unwrap();

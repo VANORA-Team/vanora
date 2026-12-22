@@ -847,7 +847,7 @@ where
         }
         "agent" => {
             return match Box::pin(run_task_tool(
-                "start",
+                "dispatch",
                 &call.input,
                 root,
                 workspace,
@@ -2401,7 +2401,7 @@ async fn run_subagents(
             metadata.snapshot = Some(snapshot);
             return Ok((content, is_error));
         }
-        Some("start" | "recover") | None => {}
+        Some("dispatch" | "start" | "recover") | None => {}
         Some(other) => bail!("unknown subagent action {other:?}"),
     }
 
@@ -2418,10 +2418,6 @@ async fn run_subagents(
     fields.remove("action");
     // The selector applies to one launch and is not part of the saved invocation shape.
     fields.remove("model");
-    let background = input
-        .get("background")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
     let mut resume_saved_models: Option<Vec<(Option<String>, Option<String>)>> = None;
     let (parsed, resume_request) = if invocation_input.get("resume").is_some() {
         if model_override.is_some() {
@@ -2590,7 +2586,14 @@ async fn run_subagents(
     if recovering && owns_warning.is_some() {
         bail!("check overlapping paths");
     }
-    if (action == Some("start") || recovering) && background {
+    // A parent turn releases its tool call at registration. Nested starts can
+    // wait for a result within their workflow or plugin operation.
+    let detached = match action {
+        Some("dispatch" | "recover") => true,
+        Some("start") => input["background"].as_bool().unwrap_or(true),
+        _ => false,
+    };
+    if detached {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
         // Read the private origin before the client moves into the dispatch
