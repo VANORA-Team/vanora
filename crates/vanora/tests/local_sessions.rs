@@ -3346,6 +3346,12 @@ async fn host_file_tools_enforce_sandbox_policy() -> anyhow::Result<()> {
         #[cfg(unix)]
         ("alias", "read", json!({"path":"alias.txt"}), true),
         ("link", "read", json!({"path":"link.txt"}), true),
+        // The errors for these missing paths look for similar ones. The hidden
+        // file matches the first and its hard link the second, while the third
+        // has a readable match.
+        ("moved", "read", json!({"path":"record.txt"}), true),
+        ("misspelled", "read", json!({"path":"lnk.txt"}), true),
+        ("suggested", "read", json!({"path":"loked.txt"}), true),
         ("list", "ls", json!({}), false),
         ("find", "find", json!({"pattern":"*.txt"}), false),
         ("grep", "grep", json!({"pattern":"marker"}), false),
@@ -3414,12 +3420,13 @@ async fn host_file_tools_enforce_sandbox_policy() -> anyhow::Result<()> {
         assert_eq!(event["isError"], denied, "{event}");
         let text = event["result"]["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("marker private"), "{event}");
-        if matches!(id, "list" | "find" | "grep") {
+        let names_readable = matches!(id, "list" | "find" | "grep" | "suggested");
+        if names_readable || matches!(id, "moved" | "misspelled") {
+            assert_eq!(text.contains("locked.txt"), names_readable, "{event}");
             assert!(
-                text.contains("locked.txt")
-                    && !["hidden", "alias.txt", "link.txt"]
-                        .iter()
-                        .any(|name| text.contains(name)),
+                !["hidden", "alias.txt", "link.txt"]
+                    .iter()
+                    .any(|name| text.contains(name)),
                 "{event}"
             );
         } else if id == "readable" {

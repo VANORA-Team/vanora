@@ -3,9 +3,13 @@
 use super::{
     MAX_SEARCH_OUTPUT_BYTES, append_notices, format_size, number_arg, truncate_to_complete_lines,
 };
-use crate::runtime::{CancellationToken, tool_fs::ToolWorkspace};
+use crate::runtime::{
+    CancellationToken,
+    tool_fs::{ToolPath, ToolWorkspace},
+};
 use anyhow::{Result, bail};
 use serde_json::Value;
+use std::path::Path;
 
 pub(super) async fn list_directory(
     input: &Value,
@@ -19,7 +23,7 @@ pub(super) async fn list_directory(
         .await?;
     super::ensure_target_not_protected(&path)?;
     if !workspace.file_system.is_directory(&path).await? {
-        bail!("Not a directory: {}", path.as_str());
+        return Err(not_a_directory(&path));
     }
     let effective_limit = number_arg(input, "limit")?
         .unwrap_or(500.0)
@@ -84,4 +88,12 @@ pub(super) async fn list_directory(
     }
     append_notices(&mut output, &notices);
     Ok(output)
+}
+
+/// Explain that a tool which needs a directory was given a file.
+pub(super) fn not_a_directory(path: &ToolPath) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Not a directory: {} is a file. Use read to view it.",
+        dunce::simplified(Path::new(path.as_str())).display()
+    )
 }

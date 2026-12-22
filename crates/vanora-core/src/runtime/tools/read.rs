@@ -4,7 +4,7 @@ use super::{ensure_target_not_protected, format_size, number_arg, string_arg, tr
 use crate::runtime::{
     CancellationToken,
     model::PiInputContent,
-    tool_fs::{ToolReadFile, ToolWorkspace},
+    tool_fs::{PathNotFound, ToolPath, ToolReadFile, ToolWorkspace},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -55,11 +55,13 @@ pub(super) async fn read_file(
     let start_line_raw = pi_read_start_line(offset);
     let start_line = pi_slice_start_index(start_line_raw);
 
-    let file = workspace
-        .file_system
-        .open_read(&path)
-        .await
-        .with_context(|| format!("open {} for reading", path.as_str()))?;
+    let file = match workspace.file_system.open_read(&path).await {
+        Ok(file) => file,
+        Err(error) => {
+            let error = error.context(format!("open {} for reading", path.as_str()));
+            return Err(explain_read_error(workspace, path_arg, &path, error).await);
+        }
+    };
     let mut file_size_at_open = file.size_at_open;
     let mut remaining = file.size_at_open;
     let mut reader = BufReader::with_capacity(64 * 1024, file.reader);
@@ -246,6 +248,29 @@ pub(super) async fn read_file(
     }
 
     Ok(ReadFileOutput::text(truncation.content))
+}
+
+/// Replace the error of a failed read with one the model can act on, when
+/// `path`, which `input` resolved to, is a directory or does not exist.
+pub(super) async fn explain_read_error(
+    workspace: &ToolWorkspace,
+    input: &str,
+    path: &ToolPath,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let files = &workspace.file_system;
+    if matches!(files.is_directory(path).await, Ok(true)) {
+        return anyhow::anyhow!(
+            "{} is a directory, not a file. Use ls to list it.",
+            files.display_path(&workspace.root, path)
+        );
+    }
+    // An edit resolves its path for writing, which accepts a missing file.
+    // Resolving it for reading applies the read rules and explains the absence.
+    match files.resolve_existing(&workspace.root, input).await {
+        Err(missing) if missing.is::<PathNotFound>() => missing,
+        _ => error,
+    }
 }
 
 fn open_snapshot(snapshot: &Arc<[u8]>) -> ToolReadFile {

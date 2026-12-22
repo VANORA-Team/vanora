@@ -273,3 +273,117 @@ async fn reading_a_named_pipe_is_refused_without_waiting_for_a_writer() -> Resul
     assert!(error.to_string().contains("named pipe"), "{error:#}");
     Ok(())
 }
+
+async fn missing_path_message(workspace: &ToolWorkspace, input: &str) -> String {
+    let error = workspace
+        .file_system
+        .resolve_existing(&workspace.root, input)
+        .await
+        .expect_err("the requested path must not resolve");
+    format!("{error:#}")
+}
+
+async fn write_fixture(path: &Path) -> Result<()> {
+    fs::create_dir_all(path.parent().context("fixture parent")?).await?;
+    Ok(fs::write(path, "content").await?)
+}
+
+/// The error for a missing path must not work as a probe. Creating an entry the
+/// file tools may not read leaves the message unchanged, while a readable entry
+/// in a comparable place is suggested. Host file denials are covered by
+/// `host_file_tools_enforce_sandbox_policy`, which can install a host policy.
+#[rstest::rstest]
+#[case::private_similar_name(true, "server.pen", "server.pem", "servers.pen")]
+#[case::private_moved_file(true, "shared/config", ".ssh/config", "etc/shared/config")]
+#[case::git_metadata(false, ".gti/hooks/a.txt", ".git/hooks/a.txt", "ci/hooks/a.txt")]
+#[tokio::test]
+async fn an_unreadable_entry_does_not_change_the_error_for_a_missing_path(
+    #[case] privacy_filter: bool,
+    #[case] request: &str,
+    #[case] unreadable: &str,
+    #[case] readable: &str,
+) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let workspace = ToolWorkspace::local(directory.path())?;
+    workspace.set_privacy_filter(privacy_filter);
+    let absent = missing_path_message(&workspace, request).await;
+
+    write_fixture(&directory.path().join(unreadable)).await?;
+    assert_eq!(missing_path_message(&workspace, request).await, absent);
+
+    write_fixture(&directory.path().join(readable)).await?;
+    let message = missing_path_message(&workspace, request).await;
+    assert!(message.contains(readable), "{message}");
+    Ok(())
+}
+
+/// Without outside access, a request beyond the workspace gets one answer,
+/// whether or not something exists there.
+#[tokio::test]
+async fn a_path_outside_the_workspace_does_not_reveal_whether_it_exists() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("workspace");
+    fs::create_dir(&root).await?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let requests = [
+        "../outside/notes.txt",
+        "../outside/note.txt",
+        "../outside/notes.txt/section",
+    ];
+    let mut absent = Vec::new();
+    for request in requests {
+        absent.push(missing_path_message(&workspace, request).await);
+    }
+
+    write_fixture(&directory.path().join("outside/notes.txt")).await?;
+    for (request, absent) in requests.into_iter().zip(absent) {
+        assert_eq!(missing_path_message(&workspace, request).await, absent);
+    }
+    Ok(())
+}
+
+/// Link to a directory without needing the Windows symlink privilege.
+fn link_directory(target: &Path, link: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link)?;
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([dunce::simplified(link), dunce::simplified(target)])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "create junction: {output:?}");
+    }
+    Ok(())
+}
+
+/// A link lies inside the workspace, or inside the checkout of a Host task, but
+/// its target does not.
+#[rstest::rstest]
+#[case::workspace(false)]
+#[case::host_task(true)]
+#[tokio::test]
+async fn a_link_that_leaves_the_readable_folders_is_not_described(
+    #[case] host_task: bool,
+) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().canonicalize()?;
+    let outside = base.join("outside");
+    write_fixture(&outside.join("secret.txt")).await?;
+    let checkout = base.join("checkout");
+    let root = checkout.join("app");
+    fs::create_dir_all(&root).await?;
+    let workspace =
+        ToolWorkspace::local_for_session(&root, true, host_task.then_some(checkout.as_path()))?;
+
+    let requests = ["linked/secrets.txt", "linkd/secret.txt", "secret.txt"];
+    let mut absent = Vec::new();
+    for request in requests {
+        absent.push(missing_path_message(&workspace, request).await);
+    }
+    link_directory(&outside, &root.join("linked"))?;
+    for (request, absent) in requests.into_iter().zip(absent) {
+        assert_eq!(missing_path_message(&workspace, request).await, absent);
+    }
+    Ok(())
+}

@@ -1,7 +1,9 @@
 //! `edit` tool: text replacement with diff reporting.
 
 use super::{
-    ensure_target_not_protected, string_arg,
+    ensure_target_not_protected,
+    read::explain_read_error,
+    string_arg,
     write::{editor_diff, write_file_with_guard},
 };
 use crate::runtime::{AgentEvent, CancellationToken, tool_fs::ToolWorkspace};
@@ -40,11 +42,13 @@ pub(super) async fn edit_file(
         bail!("Operation aborted");
     }
     let edits = parse_edit_replacements(input)?;
-    let raw_content = workspace
-        .file_system
-        .read_text(&path)
-        .await
-        .with_context(|| format!("read {} as UTF-8 text", path.as_str()))?;
+    let raw_content = match workspace.file_system.read_text(&path).await {
+        Ok(content) => content,
+        Err(error) => {
+            let error = error.context(format!("read {} as UTF-8 text", path.as_str()));
+            return Err(explain_read_error(workspace, path_arg, &path, error).await);
+        }
+    };
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }

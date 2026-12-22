@@ -14,7 +14,7 @@ use crate::runtime::{CancellationToken, lsp::WorkspaceLsp, skills::SkillCatalog}
 
 use super::{
     EditorBuffers, LocalToolFileSystem, ToolFileSystem, ToolPath,
-    paths::{ensure_inside_task, starts_with_native},
+    paths::{PathNotFound, ensure_inside_task, starts_with_native},
 };
 
 const MAX_EDITOR_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -284,7 +284,17 @@ impl ToolWorkspace {
             return workspace_result;
         };
         let root = ToolPath::new(skill_root.to_string_lossy().into_owned());
-        let path = self.file_system.resolve_existing(&root, input).await?;
+        let path = match self.file_system.resolve_existing(&root, input).await {
+            Ok(path) => path,
+            Err(error) => {
+                let mut missing = error.downcast::<PathNotFound>()?;
+                // The hints name paths relative to the skill, which would not
+                // resolve from the working directory. A standalone skill also
+                // does not make the rest of its directory readable.
+                missing.hints.clear();
+                return Err(missing.into());
+            }
+        };
         // The parent of a standalone skill provides only a containment check.
         // The canonical destination must still be a selected skill resource.
         if skills.read_root(Path::new(path.as_str())).is_none() {

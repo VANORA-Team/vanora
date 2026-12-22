@@ -3,6 +3,17 @@
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
+
+/// A requested path that does not exist.
+#[derive(Debug, thiserror::Error)]
+#[error("path not found: {input}{hints}")]
+pub(crate) struct PathNotFound {
+    pub(super) input: String,
+    /// Lines that help the model correct the path, each starting with a line
+    /// break. Empty when nothing may be said about what does exist.
+    pub(super) hints: String,
+}
+
 pub(crate) fn task_path_within_checkout(cwd: &Path, checkout: &Path, input: &str) -> bool {
     starts_with_native(
         &normalize_absolute_path(&resolve_path(cwd, input)),

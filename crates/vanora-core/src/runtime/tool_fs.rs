@@ -26,7 +26,7 @@ use tokio::io::AsyncRead;
 use crate::runtime::CancellationToken;
 
 pub use local::LocalToolFileSystem;
-pub(crate) use paths::{task_path_within_checkout, workspace_relative_absolute_path};
+pub(crate) use paths::{PathNotFound, task_path_within_checkout, workspace_relative_absolute_path};
 pub use workspace::ToolWorkspace;
 /// Boxed future used to keep ToolFileSystem object-safe.
 pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;

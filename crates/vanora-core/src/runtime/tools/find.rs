@@ -26,7 +26,7 @@ pub(super) async fn find_files(
         .await?;
     super::ensure_target_not_protected(&root)?;
     if !workspace.file_system.is_directory(&root).await? {
-        bail!("Not a directory: {input_path}");
+        return Err(super::ls::not_a_directory(&root));
     }
     let (matcher, match_basename) = find_glob_matcher(pattern)?;
     let effective_limit = number_arg(input, "limit")?

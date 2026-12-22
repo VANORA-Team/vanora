@@ -1,5 +1,7 @@
 use std::{fs, sync::atomic::AtomicBool};
 
+use rstest::rstest;
+
 use crate::runtime::{InteractionEvent, tool_command::LocalToolCommandExecutor};
 
 use super::grep::MAX_GREP_LINE_BYTES;
@@ -1651,27 +1653,112 @@ async fn search_results_can_be_passed_to_read() -> Result<()> {
     Ok(())
 }
 
+/// An error that only repeats the path makes the model guess again.
+#[rstest]
+#[case::dropped_folders("tools/read.rs", "crates/app/src/tools/read.rs")]
+#[case::misspelled_file("crates/app/src/tools/raed.rs", "crates/app/src/tools/read.rs")]
+#[case::misspelled_folder("crate/app/src/tools/read.rs", "crates/app/src/tools/read.rs")]
+#[case::unknown_name(
+    "crates/app/src/missing.txt",
+    "Deepest readable folder: crates/app/src"
+)]
 #[tokio::test]
-async fn ls_not_a_directory_error_uses_the_resolved_path() -> Result<()> {
+async fn a_missing_path_error_leads_to_what_exists(
+    #[case] path: &str,
+    #[case] expected: &str,
+) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    fs::create_dir_all(root.join("crates/app/src/tools"))?;
+    fs::write(root.join("crates/app/src/tools/read.rs"), "x")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let cancellation = CancellationToken::new();
+
+    let read = read_file(&json!({"path": path}), &workspace, None, &cancellation)
+        .await
+        .err()
+        .context("a missing file must not be readable")?;
+    // An edit resolves its path for writing, so it reaches the explanation on
+    // a different route than the tools that only read.
+    let edit = edit_file(
+        &json!({"path": path, "oldText": "x", "newText": "y"}),
+        "call-edit-missing",
+        &workspace,
+        &cancellation,
+        &mut |_| Ok(()),
+    )
+    .await
+    .err()
+    .context("a missing file must not be editable")?;
+    let resolved = path
+        .split('/')
+        .fold(root, |path, component| path.join(component));
+    for error in [read, edit] {
+        let error = format!("{error:#}");
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(&*resolved.to_string_lossy()), "{error}");
+    }
+    Ok(())
+}
+
+/// Each tool has to say which kind of entry it was given, because the
+/// operating system reports the mistake as a permission problem on Windows.
+#[tokio::test]
+async fn a_path_of_the_wrong_kind_names_the_tool_that_accepts_it() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("file.txt");
     fs::write(&file, "x")?;
-    let file = file.canonicalize()?;
+    fs::create_dir_all(directory.path().join("src/tools"))?;
+    let file = dunce::canonicalize(&file)?.display().to_string();
     let workspace = ToolWorkspace::local(directory.path())?;
-    let error = match list_directory(
-        &json!({"path": "file.txt"}),
+    let cancellation = CancellationToken::new();
+
+    let list = list_directory(&json!({"path": "file.txt"}), &workspace, &cancellation).await;
+    let find = find_files(
+        &json!({"path": "file.txt", "pattern": "*"}),
         &workspace,
-        &CancellationToken::new(),
+        &cancellation,
     )
-    .await
-    {
-        Ok(_) => panic!("expected a Not a directory error"),
-        Err(error) => error,
-    };
-    assert!(
-        error.to_string().contains(&file.display().to_string()),
-        "error did not name the resolved path: {error}"
-    );
+    .await;
+    for error in [list.err(), find.err()] {
+        let error = error.context("a file is not a folder")?.to_string();
+        assert!(error.contains(&file) && error.contains("read"), "{error}");
+    }
+    let below = read_file(
+        &json!({"path": "file.txt/section"}),
+        &workspace,
+        None,
+        &cancellation,
+    )
+    .await;
+    let below = below
+        .err()
+        .context("a file has no entries below it")?
+        .to_string();
+    assert!(below.contains("file.txt is a file"), "{below}");
+
+    let read = read_file(
+        &json!({"path": "src/tools"}),
+        &workspace,
+        None,
+        &cancellation,
+    )
+    .await;
+    let edit = edit_file(
+        &json!({"path": "src/tools", "oldText": "x", "newText": "y"}),
+        "call-edit-directory",
+        &workspace,
+        &cancellation,
+        &mut |_| Ok(()),
+    )
+    .await;
+    for error in [read.err(), edit.err()] {
+        let error = error.context("a folder is not a file")?.to_string();
+        assert!(
+            error.contains("src/tools is a directory") && error.contains("ls"),
+            "{error}"
+        );
+    }
     Ok(())
 }
 

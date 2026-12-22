@@ -1,5 +1,6 @@
 //! Native filesystem implementation for command-line and headless sessions.
 
+mod missing_path;
 #[cfg(test)]
 mod tests;
 
@@ -98,6 +99,21 @@ impl LocalToolFileSystem {
             None => Ok(path),
         }
     }
+
+    /// Apply the rules that decide whether a canonical path may be read.
+    fn check_resolved_read(&self, canonical: &Path, root: &Path, input: &str) -> Result<()> {
+        self.check_privacy_path(canonical)?;
+        self.denials.check_read(canonical)?;
+        if let Some(checkout) = &self.host_task_checkout {
+            ensure_inside_task(canonical, checkout)?;
+        } else if !self.read_outside.load(Ordering::Acquire)
+            && !starts_with_native(canonical, root)
+            && self.additional_root(canonical).is_none()
+        {
+            bail!("path escapes the working directory: {input}");
+        }
+        Ok(())
+    }
 }
 
 impl ToolFileSystem for LocalToolFileSystem {
@@ -144,23 +160,18 @@ impl ToolFileSystem for LocalToolFileSystem {
             }
             let canonical = match candidate.canonicalize() {
                 Ok(canonical) => canonical,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    bail!("path not found: {input}");
+                // Unix reports a path that continues below a file as
+                // `NotADirectory`, Windows as `NotFound`.
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    return Err(self.missing_path_error(&root, input, &candidate).await);
                 }
                 Err(error) => {
                     return Err(error).with_context(|| format!("resolve {}", candidate.display()));
                 }
             };
-            self.check_privacy_path(&canonical)?;
-            self.denials.check_read(&canonical)?;
-            if let Some(checkout) = &self.host_task_checkout {
-                ensure_inside_task(&canonical, checkout)?;
-            } else if !self.read_outside.load(Ordering::Acquire)
-                && !starts_with_native(&canonical, &root)
-                && self.additional_root(&canonical).is_none()
-            {
-                bail!("path escapes the working directory: {input}");
-            }
+            self.check_resolved_read(&canonical, &root, input)?;
             Ok(ToolPath::new(canonical.to_string_lossy().into_owned()))
         })
     }
@@ -445,17 +456,23 @@ impl ToolFileSystem for LocalToolFileSystem {
     fn open_read<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, ToolReadFile> {
         Box::pin(async move {
             let path = self.check_read_target(local_path(path))?;
-            // Opening a named pipe for reading blocks until a writer appears,
-            // which would wedge this tool call and its blocking-pool thread.
-            // Refuse the pipe up front; character devices such as /dev/null
-            // and /proc files keep their usual non-blocking read behavior.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileTypeExt as _;
-                if let Ok(metadata) = fs::metadata(&path).await
-                    && metadata.file_type().is_fifo()
+            if let Ok(metadata) = fs::metadata(&path).await {
+                // Windows refuses to open a directory with an error that looks
+                // like a permission problem, and Unix opens it but fails the
+                // first read. Report both the same way.
+                if metadata.is_dir() {
+                    bail!("read target is a directory: {}", path.display());
+                }
+                // Opening a named pipe for reading blocks until a writer appears,
+                // which would wedge this tool call and its blocking-pool thread.
+                // Refuse the pipe up front; character devices such as /dev/null
+                // and /proc files keep their usual non-blocking read behavior.
+                #[cfg(unix)]
                 {
-                    bail!("read target is a named pipe: {}", path.display());
+                    use std::os::unix::fs::FileTypeExt as _;
+                    if metadata.file_type().is_fifo() {
+                        bail!("read target is a named pipe: {}", path.display());
+                    }
                 }
             }
             let file = fs::File::open(&path)
