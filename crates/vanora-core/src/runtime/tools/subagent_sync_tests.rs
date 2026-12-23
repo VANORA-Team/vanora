@@ -174,6 +174,7 @@ async fn sync_planner_returns_a_text_plan_with_read_only_tools() {
         false,
     );
     let cancellation = CancellationToken::new();
+    workspace.set_file_access(true, true);
     let result = super::run_subagents(
         &json!({"agent": "planner", "task": "Plan a settings migration with rollback", "background": false}),
         root,
@@ -205,6 +206,16 @@ async fn sync_planner_returns_a_text_plan_with_read_only_tools() {
             "unexpected planner tool: {tool}"
         );
     }
+
+    // The planner may only read, but that must not carry over to its parent.
+    let outside = tempfile::tempdir().expect("folder outside the workspace");
+    write_file(
+        &json!({"path": outside.path().join("plan.md"), "content": plan}),
+        &workspace,
+        &cancellation,
+    )
+    .await
+    .expect("the parent still writes outside the workspace");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

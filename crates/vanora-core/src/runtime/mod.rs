@@ -17,6 +17,7 @@ mod classifier_transport;
 mod classifier_typesafe;
 mod codemode;
 mod codemode_declarations;
+mod command_words;
 mod computer_use;
 mod computer_use_control;
 mod computer_use_transport;

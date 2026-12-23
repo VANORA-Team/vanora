@@ -33,6 +33,7 @@ pub(super) async fn edit_file(
         .resolve_for_write(&workspace.root, path_arg)
         .await?;
     ensure_target_not_protected(&path)?;
+    workspace.check_target(path_arg, &path)?;
     let write_guard = tokio::select! {
         biased;
         _ = cancellation.cancelled() => bail!("Operation aborted"),

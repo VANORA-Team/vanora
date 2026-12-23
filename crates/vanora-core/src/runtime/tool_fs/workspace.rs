@@ -19,6 +19,10 @@ use super::{
 
 const MAX_EDITOR_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
+/// Judges the file to which a requested path led. It takes the path as the call
+/// spells it, then the file as [`ToolFileSystem::display_path`] spells it.
+pub(crate) type TargetRules = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
+
 /// Filesystem scope shared by a session's built-in file tools.
 #[derive(Clone)]
 pub struct ToolWorkspace {
@@ -34,6 +38,8 @@ pub struct ToolWorkspace {
     lsp: Option<Arc<WorkspaceLsp>>,
     editor_buffers: Option<Arc<dyn EditorBuffers>>,
     additional_roots: Arc<[PathBuf]>,
+    /// Only set in the handle of one running call.
+    target_rules: Option<TargetRules>,
 }
 
 impl ToolWorkspace {
@@ -48,6 +54,7 @@ impl ToolWorkspace {
             lsp: None,
             editor_buffers: None,
             additional_roots: Arc::default(),
+            target_rules: None,
         }
     }
 
@@ -119,6 +126,36 @@ impl ToolWorkspace {
         let mut workspace = Self::local_with_trust(root, trusted && self.workspace_trusted)?;
         workspace.path_locks = Arc::clone(&self.path_locks);
         Ok(workspace)
+    }
+
+    /// A handle to this workspace for a child that works in the same folder
+    /// with fewer rights.
+    ///
+    /// The filesystem holds the access settings, so a shared one would apply
+    /// the child's settings to its parent as well. Mutation locks, language
+    /// servers, skills, and editor buffers stay shared.
+    pub(crate) fn with_own_access(&self) -> Self {
+        let mut workspace = self.clone();
+        if let Some(file_system) = self.file_system.with_own_access() {
+            workspace.file_system = file_system;
+        }
+        workspace
+    }
+
+    pub(crate) fn set_target_rules(&mut self, rules: TargetRules) {
+        self.target_rules = Some(rules);
+    }
+
+    /// Refuse a file that the rules of the running call withhold, although they
+    /// let it use `requested`, the path that led there.
+    pub(crate) fn check_target(&self, requested: &str, target: &ToolPath) -> Result<()> {
+        match &self.target_rules {
+            Some(rules) => rules(
+                requested,
+                &self.file_system.display_path(&self.root, target),
+            ),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn has_local_skill_reader(&self) -> bool {

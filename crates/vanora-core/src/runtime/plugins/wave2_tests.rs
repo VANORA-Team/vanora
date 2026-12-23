@@ -633,6 +633,7 @@ async fn permission_reviewer_seam_enforces_builtin_denylist_fails_closed_and_hon
         task: None,
         tool_name: "bash".to_owned(),
         input: json!({ "command": command }),
+        affected_paths: Vec::new(),
         boundary: Boundary::OutsideSandbox,
         axes: PermissionAxes {
             auto_review: true,

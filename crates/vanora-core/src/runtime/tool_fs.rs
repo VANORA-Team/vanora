@@ -26,8 +26,15 @@ use tokio::io::AsyncRead;
 use crate::runtime::CancellationToken;
 
 pub use local::LocalToolFileSystem;
-pub(crate) use paths::{PathNotFound, task_path_within_checkout, workspace_relative_absolute_path};
+pub(crate) use paths::{
+    PathNotFound, resolved_workspace_path, task_path_within_checkout,
+    workspace_relative_absolute_path,
+};
 pub use workspace::ToolWorkspace;
+
+#[cfg(test)]
+pub(crate) use local::tests::link_directory;
+
 /// Boxed future used to keep ToolFileSystem object-safe.
 pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
@@ -37,11 +44,12 @@ pub trait EditorBuffers: Send + Sync {
     fn read_text<'a>(&'a self, path: &'a Path) -> ToolFileSystemFuture<'a, Option<String>>;
 }
 /// Incremental recursive search events. `Finished` is sent after all entries
-/// have been visited and reports whether the configured walk cap was exceeded.
+/// have been visited. It reports whether the configured walk cap was exceeded,
+/// and how many files and folders were skipped because they cannot be read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ToolWalkStreamEvent {
     Entry(ToolWalkEntry),
-    Finished { truncated: bool },
+    Finished { truncated: bool, unreadable: usize },
 }
 
 /// Boxed stream used to consume recursive search entries incrementally.
@@ -66,6 +74,20 @@ impl ToolPath {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Decode a file whose whole text is written back after a change.
+///
+/// Anything but valid UTF-8 is an error. Decoding a file in another encoding
+/// replaces the characters that are not ASCII, and writing the result back
+/// would destroy them throughout the file, far away from the change.
+pub(crate) fn editable_text(contents: Vec<u8>) -> Result<String> {
+    String::from_utf8(contents).map_err(|error| {
+        anyhow::anyhow!(
+            "the file is not valid UTF-8 (first invalid byte at offset {}). Writing it back as text would destroy the characters it stores in another encoding, so nothing was changed. Use a shell command that keeps the encoding, such as a script that replaces the bytes.",
+            error.utf8_error().valid_up_to()
+        )
+    })
 }
 
 /// An opened file and its size snapshot, when the backend can provide one.
@@ -116,6 +138,8 @@ pub struct ToolWalkVisitResult {
     pub entries: Vec<ToolWalkEntry>,
     /// The filesystem walk reached its configured entry cap.
     pub truncated: bool,
+    /// Files and folders that were skipped because they cannot be read.
+    pub unreadable: usize,
     /// The visitor requested an early stop.
     pub visitor_stopped: bool,
 }
@@ -160,6 +184,14 @@ pub trait ToolFileSystem: Send + Sync {
     /// Enable or disable multi-user privacy filtering for host secrets and
     /// credential files.
     fn set_privacy_filter(&self, _enabled: bool) {}
+
+    /// A handle to the same files with its own [`Self::set_file_access`] and
+    /// [`Self::set_privacy_filter`] settings, which start out as they are here.
+    ///
+    /// The default is for backends without such settings, which can be shared.
+    fn with_own_access(&self) -> Option<Arc<dyn ToolFileSystem>> {
+        None
+    }
 
     /// Resolve an existing user path and enforce workspace containment.
     fn resolve_existing<'a>(
@@ -361,6 +393,7 @@ pub trait ToolFileSystem: Send + Sync {
                         .collect::<Vec<_>>();
                     events.push(Ok(ToolWalkStreamEvent::Finished {
                         truncated: walk.truncated,
+                        unreadable: 0,
                     }));
                     events
                 }
@@ -370,10 +403,18 @@ pub trait ToolFileSystem: Send + Sync {
         Box::pin(stream::once(events).flat_map(stream::iter))
     }
 
-    /// Read an existing text file for exact-match editing. Invalid UTF-8 is
-    /// replaced with U+FFFD like Pi's buffer decoding, so editing such a file
-    /// rewrites the invalid bytes.
-    fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String>;
+    /// Read the exact bytes of an existing file that is about to be changed.
+    ///
+    /// The caller resolved the path for writing. Backends that can tell should
+    /// refuse a path that has become a link or a special file since then.
+    fn read_for_change<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, Vec<u8>>;
+
+    /// Read an existing text file for exact-match editing, which later writes
+    /// the whole text back. A file that is not valid UTF-8 is refused, because
+    /// it would not survive that.
+    fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String> {
+        Box::pin(async move { editable_text(self.read_for_change(path).await?) })
+    }
 
     /// Replace a file's contents.
     fn write<'a>(&'a self, path: &'a ToolPath, contents: Vec<u8>) -> ToolFileSystemFuture<'a, ()>;

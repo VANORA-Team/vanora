@@ -66,11 +66,11 @@ fn open_verified_parent(
     Ok((parent_fd, canonical_parent, file_name))
 }
 
-pub(super) fn read_text_nofollow(
+pub(super) fn read_file_nofollow(
     path: &Path,
     workspace_root: Option<&Path>,
     host_task_checkout: Option<&Path>,
-) -> Result<String> {
+) -> Result<Vec<u8>> {
     use std::{fs::File, io::Read as _};
 
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
@@ -116,7 +116,7 @@ pub(super) fn read_text_nofollow(
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .with_context(|| format!("read {} as text", path.display()))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
 pub(super) fn write_file_nofollow(

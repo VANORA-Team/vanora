@@ -121,8 +121,14 @@ pub(crate) fn process_image_with_options(
     limits.max_image_width = Some(100_000);
     limits.max_image_height = Some(100_000);
     limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES);
-    reader.limits(limits);
+    reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().context("create image decoder")?;
+    // Most decoders do not count the image that they return. The library does
+    // that only in `ImageReader::decode`, which cannot report the orientation.
+    limits
+        .reserve(decoder.total_bytes())
+        .and_then(|()| decoder.set_limits(limits))
+        .context("decode image")?;
     let orientation = match mime_type {
         "image/jpeg" => decoder.orientation().unwrap_or(Orientation::NoTransforms),
         "image/webp" => decoder
@@ -311,4 +317,32 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
         bytes.get(offset..offset + 4)?.try_into().ok()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header of a few bytes can announce more pixels than fit in memory.
+    #[test]
+    fn an_oversized_image_is_refused_before_its_pixels_are_allocated() {
+        // File size, reserved, pixel offset, header size, width, height, planes
+        // and bits per pixel, then fields that can be zero.
+        let fields = [54_u32, 0, 54, 40, 20_000, 20_000, (24 << 16) | 1];
+        let mut bitmap = b"BM".to_vec();
+        for field in fields.into_iter().chain([0; 6]) {
+            bitmap.extend(field.to_le_bytes());
+        }
+
+        let error = process_image(&bitmap, "image/bmp")
+            .err()
+            .expect("the image exceeds the memory limit");
+        assert!(
+            matches!(
+                error.downcast_ref::<image::ImageError>(),
+                Some(image::ImageError::Limits(_))
+            ),
+            "{error:#}"
+        );
+    }
 }

@@ -349,6 +349,7 @@ async fn prepare_file(workspace: &ToolWorkspace, input: &str) -> Result<(PathBuf
     // `.git` metadata; the request string alone cannot show that, so the
     // resolved path is checked before the file is read.
     ensure_target_not_protected(&tool_path)?;
+    workspace.check_target(input, &tool_path)?;
     let Some(path) = workspace.file_system.local_path(&tool_path) else {
         bail!("the lsp tools require a local workspace");
     };

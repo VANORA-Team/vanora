@@ -19,11 +19,12 @@ use crate::runtime::{
     AgentEvent, CancellationToken,
     apply_patch::{self, ChangeLine, PatchOperation, UpdateChunk},
     permissions::Boundary,
-    tool_fs::{ToolPath, ToolWorkspace},
+    tool_fs::{ToolPath, ToolWorkspace, editable_text},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -82,8 +83,10 @@ struct FileState {
     move_to_argument: Option<String>,
     /// The patch argument that last named this file.
     argument: String,
-    /// Content read from disk, when there was a file there when the patch began.
-    disk: Option<String>,
+    /// Bytes read from disk, when there was a file there when the patch began.
+    /// Deleting or replacing a file does not need its text, so these can be in
+    /// any encoding.
+    disk: Option<Vec<u8>>,
     /// Content the patch leaves behind; `None` once the patch deletes the file.
     content: Option<String>,
     /// The hunk text and line counts this patch applied to the file.
@@ -129,7 +132,13 @@ impl Replay {
         self.states.get_mut(path.as_str())
     }
 
-    fn entry(&mut self, target: &ToolPath, argument: &str, disk: Option<String>) -> &mut FileState {
+    /// The state of `target`. The caller sets the content its operation leaves.
+    fn entry(
+        &mut self,
+        target: &ToolPath,
+        argument: &str,
+        disk: Option<Vec<u8>>,
+    ) -> &mut FileState {
         let key = target.as_str().to_owned();
         if !self.states.contains_key(&key) {
             self.order.push(key.clone());
@@ -140,8 +149,8 @@ impl Replay {
                     move_from: None,
                     argument: argument.to_owned(),
                     move_to_argument: None,
-                    disk: disk.clone(),
-                    content: disk,
+                    disk,
+                    content: None,
                     diff: String::new(),
                     added: 0,
                     removed: 0,
@@ -219,6 +228,7 @@ pub(super) async fn apply_patch_tool(
             .await
             .with_context(|| format!("resolve {argument:?} in the patch"))?;
         policy.check(&path)?;
+        workspace.check_target(argument, &path)?;
         resolved.insert(argument, path);
     }
     if cancellation.is_cancelled() {
@@ -339,7 +349,7 @@ async fn apply_operation(
                             file.path
                         );
                     };
-                    let (removed, diff) = removed_diff(&disk);
+                    let (removed, diff) = removed_diff(&String::from_utf8_lossy(&disk));
                     let state = replay.entry(&target, &file.path, Some(disk));
                     state.content = None;
                     state.diff = diff;
@@ -369,12 +379,14 @@ async fn apply_operation(
                 ),
                 None => {
                     let disk = read_disk(workspace, &target).await?;
-                    let Some(content) = disk.clone() else {
+                    let Some(contents) = disk.clone() else {
                         bail!(
                             "Update File for {:?} cannot run: the file does not exist. Add it with '*** Add File: '.",
                             file.path
                         );
                     };
+                    let content = editable_text(contents)
+                        .with_context(|| format!("Update File for {:?} cannot run", file.path))?;
                     (content, disk)
                 }
             };
@@ -410,7 +422,7 @@ async fn commit(
     if let Some(disk) = &state.disk {
         let current = workspace
             .file_system
-            .read_text(&source)
+            .read_for_change(&source)
             .await
             .with_context(|| format!("re-read {}", source.as_str()))?;
         if &current != disk {
@@ -445,7 +457,7 @@ async fn commit(
             .rename(&workspace.root, &source, &state.target, cancellation)
             .await
             .with_context(|| format!("move {} to {}", source.as_str(), state.target.as_str()))?;
-        if state.disk.as_ref() == Some(content) {
+        if state.disk.as_deref() == Some(content.as_bytes()) {
             return Ok(());
         }
         return write_resolved(
@@ -464,7 +476,7 @@ async fn commit(
         });
     }
 
-    if state.disk.as_ref() == Some(content) {
+    if state.disk.as_deref() == Some(content.as_bytes()) {
         return Ok(());
     }
     write_resolved(
@@ -477,15 +489,15 @@ async fn commit(
     .await
 }
 
-/// Read a resolved path's text, reporting absence as `None`.
-async fn read_disk(workspace: &ToolWorkspace, path: &ToolPath) -> Result<Option<String>> {
+/// Read a resolved path's bytes, reporting absence as `None`.
+async fn read_disk(workspace: &ToolWorkspace, path: &ToolPath) -> Result<Option<Vec<u8>>> {
     match workspace.file_system.open_read(path).await {
         Ok(_) => Ok(Some(
             workspace
                 .file_system
-                .read_text(path)
+                .read_for_change(path)
                 .await
-                .with_context(|| format!("read {} as UTF-8 text", path.as_str()))?,
+                .with_context(|| format!("read {}", path.as_str()))?,
         )),
         Err(error)
             if error
@@ -502,11 +514,11 @@ async fn read_disk(workspace: &ToolWorkspace, path: &ToolPath) -> Result<Option<
 ///
 /// An end the file does not have is empty, so a client renders a created file as
 /// an addition and a deleted one as a removal.
-fn editor_text(state: &FileState) -> Option<(&str, &str)> {
-    match (state.disk.as_deref(), state.content.as_deref()) {
-        (Some(old), Some(new)) => Some((old, new)),
-        (Some(old), None) => Some((old, "")),
-        (None, Some(new)) => Some(("", new)),
+fn editor_text(state: &FileState) -> Option<(Cow<'_, str>, &str)> {
+    let old = state.disk.as_deref().map(String::from_utf8_lossy);
+    match (old, state.content.as_deref()) {
+        (Some(old), new) => Some((old, new.unwrap_or_default())),
+        (None, Some(new)) => Some((Cow::Borrowed(""), new)),
         (None, None) => None,
     }
 }

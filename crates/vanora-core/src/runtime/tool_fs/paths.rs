@@ -36,6 +36,36 @@ pub(crate) fn workspace_relative_absolute_path(root: &Path, input: &str) -> Opti
         .then(|| Path::new(".").join(relative))
 }
 
+/// The name below `root` of the file that `input` opens in the folder `cwd` when
+/// no link is on the way, or `None` when that is outside `root`.
+///
+/// Deny and ask rules have to recognize a file under every spelling, so this
+/// follows `..` and `~`, and ignores the letter case of `root` where the system
+/// does. [`workspace_relative_absolute_path`] stays strict for everything that
+/// grants access.
+pub(crate) fn resolved_workspace_path(cwd: &Path, root: &Path, input: &str) -> Option<PathBuf> {
+    let path = normalize_absolute_path(&resolve_path(cwd, input));
+    let root = normalize_absolute_path(root);
+    // A Windows path that has no short form keeps its `\\?\` prefix.
+    path_below(&path, &root)
+        .or_else(|| path_below(dunce::simplified(&path), dunce::simplified(&root)))
+}
+
+fn path_below(path: &Path, root: &Path) -> Option<PathBuf> {
+    let mut below = path.components();
+    for expected in root.components() {
+        let found = below.next()?;
+        let same = found == expected
+            || cfg!(any(windows, target_os = "macos"))
+                && found.as_os_str().to_string_lossy().to_lowercase()
+                    == expected.as_os_str().to_string_lossy().to_lowercase();
+        if !same {
+            return None;
+        }
+    }
+    Some(Path::new(".").join(below.as_path()))
+}
+
 pub(super) fn starts_with_native(path: &Path, root: &Path) -> bool {
     dunce::simplified(path).starts_with(dunce::simplified(root))
 }

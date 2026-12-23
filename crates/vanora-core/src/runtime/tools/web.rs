@@ -22,6 +22,8 @@ const VANORA_SEARCH_ENDPOINT: &str = "https://vanora.dev/v1/alpha/search";
 
 pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Result<String> {
     let client = reqwest::Client::builder()
+        // Many sites refuse a request that does not say what sent it.
+        .user_agent(concat!("Vanora/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         // Proxies may resolve the host themselves, bypassing our resolver.

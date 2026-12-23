@@ -3,6 +3,7 @@
 use super::{
     MAX_SEARCH_OUTPUT_BYTES, MAX_SEARCH_WALK_ENTRIES, append_notices, format_size,
     normalize_glob_pattern, number_arg, string_arg, truncate_to_complete_lines,
+    unreadable_entries_notice,
 };
 use crate::runtime::{
     CancellationToken,
@@ -75,8 +76,11 @@ pub(super) async fn grep_files(
     if is_protected_path(Path::new(search_path.as_str())) {
         return Ok(("No matches found".to_owned(), None));
     }
+    workspace.check_target(input_path, &search_path)?;
     let path_is_directory = workspace.file_system.is_directory(&search_path).await?;
     let mut walk_truncated = false;
+    let mut unreadable = 0usize;
+    let mut withheld = 0usize;
     let mut files: BoxStream<'_, Result<GrepWalkEvent>> = if path_is_directory {
         let glob = glob.as_ref();
         let walk = workspace.file_system.walk_entries_stream(
@@ -123,9 +127,13 @@ pub(super) async fn grep_files(
                     }
                 }
                 ToolWalkStreamEvent::Entry(_) => GrepWalkEvent::Skip,
-                ToolWalkStreamEvent::Finished { truncated } => {
-                    GrepWalkEvent::Finished { truncated }
-                }
+                ToolWalkStreamEvent::Finished {
+                    truncated,
+                    unreadable,
+                } => GrepWalkEvent::Finished {
+                    truncated,
+                    unreadable,
+                },
             })
         }))
     } else {
@@ -146,7 +154,10 @@ pub(super) async fn grep_files(
         };
         Box::pin(stream::iter(vec![
             Ok(event),
-            Ok(GrepWalkEvent::Finished { truncated: false }),
+            Ok(GrepWalkEvent::Finished {
+                truncated: false,
+                unreadable: 0,
+            }),
         ]))
     };
     if cancellation.is_cancelled() {
@@ -170,13 +181,21 @@ pub(super) async fn grep_files(
         let (file_path, display_path) = match event? {
             GrepWalkEvent::File { path, display } => (path, display),
             GrepWalkEvent::Skip => continue,
-            GrepWalkEvent::Finished { truncated } => {
+            GrepWalkEvent::Finished {
+                truncated,
+                unreadable: skipped,
+            } => {
                 walk_truncated = truncated;
+                unreadable += skipped;
                 break;
             }
         };
         if cancellation.is_cancelled() {
             bail!("Operation aborted");
+        }
+        if path_is_directory && workspace.check_target(input_path, &file_path).is_err() {
+            withheld += 1;
+            continue;
         }
         let _path_guard = tokio::select! {
             _ = cancellation.cancelled() => bail!("Operation aborted"),
@@ -201,16 +220,21 @@ pub(super) async fn grep_files(
                     joined = &mut task => joined.context("grep search task failed")?,
                 };
                 search = returned;
-                outcome?
+                outcome
             }
             None => {
                 search
                     .search_streamed_file(workspace, &file_path, &display_path, cancellation)
-                    .await?
+                    .await
             }
         };
-        if matches!(outcome, GrepFileOutcome::Stop) {
-            break;
+        match outcome {
+            Ok(GrepFileOutcome::Continue) => {}
+            Ok(GrepFileOutcome::Stop) => break,
+            // One file of many can be locked by another program or belong to
+            // another user. The others still have their matches.
+            Err(_) if path_is_directory && !cancellation.is_cancelled() => unreadable += 1,
+            Err(error) => return Err(error),
         }
     }
 
@@ -222,6 +246,15 @@ pub(super) async fn grep_files(
         overlong_lines_skipped,
         ..
     } = search;
+    let mut unsearched = Vec::new();
+    if unreadable > 0 {
+        unsearched.push(unreadable_entries_notice(unreadable));
+    }
+    if withheld > 0 {
+        unsearched.push(format!(
+            "{withheld} file(s) were left out because a permission rule covers them"
+        ));
+    }
     if match_count == 0 {
         let mut notices = Vec::new();
         if walk_truncated {
@@ -232,6 +265,7 @@ pub(super) async fn grep_files(
         if overlong_lines_skipped > 0 {
             notices.push(overlong_grep_lines_notice(overlong_lines_skipped));
         }
+        notices.append(&mut unsearched);
         if notices.is_empty() {
             return Ok(("No matches found".to_owned(), None));
         }
@@ -265,6 +299,7 @@ pub(super) async fn grep_files(
             "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries"
         ));
     }
+    notices.append(&mut unsearched);
     append_notices(&mut text, &notices);
     let mut details = json!({});
     if let Some(truncation) = truncation {
@@ -713,6 +748,7 @@ enum GrepWalkEvent {
     Skip,
     Finished {
         truncated: bool,
+        unreadable: usize,
     },
 }
 

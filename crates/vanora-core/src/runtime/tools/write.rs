@@ -27,6 +27,7 @@ pub(super) async fn write_file(
         .resolve_for_write(&workspace.root, path_arg)
         .await?;
     ensure_target_not_protected(&path)?;
+    workspace.check_target(path_arg, &path)?;
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }

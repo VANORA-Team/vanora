@@ -47,7 +47,9 @@ use crate::runtime::{
     CancellationToken, ConstrainedSampling, InteractionClient, InteractionKind,
     InteractionResponse, PermissionDecision,
     model::ToolSpec,
-    permissions::{Boundary, DecisionAction, PermissionCall, SandboxMode, SessionPermissions},
+    permissions::{
+        Boundary, DecisionAction, McpOrigins, PermissionCall, SandboxMode, SessionPermissions,
+    },
     tools::ToolResult,
 };
 
@@ -607,6 +609,8 @@ pub(crate) struct McpClientManager {
     exposures: HashMap<String, McpToolExposure>,
     script_only: HashSet<String>,
     routes: HashMap<String, (usize, String)>,
+    /// Where the session's permission rules look up what a route leads to.
+    origins: McpOrigins,
     resource_servers: Vec<usize>,
     namespace_descriptions: HashMap<String, String>,
     namespace_instructions: HashMap<String, String>,
@@ -629,6 +633,7 @@ impl McpClientManager {
             exposures: HashMap::new(),
             script_only: HashSet::new(),
             routes: HashMap::new(),
+            origins: McpOrigins::default(),
             resource_servers: Vec::new(),
             namespace_descriptions: HashMap::new(),
             namespace_instructions: HashMap::new(),
@@ -685,6 +690,8 @@ impl McpClientManager {
         permissions: &SessionPermissions,
         interaction: Option<&InteractionClient>,
     ) {
+        self.origins = permissions.mcp_origins.clone();
+        self.publish_origins();
         if self.connected {
             self.finish_background_servers().await;
             self.sync_http_notifications().await;
@@ -950,6 +957,7 @@ impl McpClientManager {
         self.exposures = exposures;
         self.script_only = script_only;
         self.routes = routes;
+        self.publish_origins();
         self.resource_servers = resource_servers;
         let resource_exposure = self
             .resource_servers
@@ -962,6 +970,13 @@ impl McpClientManager {
                 self.definitions.push(tool);
             }
         }
+    }
+
+    fn publish_origins(&self) {
+        self.origins.extend(self.routes.keys().filter_map(|name| {
+            let (server, tool) = self.tool_origin(name)?;
+            Some((name.clone(), (server.to_owned(), tool.to_owned())))
+        }));
     }
 
     /// Only announce servers that have passed project approval and can

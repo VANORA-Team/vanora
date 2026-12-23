@@ -1011,8 +1011,16 @@ fn render_text(html: &mut String, text: &str) {
     render_markdown(html, text);
 }
 
+/// Deepest nesting of quotes that is shown as such. Every level is one more
+/// recursion, so a message of nothing but `>` could otherwise use up the stack.
+const MAX_QUOTE_DEPTH: usize = 100;
+
 fn render_markdown(html: &mut String, text: &str) {
     let lines: Vec<&str> = text.lines().collect();
+    render_markdown_lines(html, &lines, 0);
+}
+
+fn render_markdown_lines(html: &mut String, lines: &[&str], quote_depth: usize) {
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
@@ -1058,7 +1066,7 @@ fn render_markdown(html: &mut String, text: &str) {
             index += 1;
             continue;
         }
-        if strip_blockquote(line).is_some() {
+        if quote_depth < MAX_QUOTE_DEPTH && strip_blockquote(line).is_some() {
             let mut quote_lines = Vec::new();
             while index < lines.len() {
                 let Some(quote_line) = strip_blockquote(lines[index]) else {
@@ -1068,7 +1076,7 @@ fn render_markdown(html: &mut String, text: &str) {
                 index += 1;
             }
             html.push_str("<blockquote>");
-            render_markdown(html, &quote_lines.join("\n"));
+            render_markdown_lines(html, &quote_lines, quote_depth + 1);
             html.push_str("</blockquote>");
             continue;
         }
@@ -1858,6 +1866,17 @@ mod tests {
             "<pre class=\"code\"><code class=\"language-rust\">fn main() { &lt;tag&gt; }</code></pre>"
         ));
         assert!(html.contains("default-src 'none'"));
+    }
+
+    /// Rendering recurses into quotes, and whoever writes a message decides how
+    /// deep they are nested. Running out of stack would end the whole process.
+    #[test]
+    fn a_deeply_nested_quote_is_exported_with_its_text() {
+        let quote = format!("{}end", ">".repeat(100_000));
+        let html = render_snapshot(vec![user_entry(None, &quote)]);
+
+        assert!(html.contains("<blockquote>"));
+        assert!(html.contains("&gt;end</p>"));
     }
 
     #[test]

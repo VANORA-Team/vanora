@@ -2,7 +2,7 @@
 
 mod missing_path;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{
     io::ErrorKind,
@@ -22,7 +22,7 @@ use crate::runtime::{CancellationToken, sandbox::resources::FileDenials};
 #[cfg(target_os = "linux")]
 use super::linux_task_files;
 #[cfg(unix)]
-use super::verified_io::{read_text_nofollow, write_file_nofollow};
+use super::verified_io::{read_file_nofollow, write_file_nofollow};
 use super::{
     ToolDirectoryEntry, ToolFileSystem, ToolFileSystemFuture, ToolPath, ToolReadFile,
     ToolWalkAction, ToolWalkEntry, ToolWalkResult, ToolWalkStream, ToolWalkStreamEvent,
@@ -137,6 +137,27 @@ impl ToolFileSystem for LocalToolFileSystem {
 
     fn set_privacy_filter(&self, enabled: bool) {
         self.privacy_filter.store(enabled, Ordering::Release);
+    }
+
+    fn with_own_access(&self) -> Option<Arc<dyn ToolFileSystem>> {
+        let copy = |setting: &AtomicBool| AtomicBool::new(setting.load(Ordering::Acquire));
+        let additional_roots = self
+            .additional_roots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Some(Arc::new(Self {
+            read_outside: copy(&self.read_outside),
+            write_outside: copy(&self.write_outside),
+            privacy_filter: copy(&self.privacy_filter),
+            denials: Arc::clone(&self.denials),
+            #[cfg(unix)]
+            workspace_root: self.workspace_root.clone(),
+            additional_roots: std::sync::RwLock::new(additional_roots),
+            host_task_checkout: self.host_task_checkout.clone(),
+            #[cfg(target_os = "linux")]
+            linux_task_files: self.linux_task_files.clone(),
+        }))
     }
 
     fn local_path(&self, path: &ToolPath) -> Option<PathBuf> {
@@ -658,8 +679,12 @@ impl ToolFileSystem for LocalToolFileSystem {
                             break;
                         }
                     },
-                    ToolWalkStreamEvent::Finished { truncated } => {
+                    ToolWalkStreamEvent::Finished {
+                        truncated,
+                        unreadable,
+                    } => {
                         result.truncated = truncated;
+                        result.unreadable = unreadable;
                         break;
                     }
                 }
@@ -683,7 +708,7 @@ impl ToolFileSystem for LocalToolFileSystem {
         // a channel handoff per entry. A small queue still stops the walk soon
         // after the consumer drops the stream.
         let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<ToolWalkEntry>>(2);
-        let worker = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let worker = tokio::task::spawn_blocking(move || -> Result<(bool, usize)> {
             let walk_root = match &host_task_checkout {
                 Some(checkout) => checked_task_read(&root, checkout)?,
                 None => root,
@@ -717,36 +742,46 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .build();
             let mut scanned_entries = 0usize;
             let mut truncated = false;
+            let mut unreadable = 0usize;
             let mut batch = Vec::with_capacity(WALK_STREAM_BATCH_ENTRIES);
             let mut failure = None;
             for entry in walker {
                 if sender.is_closed() {
-                    return Ok(false);
+                    return Ok((false, unreadable));
                 }
                 if cancellation.is_cancelled() {
                     failure = Some(anyhow::anyhow!("Operation aborted"));
                     break;
                 }
-                let entry = entry
-                    .with_context(|| format!("walk workspace search root {}", walk_root.display()));
                 let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) => {
-                        failure = Some(error);
+                    Ok(entry) if entry.path() == walk_root => continue,
+                    Ok(entry) => Some(entry),
+                    // Without the search root itself there is nothing to search.
+                    Err(error) if error.depth() == Some(0) => {
+                        failure = Some(anyhow::Error::new(error).context(format!(
+                            "walk workspace search root {}",
+                            walk_root.display()
+                        )));
                         break;
                     }
+                    // This concerns no entry, but a pattern in an ignore file
+                    // above the root that has no meaning.
+                    Err(error) if error.depth().is_none() => continue,
+                    Err(_) => None,
                 };
-                if entry.path() == walk_root {
-                    continue;
-                }
-                // Count every visited entry, including symlinks and special
-                // files that are filtered out below, so the cap bounds actual
-                // traversal work instead of only returned candidates.
+                // Count every visited entry, including unreadable ones,
+                // symlinks and special files that are filtered out below, so
+                // the cap bounds actual traversal work instead of only
+                // returned candidates.
                 if scanned_entries >= max_entries {
                     truncated = true;
                     break;
                 }
                 scanned_entries = scanned_entries.saturating_add(1);
+                let Some(entry) = entry else {
+                    unreadable += 1;
+                    continue;
+                };
                 let Some(file_type) = entry.file_type() else {
                     continue;
                 };
@@ -774,14 +809,14 @@ impl ToolFileSystem for LocalToolFileSystem {
                         Vec::with_capacity(WALK_STREAM_BATCH_ENTRIES),
                     );
                     if sender.blocking_send(full).is_err() {
-                        return Ok(false);
+                        return Ok((false, unreadable));
                     }
                 }
             }
             // Deliver the entries walked before the outcome, including an
             // error, so the stream still reports every visited entry first.
             if !batch.is_empty() && sender.blocking_send(batch).is_err() {
-                return Ok(false);
+                return Ok((false, unreadable));
             }
             if let Some(error) = failure {
                 return Err(error);
@@ -789,7 +824,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             if cancellation.is_cancelled() {
                 bail!("Operation aborted");
             }
-            Ok(truncated)
+            Ok((truncated, unreadable))
         });
         let stream = stream::unfold(
             (
@@ -814,20 +849,23 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .await
                     .context("workspace search worker failed")
                     .and_then(|result| result)
-                    .map(|truncated| ToolWalkStreamEvent::Finished { truncated });
+                    .map(|(truncated, unreadable)| ToolWalkStreamEvent::Finished {
+                        truncated,
+                        unreadable,
+                    });
                 Some((event, (receiver, None, batch)))
             },
         );
         Box::pin(stream)
     }
 
-    fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String> {
+    fn read_for_change<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, Vec<u8>> {
         Box::pin(async move {
             #[cfg(target_os = "linux")]
             if let Some(files) = self.linux_task_files.clone() {
                 let path = local_path(path);
                 self.denials.check_read(&path)?;
-                return tokio::task::spawn_blocking(move || files.read_text(&path))
+                return tokio::task::spawn_blocking(move || files.read(&path))
                     .await
                     .context("read Host task edit target")?;
             }
@@ -837,7 +875,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                 let workspace_root = self.workspace_root.clone();
                 let host_task_checkout = self.host_task_checkout.clone();
                 tokio::task::spawn_blocking(move || {
-                    read_text_nofollow(
+                    read_file_nofollow(
                         &path,
                         workspace_root.as_deref(),
                         host_task_checkout.as_deref(),
@@ -847,12 +885,9 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .context("read text file worker failed")?
             }
             #[cfg(not(unix))]
-            {
-                let bytes = fs::read(&path)
-                    .await
-                    .with_context(|| format!("read {} as text", path.display()))?;
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
-            }
+            fs::read(&path)
+                .await
+                .with_context(|| format!("read {} as text", path.display()))
         })
     }
 

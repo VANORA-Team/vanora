@@ -1807,6 +1807,66 @@ async fn mcp_tool_arguments_follow_the_advertised_contract() -> anyhow::Result<(
     Ok(())
 }
 
+/// A rule names a server and a tool. The exposed name of a plugin's server
+/// contains the separator, and a long name is cut, so the rule cannot be
+/// compared with the parts of that name.
+#[tokio::test]
+async fn permission_rules_match_the_server_and_tool_behind_an_exposed_name() {
+    let long = "delete_everything_in_".repeat(4);
+    let longer = format!("{long}test");
+    let server = MockHttpServer::start().await;
+    server.set_tools(vec![
+        mock_tool("delete-repo"),
+        mock_tool("legacy"),
+        mock_tool("list"),
+        mock_tool(&long),
+        mock_tool(&longer),
+    ]);
+    let mut config = McpConfig::default();
+    let mut remote = http_server_config(&server.url);
+    remote.exposure = Some(McpToolExposure::Direct);
+    config.servers.insert("acme__github".to_owned(), remote);
+    let mut manager = McpClientManager::new(config, PathBuf::from("."));
+    let rules = PermissionRules::from_value(&json!({"deny": [
+        "Mcp(acme__github/delete-repo)",
+        format!("Mcp(acme__github/{long})"),
+        // Written after the exposed name, which used to be the only way.
+        "Mcp(acme/github__legacy)",
+    ]}))
+    .unwrap();
+    let permissions = SessionPermissions::new(
+        crate::runtime::permissions::PermissionPreset::FullAccess,
+        rules,
+        true,
+    );
+    manager.connect(&permissions, None).await;
+
+    let mut allowed = manager
+        .definitions()
+        .iter()
+        .filter(|tool| {
+            let call = crate::runtime::model::ToolCall {
+                id: "call".to_owned(),
+                name: tool.name.clone(),
+                input: json!({}),
+                arguments_error: None,
+            };
+            crate::runtime::tools::authorize_without_wait(
+                &call,
+                Path::new("."),
+                &permissions,
+                &HashSet::new(),
+            )
+            .is_ok()
+        })
+        .filter_map(|tool| manager.tool_origin(&tool.name))
+        .map(|(_, tool)| tool.to_owned())
+        .collect::<Vec<_>>();
+    allowed.sort();
+    assert_eq!(allowed, [longer.as_str(), "list"]);
+    manager.close_all().await;
+}
+
 // A tool may be callable over MCP even when its schema would invalidate the
 // entire model request. Check both initial declarations and deferred loading.
 #[tokio::test]

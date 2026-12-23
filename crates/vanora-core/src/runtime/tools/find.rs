@@ -3,6 +3,7 @@
 use super::{
     MAX_SEARCH_OUTPUT_BYTES, MAX_SEARCH_WALK_ENTRIES, append_notices, format_size,
     normalize_glob_pattern, number_arg, string_arg, truncate_to_complete_lines,
+    unreadable_entries_notice,
 };
 use crate::runtime::{
     CancellationToken,
@@ -88,16 +89,11 @@ pub(super) async fn find_files(
         .fold(0usize, |total, (index, path)| {
             total.saturating_add(path.len() + if index == 0 { 0 } else { 1 })
         });
-    if results.is_empty() {
-        if scan_truncated {
-            return Ok(format!(
-                "No files found matching pattern\n\n[search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries]"
-            ));
-        }
-        return Ok("No files found matching pattern".to_owned());
-    }
-
-    let mut output = results.join("\n");
+    let mut output = if results.is_empty() {
+        "No files found matching pattern".to_owned()
+    } else {
+        results.join("\n")
+    };
     let byte_truncated = total_bytes > MAX_SEARCH_OUTPUT_BYTES;
     truncate_to_complete_lines(&mut output, MAX_SEARCH_OUTPUT_BYTES);
     let mut notices = Vec::new();
@@ -114,6 +110,9 @@ pub(super) async fn find_files(
         notices.push(format!(
             "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries"
         ));
+    }
+    if walk.unreadable > 0 {
+        notices.push(unreadable_entries_notice(walk.unreadable));
     }
     append_notices(&mut output, &notices);
     Ok(output)

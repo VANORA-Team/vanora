@@ -2,7 +2,9 @@ use std::{fs, sync::atomic::AtomicBool};
 
 use rstest::rstest;
 
-use crate::runtime::{InteractionEvent, tool_command::LocalToolCommandExecutor};
+use crate::runtime::{
+    InteractionEvent, tool_command::LocalToolCommandExecutor, tool_fs::link_directory,
+};
 
 use super::grep::MAX_GREP_LINE_BYTES;
 use super::*;
@@ -280,6 +282,40 @@ async fn run_call(
     .await)
 }
 
+/// Scripts, plugins, and parallel batches reach a tool only through this
+/// dispatcher once it counts as stateless.
+#[tokio::test]
+async fn every_stateless_tool_can_be_dispatched() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let workspace = ToolWorkspace::local(root)?;
+    let permissions = test_permissions(PermissionMode::Allow);
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let mcp = McpClientManager::empty(root.to_path_buf());
+    for tool in definitions() {
+        if !is_stateless_tool(&tool.name) {
+            continue;
+        }
+        // Without arguments a tool refuses the call before it does anything.
+        let call = tool_call(&tool.name, json!({}));
+        let result = dispatch_stateless(
+            &AuthorizedCall::new(&call, &permissions, Boundary::InsideSandbox),
+            root,
+            &workspace,
+            &executor,
+            None,
+            None,
+            &mcp,
+            &CancellationToken::new(),
+            None,
+            &mut |_| Ok(()),
+        )
+        .await;
+        assert!(result.is_some(), "{} cannot be dispatched", tool.name);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn apply_patch_adds_updates_moves_and_deletes_in_one_call() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -447,6 +483,60 @@ async fn a_patch_replaces_an_existing_file_like_codex() -> Result<()> {
         "{}",
         result.content
     );
+    Ok(())
+}
+
+/// A changed file is written back as a whole, so what its text cannot hold
+/// would be lost far away from the change.
+#[tokio::test]
+async fn a_file_in_another_encoding_is_not_rewritten_as_utf8() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let file = root.join("config.ini");
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = test_permissions(PermissionMode::Allow);
+    let edit = tool_call(
+        "edit",
+        json!({"path": "config.ini", "oldText": "port=1", "newText": "port=2"}),
+    );
+    let patch = "*** Begin Patch\n*** Update File: config.ini\n@@\n-port=1\n+port=2\n*** End Patch";
+    let update = tool_call(APPLY_PATCH_TOOL_NAME, json!({"input": patch}));
+
+    // The name is written in GBK.
+    let gbk = b"name=\xc4\xe3\xba\xc3\nport=1\n";
+    fs::write(&file, gbk)?;
+    for call in [&edit, &update] {
+        let result = run_call(&root, &workspace, &permissions, call).await?;
+        assert!(
+            result.is_error && result.content.contains("UTF-8"),
+            "{}",
+            result.content
+        );
+        assert_eq!(fs::read(&file)?, gbk);
+    }
+
+    // Replacing or deleting the whole file does not need its text.
+    for (patch, left) in [
+        ("*** Add File: config.ini\n+port=2", Some("port=2\n")),
+        ("*** Delete File: config.ini", None),
+    ] {
+        fs::write(&file, gbk)?;
+        let patch = format!("*** Begin Patch\n{patch}\n*** End Patch");
+        let result = run_patch(&root, &workspace, &permissions, &patch).await?;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(fs::read_to_string(&file).ok().as_deref(), left);
+    }
+
+    // A byte order mark and CRLF line endings are no other encoding.
+    for call in [&edit, &update] {
+        fs::write(&file, "\u{feff}name=你好\r\nport=1\r\n")?;
+        let result = run_call(&root, &workspace, &permissions, call).await?;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(
+            fs::read_to_string(&file)?,
+            "\u{feff}name=你好\r\nport=2\r\n"
+        );
+    }
     Ok(())
 }
 
@@ -746,12 +836,111 @@ fn absolute_workspace_file_calls_keep_path_rules() -> Result<()> {
                 "{name} {path:?} should require approval"
             );
         }
-        let call = tool_call(name, json!({"path": root.join("private/notes.png")}));
+        let mut denied = vec![
+            root.join("private/notes.png"),
+            root.join("src/../private/notes.png"),
+            PathBuf::from("src/../private/notes.png"),
+        ];
+        if cfg!(any(windows, target_os = "macos")) {
+            let shouted = PathBuf::from(root.to_string_lossy().to_uppercase());
+            denied.extend([
+                PathBuf::from("Private/notes.png"),
+                shouted.join("private/notes.png"),
+            ]);
+        }
+        for path in denied {
+            let call = tool_call(name, json!({"path": path}));
+            assert!(
+                authorize_without_wait(&call, &root, &permissions, &grants).is_err(),
+                "{name} {path:?} should be denied"
+            );
+        }
+    }
+    // Other tools show what is in a file, and a patch names its files in its
+    // text.
+    let patch = "*** Begin Patch\n*** Delete File: src/../private/notes.txt\n*** End Patch\n";
+    for call in [
+        tool_call(
+            "grep",
+            json!({"pattern": "key", "path": "src/../private/notes.txt"}),
+        ),
+        tool_call(
+            "lsp",
+            json!({"operation": "document_symbols", "path": "src/../private/notes.txt"}),
+        ),
+        tool_call(APPLY_PATCH_TOOL_NAME, json!({"input": patch})),
+    ] {
         assert!(
             authorize_without_wait(&call, &root, &permissions, &grants).is_err(),
-            "{name} private/notes.png should be denied"
+            "{} src/../private/notes.txt should be denied",
+            call.name
         );
     }
+    Ok(())
+}
+
+/// A link is one more name for the files behind it, which no rule spells.
+#[tokio::test]
+async fn path_rules_follow_links_to_the_files_they_name() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    for (folder, file) in [
+        ("private", "key.txt"),
+        ("drafts", "note.txt"),
+        ("public", "readme.txt"),
+    ] {
+        fs::create_dir(root.join(folder))?;
+        fs::write(root.join(folder).join(file), "needle\n")?;
+    }
+    link_directory(&root.join("private"), &root.join("denied"))?;
+    link_directory(&root.join("drafts"), &root.join("asked"))?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let rules = PermissionRules::from_value(&json!({
+        "deny": ["Read(private/**)", "Write(private/**)", "Edit(private/**)"],
+        "ask": ["Read(drafts/**)"],
+    }))?;
+    let permissions = SessionPermissions::new(PermissionPreset::FullAccess, rules, false);
+
+    let patch = "*** Begin Patch\n*** Delete File: denied/key.txt\n*** End Patch\n";
+    for call in [
+        tool_call("read", json!({"path": "denied/key.txt"})),
+        // Nobody was asked about the file that this opens.
+        tool_call("read", json!({"path": "asked/note.txt"})),
+        tool_call(
+            "grep",
+            json!({"pattern": "needle", "path": "denied/key.txt"}),
+        ),
+        tool_call("write", json!({"path": "denied/new.txt", "content": "x"})),
+        tool_call(
+            "edit",
+            json!({"path": "denied/key.txt", "oldText": "needle", "newText": "x"}),
+        ),
+        tool_call(APPLY_PATCH_TOOL_NAME, json!({"input": patch})),
+    ] {
+        let result = run_call(&root, &workspace, &permissions, &call).await?;
+        assert!(
+            result.is_error && result.content.contains("permission rule"),
+            "{}: {}",
+            call.name,
+            result.content
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("private/key.txt"))?,
+        "needle\n"
+    );
+    assert!(!root.join("private/new.txt").exists());
+
+    // A search of the whole workspace leaves both folders out.
+    let search = tool_call("grep", json!({"pattern": "needle"}));
+    let result = run_call(&root, &workspace, &permissions, &search).await?;
+    assert!(
+        result.content.contains("public/readme.txt")
+            && !result.content.contains("key.txt")
+            && !result.content.contains("note.txt"),
+        "{}",
+        result.content
+    );
     Ok(())
 }
 
@@ -1220,6 +1409,7 @@ async fn bash_rejects_explicit_wait_commands_but_allows_literal_data() -> Result
         "wait",
         "if true; then sleep 0; fi",
         "bash -lc 'command sleep 0'",
+        "nice -n 5 timeout 9 sleep 0",
     ] {
         let call = tool_call("bash", json!({"command": command}));
         let error = authorize_without_wait(&call, &root, &permissions, &HashSet::new())
@@ -1231,7 +1421,7 @@ async fn bash_rejects_explicit_wait_commands_but_allows_literal_data() -> Result
         );
     }
     let result = run_shell(
-        &json!({"command": "printf '%s' 'literal; sleep 0'"}),
+        &json!({"command": "command -v sleep; printf '%s' 'literal; sleep 0'"}),
         &root,
         &executor,
         None,
@@ -1649,6 +1839,63 @@ async fn grep_skips_an_overlong_line_and_continues() -> Result<()> {
     Ok(())
 }
 
+/// One entry that cannot be read must not hide the matches in all the others.
+#[tokio::test]
+async fn a_search_goes_on_past_what_it_cannot_read() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    // The brace is never closed. The walk reports a pattern like this as an
+    // error when the ignore file is above the folder that is searched.
+    fs::write(directory.path().join(".gitignore"), "broken{\n")?;
+    let root = directory.path().join("workspace");
+    let (closed, locked) = (root.join("closed"), root.join("locked.txt"));
+    fs::create_dir_all(&closed)?;
+    fs::write(root.join("open.txt"), "needle\n")?;
+    fs::write(&locked, "needle\n")?;
+    #[cfg(unix)]
+    let set_mode = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(mode))?;
+        fs::set_permissions(&closed, fs::Permissions::from_mode(mode))
+    };
+    #[cfg(unix)]
+    set_mode(0)?;
+    #[cfg(windows)]
+    let _exclusive = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)?
+    };
+    // An administrator can read all of it, and nothing is left out then.
+    let skipped = [
+        fs::File::open(&locked).is_err(),
+        fs::read_dir(&closed).is_err(),
+    ];
+
+    let workspace = ToolWorkspace::local(&root)?;
+    let cancellation = CancellationToken::new();
+    let matches = grep_files(&json!({"pattern": "needle"}), &workspace, &cancellation).await;
+    let found = find_files(&json!({"pattern": "*.txt"}), &workspace, &cancellation).await;
+    #[cfg(unix)]
+    set_mode(0o700)?;
+
+    let (matches, _) = matches?;
+    assert!(matches.contains("open.txt"), "{matches}");
+    let count = skipped.iter().filter(|skipped| **skipped).count();
+    assert_eq!(
+        matches.contains(&format!("{count} file(s)")),
+        count > 0,
+        "{matches}"
+    );
+    let found = found?;
+    assert!(
+        found.contains("open.txt") && found.contains("locked.txt"),
+        "{found}"
+    );
+    Ok(())
+}
+
 /// Models copy a search result into the next call, which resolves it from the
 /// working directory and not from the folder that was searched.
 #[tokio::test]
@@ -1791,9 +2038,10 @@ async fn a_missing_path_error_ignores_files_that_read_rules_deny(
             );
             errors.push(result.content);
         }
-        // Only `read` is refused outright below the denied folder. The other
-        // tools name the deepest folder, which stops above a denied one.
-        if tool != "read" {
+        // Only `read` and `grep` are refused outright below the denied folder.
+        // The other tools name the deepest folder, which stops above a denied
+        // one.
+        if !matches!(tool, "read" | "grep") {
             input["path"] = json!("secrets/tools/missing.txt");
             let call = tool_call(tool, input.clone());
             let result = run_call(&root, &workspace, &permissions, &call).await?;

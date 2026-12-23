@@ -161,6 +161,9 @@ impl Request {
             authorized.host_task_checkout.as_deref(),
             authorized.boundary,
         )?;
+        authorized
+            .file_workspace(root, workspace)
+            .check_target(&self.path, &path)?;
         let local = workspace
             .file_system
             .local_path(&path)

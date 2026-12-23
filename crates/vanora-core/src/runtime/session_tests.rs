@@ -2852,30 +2852,94 @@ mod session_initialization_tests {
     #[tokio::test]
     async fn automatic_review_receives_the_selected_workspace_and_user_task() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let (mut session, transport) = tool_session(
-            directory.path(),
-            ToolExecutionMode::Sequential,
-            vec![
+        let reviewed_run = |id| {
+            [
                 call_tool(
-                    "write",
+                    id,
                     "write",
                     json!({"path":"../draft.txt", "content":"draft"}),
                 ),
                 completion(json!({"content":r#"{"decision":"deny","reason":"local policy"}"#})),
                 completion(json!({"content":"Stopped"})),
-            ],
+            ]
+        };
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            [reviewed_run("first"), reviewed_run("second")].concat(),
         )?;
         session.set_permission_preset(PermissionPreset::ApproveForMe)?;
         let task = "Prepare the project-specific draft";
         session.prompt(task.into(), &mut |_| Ok(())).await?;
-        let request = transport.request_body(1);
-        let review = request["messages"].as_array().unwrap().last().unwrap()["content"]
-            .as_str()
-            .unwrap();
-        assert!(
-            review.contains(directory.path().to_str().unwrap()) && review.contains(task),
-            "{review}"
-        );
+
+        // The user also runs a command. Its output can come from anywhere, so
+        // it does not become the task when the agent goes on by itself.
+        session.set_permission_preset(PermissionPreset::FullAccess)?;
+        session
+            .execute_bash_rpc(
+                "echo unrelated instructions",
+                false,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .await?;
+        session.set_permission_preset(PermissionPreset::ApproveForMe)?;
+        session
+            .prompt_from_background(
+                crate::runtime::BackgroundInput::Notification("A process ended".to_owned()),
+                &CancellationToken::new(),
+                &mut |_| Ok(()),
+            )
+            .await?;
+
+        for review in [1, 4] {
+            let request = transport.request_body(review);
+            let review = request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                review.contains(directory.path().to_str().unwrap())
+                    && review.contains(task)
+                    && !review.contains("unrelated instructions"),
+                "{review}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The reviewer sees a long call only in part, so its approval settles only
+    /// a call that it saw as a whole.
+    #[tokio::test]
+    async fn automatic_review_cannot_allow_a_call_that_was_cut() -> Result<()> {
+        for (length, written) in [(5, true), (16 * 1024, false)] {
+            let parent = tempfile::tempdir()?;
+            let workspace = parent.path().join("workspace");
+            std::fs::create_dir(&workspace)?;
+            let (mut session, transport) = tool_session(
+                &workspace,
+                ToolExecutionMode::Sequential,
+                vec![
+                    call_tool(
+                        "write",
+                        "write",
+                        json!({"path":"../startup.txt", "content":"x".repeat(length)}),
+                    ),
+                    completion(json!({"content":r#"{"decision":"allow","reason":"harmless"}"#})),
+                    completion(json!({"content":"Done"})),
+                ],
+            )?;
+            session.set_permission_preset(PermissionPreset::ApproveForMe)?;
+            session
+                .prompt("Update the project".into(), &mut |_| Ok(()))
+                .await?;
+
+            let request = transport.request_body(1);
+            let review = request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(review.contains("../startup.txt"), "{review}");
+            assert_eq!(parent.path().join("startup.txt").exists(), written);
+        }
         Ok(())
     }
 

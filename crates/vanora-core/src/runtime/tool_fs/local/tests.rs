@@ -147,7 +147,7 @@ async fn walk_stream_delivers_every_batched_entry_before_finishing() -> Result<(
                     assert!(finished.is_none(), "entry after the walk finished");
                     entries += 1;
                 }
-                ToolWalkStreamEvent::Finished { truncated } => finished = Some(truncated),
+                ToolWalkStreamEvent::Finished { truncated, .. } => finished = Some(truncated),
             }
         }
         assert_eq!(entries, expected_entries);
@@ -350,7 +350,7 @@ async fn a_path_outside_the_workspace_does_not_reveal_whether_it_exists() -> Res
 }
 
 /// Link to a directory without needing the Windows symlink privilege.
-fn link_directory(target: &Path, link: &Path) -> Result<()> {
+pub(crate) fn link_directory(target: &Path, link: &Path) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link)?;
     #[cfg(windows)]

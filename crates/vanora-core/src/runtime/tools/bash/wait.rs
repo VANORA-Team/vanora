@@ -2,7 +2,10 @@
 
 use std::borrow::Cow;
 
-use crate::runtime::tool_shell::ToolShellKind;
+use crate::runtime::{
+    command_words::{command_starts, program_name, same_program, shell_script},
+    tool_shell::ToolShellKind,
+};
 
 pub(super) fn explicit_wait(command: &str, shell: ToolShellKind) -> Option<&'static str> {
     let mut scripts = vec![(Cow::Borrowed(command), shell)];
@@ -18,76 +21,29 @@ pub(super) fn explicit_wait(command: &str, shell: ToolShellKind) -> Option<&'sta
                     None => segment,
                 }
             } else {
-                // These unquoted shell keywords can precede a simple command.
-                let mut command = segment;
-                while let Some((word, rest)) = command.split_once(char::is_whitespace) {
-                    if !matches!(
-                        word,
-                        "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "{"
-                    ) {
-                        break;
-                    }
-                    command = rest.trim_start();
-                }
-                command
+                segment
             };
             let Ok(words) = shell_words::split(command) else {
                 continue;
             };
-            let Some((program, args)) = command_words(&words) else {
+            let starts = command_starts(&words).collect::<Vec<_>>();
+            if let Some([nested, ..]) = starts.iter().copied().find_map(shell_script) {
+                scripts.push((Cow::Owned(nested.clone()), ToolShellKind::UnixBash));
+                continue;
+            }
+            let Some(program) = starts.last().and_then(|start| start.first()) else {
                 continue;
             };
-            let name = if shell == ToolShellKind::UnixBash {
-                Cow::Borrowed(program.rsplit('/').next().unwrap_or(program))
-            } else {
-                Cow::Owned(
-                    program
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(program)
-                        .to_ascii_lowercase(),
-                )
-            };
-            let executable = if shell == ToolShellKind::UnixBash {
-                name.as_ref()
-            } else {
-                name.strip_suffix(".exe").unwrap_or(&name)
-            };
-            match executable {
-                "sleep" => return Some("sleep"),
-                "wait" if standalone => return Some("wait"),
-                "start-sleep" if powershell => return Some("Start-Sleep"),
-                "bash" | "sh" | "dash" | "zsh" => {
-                    let script_argument = args
-                        .iter()
-                        .take_while(|arg| arg.starts_with('-') && arg.as_str() != "--")
-                        .position(|arg| !arg.starts_with("--") && arg[1..].contains('c'));
-                    if let Some(script) = script_argument.and_then(|index| args.get(index + 1)) {
-                        scripts.push((Cow::Owned(script.clone()), ToolShellKind::UnixBash));
-                    }
-                }
-                _ => {}
+            let program = program_name(program);
+            if same_program(program, "sleep") {
+                return Some("sleep");
             }
-        }
-    }
-    None
-}
-
-fn command_words(mut words: &[String]) -> Option<(&str, &[String])> {
-    while let Some((program, args)) = words.split_first() {
-        let assignment = program.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        });
-        if assignment || matches!(program.as_str(), "env" | "command" | "builtin" | "exec") {
-            words = match args {
-                [option, rest @ ..] if option == "--" => rest,
-                _ => args,
-            };
-        } else {
-            return Some((program, args));
+            if standalone && same_program(program, "wait") {
+                return Some("wait");
+            }
+            if powershell && program.eq_ignore_ascii_case("Start-Sleep") {
+                return Some("Start-Sleep");
+            }
         }
     }
     None

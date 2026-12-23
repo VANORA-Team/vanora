@@ -396,14 +396,16 @@ impl SettleContext<'_> {
             additional_roots: &authorized.additional_workspace_roots,
             host_task_checkout: authorized.host_task_checkout.as_deref(),
         };
-        let file_system = &self.workspace.file_system;
+        let workspace = authorized.file_workspace(self.root, self.workspace);
         let mut targets = Vec::with_capacity(changes.len());
         for change in changes {
-            let target = file_system
-                .resolve_for_write(&self.workspace.root, &change.argument)
+            let target = workspace
+                .file_system
+                .resolve_for_write(&workspace.root, &change.argument)
                 .await
                 .with_context(|| format!("resolve {}", change.argument))?;
             policy.check(&target)?;
+            workspace.check_target(&change.argument, &target)?;
             targets.push(target);
         }
         let _locks = tokio::select! {

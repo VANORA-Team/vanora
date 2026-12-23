@@ -935,7 +935,13 @@ pub(crate) async fn get_permissions(
         let global_path = user_config_dir.join("permissions.json");
         let project_path = workspace_config_path(&workspace, "permissions.json")?;
         let (_, global) = read_permissions_file(&global_path, ConfigScope::Global)?;
-        let (_, project) = read_permissions_file(&project_path, ConfigScope::Project)?;
+        // The home folder as a workspace has no project file. What is there is
+        // the user's own.
+        let project = if crate::runtime::permissions::is_same_file(&global_path, &project_path) {
+            Vec::new()
+        } else {
+            read_permissions_file(&project_path, ConfigScope::Project)?.1
+        };
         let mut all = global.clone();
         all.extend(project.clone());
         let presets = crate::runtime::permissions::PermissionPreset::ALL

@@ -842,12 +842,6 @@ where
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
-        "web_fetch" => {
-            return match Box::pin(web::fetch(&call.input, cancellation)).await {
-                Ok(text) => finalize_tool_result(ToolResult::text(text, false)),
-                Err(error) => error_result(format!("tool error: {error:#}")),
-            };
-        }
         "agent" => {
             return match Box::pin(run_task_tool(
                 "dispatch",
@@ -1352,6 +1346,7 @@ async fn dispatch_stateless(
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Option<ToolResult> {
     let call = authorized.call();
+    let workspace = &authorized.file_workspace(root, workspace);
     if is_mcp_resource_tool(&call.name) {
         return Some(finalize_tool_result(
             execute_mcp_resource_tool(
@@ -1557,6 +1552,7 @@ async fn dispatch_stateless(
                 },
             );
         }
+        "web_fetch" => Box::pin(web::fetch(&call.input, cancellation)).await,
         "web_search" => match authorized.web_search.as_ref() {
             Some(session) => Box::pin(web::search(&call.input, cancellation, session)).await,
             None => Err(anyhow::anyhow!(
@@ -1634,7 +1630,8 @@ pub(crate) struct AuthorizedCall {
     /// sandbox, so starting one is decided where the server is chosen.
     language_server_permissions: Option<Box<SessionPermissions>>,
     /// The permissions a file tool was authorized under. They decide which
-    /// other paths the error for a missing one may name.
+    /// other paths the error for a missing one may name, and whether the file
+    /// that a path leads to may be used.
     file_permissions: Option<Box<SessionPermissions>>,
     web_search: Option<SearchSession>,
     action_review: ActionReview,
@@ -1660,7 +1657,17 @@ impl AuthorizedCall {
                 .then(|| Box::new(permissions.clone())),
             file_permissions: matches!(
                 call.name.as_str(),
-                "read" | "edit" | "ls" | "grep" | "find" | "lsp"
+                "read"
+                    | "write"
+                    | "edit"
+                    | "ls"
+                    | "grep"
+                    | "find"
+                    | "lsp"
+                    | "lsp_diagnostics"
+                    | "image_generate"
+                    | APPLY_PATCH_TOOL_NAME
+                    | INTEGRATE_APPROVAL_NAME
             )
             .then(|| Box::new(permissions.clone())),
             web_search: (call.name == "web_search").then(|| permissions.web_search.clone()),
@@ -3728,6 +3735,8 @@ async fn execute_unisolated_work(
     run: Option<RunHandle>,
     resume: Option<&SubagentResumePlan>,
 ) -> Result<(String, bool)> {
+    // The parent goes on with its own access while these children only read.
+    let workspace = workspace.with_own_access();
     let background_subagents = background_subagents.cloned();
     let selected = resume.and_then(|plan| plan.selection(run.as_ref()));
     let results = execute_selected_subagent_invocation(&invocation, selected, |index, task| {
@@ -4818,6 +4827,11 @@ fn append_notices(output: &mut String, notices: &[String]) {
         output.push_str(&notices.join(". "));
         output.push(']');
     }
+}
+
+/// Say that a search did not cover everything below its folder.
+fn unreadable_entries_notice(count: usize) -> String {
+    format!("{count} file(s) or folder(s) could not be read and were skipped")
 }
 
 pub(crate) fn format_size(bytes: usize) -> String {

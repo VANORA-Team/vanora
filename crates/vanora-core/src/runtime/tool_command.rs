@@ -843,12 +843,18 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
             .remove(id);
         // A command that ended by itself leaves the processes it put in the
         // background running, such as a server started with `&`. Its Windows
-        // job still holds them, so ending the job would end them too. What an
-        // application on the desktop started ends with its session.
-        if let Some(session) = session
-            && (session.desktop.is_some() || !session.exited.load(Ordering::Acquire))
-        {
-            session.terminate_process_tree();
+        // job or process group still holds them, so ending that would end them
+        // too. What an application on the desktop started ends with its session.
+        if let Some(session) = session {
+            let ended_by_itself =
+                session.desktop.is_none() && session.exited.load(Ordering::Acquire);
+            if !ended_by_itself {
+                session.terminate_process_tree();
+            }
+            #[cfg(unix)]
+            if ended_by_itself {
+                session.group.release();
+            }
         }
     }
 
@@ -1050,7 +1056,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     process_id,
                     job,
                     sequence,
-                    desktop.map(|(_, lease)| DesktopLifetime::new(lease, process_id)),
+                    desktop.map(|(_, lease)| DesktopLifetime::new(lease)),
                 ));
                 sessions.insert(id.clone(), Arc::clone(&session));
                 (id, session, stdout, stderr, child, terminate_rx)
@@ -1276,7 +1282,7 @@ impl LocalToolCommandExecutor {
                 process_id,
                 job,
                 sequence,
-                desktop.map(|(_, lease)| DesktopLifetime::new(lease, process_id)),
+                desktop.map(|(_, lease)| DesktopLifetime::new(lease)),
             ));
             sessions.insert(id.clone(), Arc::clone(&session));
             (id, session, reader, child)
@@ -1440,6 +1446,8 @@ struct LocalCommandSession {
     process_id: Option<u32>,
     /// The Windows job holding the command's processes, when it has one.
     job: Option<CommandJob>,
+    #[cfg(unix)]
+    group: ProcessGroup,
     /// Set once the shell process has exited, before its handle is closed
     /// and its process ID can name another process.
     exited: AtomicBool,
@@ -1451,20 +1459,14 @@ struct DesktopLifetime {
     lease: CancellationToken,
     stop: CancellationToken,
     released: AtomicBool,
-    #[cfg(unix)]
-    group: StdMutex<Option<u32>>,
 }
 
 impl DesktopLifetime {
-    fn new(lease: &CancellationToken, process_id: Option<u32>) -> Self {
-        #[cfg(not(unix))]
-        let _ = process_id;
+    fn new(lease: &CancellationToken) -> Self {
         Self {
             lease: lease.clone(),
             stop: CancellationToken::new(),
             released: AtomicBool::new(false),
-            #[cfg(unix)]
-            group: StdMutex::new(process_id),
         }
     }
 
@@ -1474,32 +1476,67 @@ impl DesktopLifetime {
             () = self.stop.cancelled() => {},
         }
     }
+}
 
-    #[cfg(unix)]
-    fn end_group(&self) {
-        let mut group = self.group.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(id) = group.take() {
-            terminate_process_tree(id);
-        }
-    }
+/// The process group of a session's shell and of what the shell started.
+///
+/// Its ID is the process ID of the shell. That number stays reserved after the
+/// shell has exited, until the shell is reaped, and can name unrelated processes
+/// afterwards. An exited shell is therefore kept unreaped while its group may
+/// still have to be signalled (see [`retain_process_group`]).
+#[cfg(unix)]
+struct ProcessGroup {
+    /// `None` once the shell may be reaped.
+    id: StdMutex<Option<u32>>,
+    /// Cancelled when no later signal is wanted.
+    done: CancellationToken,
 }
 
 #[cfg(unix)]
-struct DesktopGroupGuard(Arc<LocalCommandSession>);
+impl ProcessGroup {
+    fn new(id: Option<u32>) -> Self {
+        Self {
+            id: StdMutex::new(id),
+            done: CancellationToken::new(),
+        }
+    }
+
+    /// Kill the group. Returns false when that was not possible.
+    fn end(&self) -> bool {
+        let id = self.id.lock().unwrap_or_else(PoisonError::into_inner);
+        let ended = id.is_some_and(terminate_process_tree);
+        self.done.cancel();
+        ended
+    }
+
+    /// Leave whatever is still in the group alone, so that the shell can be
+    /// reaped.
+    fn release(&self) {
+        self.id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.done.cancel();
+    }
+}
+
+/// Ends the group of a session whose waiter is dropped before the shell was
+/// reaped, which happens when the runtime shuts down.
+#[cfg(unix)]
+struct ProcessGroupGuard(Arc<LocalCommandSession>);
 
 #[cfg(unix)]
-impl Drop for DesktopGroupGuard {
+impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        if let Some(desktop) = self.0.desktop.as_ref() {
-            desktop.end_group();
-        }
+        self.0.group.end();
+        self.0.group.release();
     }
 }
 
 struct WaitableChild<T> {
     // Drop the process-group guard before the child can be reaped.
     #[cfg(unix)]
-    _group: Option<DesktopGroupGuard>,
+    _group: ProcessGroupGuard,
     child: T,
 }
 
@@ -1509,10 +1546,7 @@ impl<T> WaitableChild<T> {
         let _ = session;
         Self {
             #[cfg(unix)]
-            _group: session
-                .desktop
-                .as_ref()
-                .map(|_| DesktopGroupGuard(Arc::clone(session))),
+            _group: ProcessGroupGuard(Arc::clone(session)),
             child,
         }
     }
@@ -1583,6 +1617,8 @@ impl LocalCommandSession {
             notify: Notify::new(),
             terminate,
             process_id,
+            #[cfg(unix)]
+            group: ProcessGroup::new(process_id),
             job,
             exited: AtomicBool::new(false),
             sequence,
@@ -1625,6 +1661,8 @@ impl LocalCommandSession {
             notify: Notify::new(),
             terminate,
             process_id,
+            #[cfg(unix)]
+            group: ProcessGroup::new(process_id),
             job,
             exited: AtomicBool::new(false),
             sequence,
@@ -1657,30 +1695,43 @@ impl LocalCommandSession {
         }
     }
 
-    fn terminate_process_tree(&self) {
-        if let Some(desktop) = &self.desktop {
-            #[cfg(unix)]
-            {
-                desktop.end_group();
-                desktop.stop.cancel();
+    /// Wait until no process holds the command's output open any more.
+    #[cfg(unix)]
+    async fn output_closed(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.state.lock().await.readers_remaining == 0 {
                 return;
             }
-            #[cfg(not(unix))]
+            notified.await;
+        }
+    }
+
+    fn terminate_process_tree(&self) {
+        #[cfg(unix)]
+        let ended = self.group.end();
+        if let Some(desktop) = &self.desktop {
             desktop.stop.cancel();
+        }
+        #[cfg(unix)]
+        if ended {
+            return;
         }
         if self.job.as_ref().is_some_and(CommandJob::terminate) {
             return;
         }
-        // Once the child process has been reaped, its PID/PGID may already be
-        // reused by an unrelated process on both Unix and Windows. Skip
-        // signaling the old identifier to avoid terminating an unrelated group.
-        if self.exited.load(Ordering::Acquire) {
-            return;
-        }
-        if let Some(process_id) = self.process_id
-            && terminate_process_tree(process_id)
+        #[cfg(not(unix))]
         {
-            return;
+            // Once the shell process has exited, its ID can already name an
+            // unrelated process.
+            if self.exited.load(Ordering::Acquire) {
+                return;
+            }
+            if self.process_id.is_some_and(terminate_process_tree) {
+                return;
+            }
         }
         let _ = self.terminate.send(());
     }
@@ -1849,7 +1900,7 @@ fn spawn_pty_child_waiter(
     let mut child = WaitableChild::new(child, &session);
     tokio::spawn(async move {
         #[cfg(unix)]
-        retain_desktop_group(&session, true).await;
+        retain_process_group(&session, true).await;
         let waiter_session = Arc::clone(&session);
         let Ok(status) = tokio::task::spawn_blocking(move || {
             let status = child.child().wait();
@@ -1899,7 +1950,7 @@ fn spawn_child_waiter(
     let mut child = WaitableChild::new(child, &session);
     tokio::spawn(async move {
         #[cfg(unix)]
-        retain_desktop_group(&session, false).await;
+        retain_process_group(&session, false).await;
         let status = loop {
             tokio::select! {
                 status = child.child().wait() => break status,
@@ -1920,17 +1971,17 @@ fn spawn_child_waiter(
     });
 }
 
+/// Wait for the shell to exit and record that without reaping it. Returns when
+/// the shell can be reaped, because nothing that it left behind has to be ended
+/// with the session any more.
 #[cfg(unix)]
-async fn retain_desktop_group(session: &LocalCommandSession, tty: bool) {
+async fn retain_process_group(session: &LocalCommandSession, tty: bool) {
     use rustix::{
         io::Errno,
         process::{Pid, WaitId, WaitIdOptions, waitid},
     };
     use tokio::signal::unix::{SignalKind, signal};
 
-    let Some(desktop) = &session.desktop else {
-        return;
-    };
     let Some(pid) = session
         .process_id
         .and_then(|raw| Pid::from_raw(i32::try_from(raw).ok()?))
@@ -1938,11 +1989,13 @@ async fn retain_desktop_group(session: &LocalCommandSession, tty: bool) {
         return;
     };
     let mut exits = signal(SignalKind::child()).ok();
-    let end = desktop.end_requested();
-    tokio::pin!(end);
-    // A GUI process can outlive its launcher and close both output pipes.
-    // Observe the launcher status without reaping it. Its PID reserves the
-    // process group until we terminate the desktop lease's descendants.
+    let desktop_end = async {
+        match &session.desktop {
+            Some(desktop) => desktop.end_requested().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(desktop_end);
     loop {
         // Some Unix platforms expose a non-Send status. Keep only the exit code across the awaits.
         let exit = waitid(
@@ -1951,7 +2004,10 @@ async fn retain_desktop_group(session: &LocalCommandSession, tty: bool) {
         )
         .map(|result| {
             result.map(|status| {
-                status.exit_status().or_else(|| {
+                // `waitid` can report the whole number that was passed to
+                // `exit`. Every other wait keeps its lowest byte.
+                let code = status.exit_status().map(|code| code & 0xff);
+                code.or_else(|| {
                     if tty {
                         None
                     } else {
@@ -1962,25 +2018,21 @@ async fn retain_desktop_group(session: &LocalCommandSession, tty: bool) {
         });
         match exit {
             Ok(Some(code)) => {
+                session.exited.store(true, Ordering::Release);
                 session.record_exit(code).await;
-                end.await;
                 break;
             }
             Ok(None) => {}
             Err(Errno::INTR) => continue,
             Err(_) => {
-                // Without a waitable launcher there is no owned group to signal.
-                desktop
-                    .group
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
+                // Without a waitable shell there is no owned group to signal.
+                session.group.release();
                 return;
             }
         }
         tokio::select! {
             biased;
-            () = &mut end => break,
+            () = &mut desktop_end => break,
             () = async {
                 if let Some(exits) = &mut exits {
                     exits.recv().await;
@@ -1990,7 +2042,20 @@ async fn retain_desktop_group(session: &LocalCommandSession, tty: bool) {
             } => {},
         }
     }
-    desktop.end_group();
+    match &session.desktop {
+        // A GUI process can outlive its launcher and close both output pipes.
+        Some(desktop) => {
+            desktop.end_requested().await;
+            session.group.end();
+        }
+        // A process that a command leaves in the background belongs to the
+        // session while it holds the session's output open.
+        None => tokio::select! {
+            () = session.output_closed() => {},
+            () = session.group.done.cancelled() => {},
+        },
+    }
+    session.group.release();
 }
 
 #[cfg(not(unix))]
@@ -2840,6 +2905,36 @@ mod tests {
             settled.status,
             ToolCommandSessionStatus::Exited { .. }
         ));
+        Ok(())
+    }
+
+    /// The shell of `server &` is gone long before the server is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminating_a_session_ends_what_its_exited_shell_left_running() -> Result<()> {
+        let executor = LocalToolCommandExecutor::default();
+        let directory = tempfile::tempdir()?;
+        let started = executor
+            .start_session(ToolCommandSessionStart {
+                // The child waits for input from the pipe that the session holds.
+                command: "cat <&0 & exit 3".to_owned(),
+                working_directory: executor.working_directory(directory.path()).await?,
+                initial_wait: Duration::ZERO,
+                timeout: None,
+                tty: false,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        let session = executor.get_session(&started.id).await?;
+        wait_for_session_state(&session, |state| state.exit_code.is_some()).await;
+        assert_eq!(session.state.lock().await.exit_code, Some(Some(3)));
+
+        executor.terminate_session(&started.id).await?;
+        assert_eq!(
+            session.state.lock().await.readers_remaining,
+            0,
+            "a background process still holds the output"
+        );
         Ok(())
     }
 

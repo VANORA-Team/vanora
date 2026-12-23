@@ -8,6 +8,10 @@ use std::{
     sync::{LazyLock, RwLock},
 };
 
+use base64::{
+    Engine as _, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
 use regex::Regex;
 use serde_json::Value;
 
@@ -121,12 +125,23 @@ pub(crate) fn redact_text_with_key(text: &str, key: &str) -> String {
 fn redact_with_literals(text: &str, literals: &[String]) -> String {
     static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r#"(?i)(https?://)[^\s/@]+:[^\s/@]+@|"#,
-            r#"((?:bearer\s+|[\w.-]*(?:api[_-]?key|token|secret|password|credential)[\w.-]*["']?\s*[:=]\s*))(?:\"[^"\r\n]+\"|'[^'\r\n]+'|[^\s,}\]&#]+)|"#,
+            // `scheme://user:password@`. A quote ends the address, so the next
+            // field of a compact JSON object is not taken for a password.
+            r#"(?i)([a-z][a-z0-9+.-]*://)[^\s/@"'`<>]*:[^\s/"'`<>]+@|"#,
+            // What stands before a value: a key, which can be quoted and, in
+            // JSON inside of JSON, escaped, and the scheme of a header.
+            r#"((?:bearer\s+|authorization(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?token\s+|"#,
+            r#"[\w.-]*(?:api[_-]?key|token|secret|password|credential)[\w.-]*(?:\\*["'])?\s*[:=]\s*(?:(?:basic|bearer|digest|token)[ \t]+)?))"#,
+            // The value. Text that was redacted before stays as it is.
+            r#"(?:\[redacted\]|\\+"[^"\r\n]+"|"(?:\\.|[^"\\\r\n])+"|'[^'\r\n]+'|[^\s,}\]&]+)|"#,
             r#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|"#,
             r#"\b(?:sk-[\w-]{8,}|gh[pousr]_\w{12,}|github_pat_\w{12,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|vgr_[0-9a-fA-F]{32,}|vlan_[0-9a-fA-F]{32,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b"#
         ))
         .expect("valid secret redaction pattern")
+    });
+    static BASIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b((?i:basic)\s+)([A-Za-z0-9+/]+={0,2})")
+            .expect("valid Basic authentication pattern")
     });
 
     let mut current = Cow::Borrowed(text);
@@ -136,18 +151,43 @@ fn redact_with_literals(text: &str, literals: &[String]) -> String {
         }
     }
 
-    SECRETS
+    let current = SECRETS.replace_all(&current, |parts: &regex::Captures<'_>| {
+        if let Some(scheme) = parts.get(1) {
+            format!("{}{REDACTED_PLACEHOLDER}@", scheme.as_str())
+        } else {
+            format!(
+                "{}{REDACTED_PLACEHOLDER}",
+                parts.get(2).map_or("", |part| part.as_str())
+            )
+        }
+    });
+    BASIC
         .replace_all(&current, |parts: &regex::Captures<'_>| {
-            if let Some(scheme) = parts.get(1) {
-                format!("{}{REDACTED_PLACEHOLDER}@", scheme.as_str())
+            if is_basic_credential(&parts[2]) {
+                format!("{}{REDACTED_PLACEHOLDER}", &parts[1])
             } else {
-                format!(
-                    "{}{REDACTED_PLACEHOLDER}",
-                    parts.get(2).map_or("", |part| part.as_str())
-                )
+                parts[0].to_owned()
             }
         })
         .into_owned()
+}
+
+/// Whether `value` is `user:password` in base64, as it stands in a Basic
+/// authentication header. The word after "Basic" in ordinary text decodes to
+/// bytes that are no such text.
+fn is_basic_credential(value: &str) -> bool {
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let value = value.trim_end_matches('=');
+    // A single last character holds no byte. It is left when output was cut.
+    let value = &value[..value.len() - usize::from(value.len() % 4 == 1)];
+    LENIENT
+        .decode(value)
+        .is_ok_and(|text| text.contains(&b':') && std::str::from_utf8(&text).is_ok())
 }
 
 /// Whether an environment variable name is likely to carry host credentials,
@@ -500,5 +540,56 @@ mod tests {
         assert_eq!(payload["api_key"], REDACTED_PLACEHOLDER);
         assert_eq!(payload["safe"], "hello world");
         assert!(!payload["command"].as_str().unwrap().contains("sk-proj-"));
+
+        for (text, expected) in [
+            (
+                "DATABASE_URL=postgres://app:pa#ss@db/x",
+                "DATABASE_URL=postgres://[redacted]@db/x",
+            ),
+            (
+                "mongodb+srv://app:p@ss@cluster.test/db",
+                "mongodb+srv://[redacted]@cluster.test/db",
+            ),
+            (
+                "redis://:opaque@cache:6379/0",
+                "redis://[redacted]@cache:6379/0",
+            ),
+            (
+                "> Authorization: Basic YXBwOm9wYXF1ZQ==",
+                "> Authorization: Basic [redacted]",
+            ),
+            (
+                "Authorization: Token opaque",
+                "Authorization: Token [redacted]",
+            ),
+            (
+                "X-Auth-Token: Bearer opaque",
+                "X-Auth-Token: Bearer [redacted]",
+            ),
+            ("password=opa#que next", "password=[redacted] next"),
+            (
+                r#"{"password":"opa\"que","user":"app"}"#,
+                r#"{"password":[redacted],"user":"app"}"#,
+            ),
+            (
+                r#"{\"api_key\":\"opaque\",\"user\":\"app\"}"#,
+                r#"{\"api_key\":[redacted],\"user\":\"app\"}"#,
+            ),
+            // The word after "basic" must not hide the key that it is.
+            ("basic token=opaque", "basic token=[redacted]"),
+        ] {
+            assert_eq!(redactor.redact_text(text), expected);
+            assert_eq!(redactor.redact_text(expected), expected, "redacted twice");
+        }
+        for ordinary in [
+            "https://example.com/a@b",
+            "https://example.com:8080/a@b",
+            "git clone ssh://git@example.com:22/repository",
+            r#"{"url":"https://example.com:8080","mail":"a@example.com"}"#,
+            "Basic authentication is supported. See Basic Operations.",
+            r#"WWW-Authenticate: Basic realm="files""#,
+        ] {
+            assert_eq!(redactor.redact_text(ordinary), ordinary);
+        }
     }
 }

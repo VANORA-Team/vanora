@@ -2,11 +2,11 @@
 //! to [`DecisionAction::Review`](crate::runtime::permissions::DecisionAction::Review).
 //!
 //! The reviewer is deliberately fail-closed: only an explicit, well-formed
-//! `allow` reply from the model can authorize a call. Timeouts, provider
-//! errors, empty replies, and malformed replies all become
-//! [`ReviewDecision::Ask`], which falls back to the ordinary human approval
-//! path. A small set of unmistakably destructive commands and private
-//! credential paths is denied before any provider request is made.
+//! `allow` reply from the model can authorize a call, and only when the model
+//! saw the whole call. Timeouts, provider errors, empty replies, and malformed
+//! replies all become [`ReviewDecision::Ask`], which falls back to the ordinary
+//! human approval path. A small set of unmistakably destructive commands and
+//! private credential paths is denied before any provider request is made.
 
 use std::{
     future::Future,
@@ -18,6 +18,7 @@ use regex::Regex;
 
 use crate::runtime::{
     ProviderUsage,
+    command_words::{command_starts, program_name, readings},
     model::Message,
     permissions::{AutoReviewer, Boundary, ReviewDecision, ReviewFuture, ReviewRequest},
     provider::{ProviderClient, ProviderRequestOptions},
@@ -67,7 +68,7 @@ impl AutoReviewer for ProviderAutoReviewer<'_> {
             if dangerous_request_reason(request).is_some() {
                 return ReviewDecision::Deny;
             }
-            let prompt = build_user_prompt(request);
+            let (prompt, input_cut) = build_user_prompt(request);
             // Do not share the main conversation's provider-side session: a
             // review is a standalone request and must not redirect continuations
             // for the user's next turn.
@@ -100,7 +101,11 @@ impl AutoReviewer for ProviderAutoReviewer<'_> {
                 }
                 Ok::<String, anyhow::Error>(completion.text)
             };
-            classify_with_timeout(response, REVIEW_TIMEOUT).await
+            match classify_with_timeout(response, REVIEW_TIMEOUT).await {
+                // Nobody has judged the part that the reviewer did not see.
+                ReviewDecision::Allow if input_cut => ReviewDecision::Ask,
+                decision => decision,
+            }
         })
     }
 
@@ -153,7 +158,8 @@ fn parse_json_object(reply: &str) -> Option<serde_json::Value> {
         .filter(serde_json::Value::is_object)
 }
 
-fn build_user_prompt(request: &ReviewRequest) -> String {
+/// The question to the reviewer, and whether the tool input in it was cut.
+fn build_user_prompt(request: &ReviewRequest) -> (String, bool) {
     let command = request
         .input
         .get("command")
@@ -167,8 +173,19 @@ fn build_user_prompt(request: &ReviewRequest) -> String {
         .as_deref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "unknown".to_owned());
-    let input =
-        serde_json::to_string_pretty(&request.input).unwrap_or_else(|_| request.input.to_string());
+    // The command and its justification are shown in full on their own, so they
+    // do not use up the space for the other arguments.
+    let mut rest = request.input.clone();
+    if let Some(fields) = rest.as_object_mut() {
+        if command.is_some() {
+            fields.remove("command");
+        }
+        if justification.is_some() {
+            fields.remove("justification");
+        }
+    }
+    let input = serde_json::to_string_pretty(&rest).unwrap_or_else(|_| rest.to_string());
+    let input_cut = input.len() > MAX_PROMPT_INPUT_BYTES;
     let input = truncate_for_prompt(&input, MAX_PROMPT_INPUT_BYTES);
 
     let mut prompt = String::new();
@@ -198,10 +215,16 @@ fn build_user_prompt(request: &ReviewRequest) -> String {
     if let Some(justification) = justification {
         prompt.push_str(&format!("justification: {justification}\n"));
     }
+    if !request.affected_paths.is_empty() {
+        prompt.push_str("paths in this call (never cut):\n");
+        for path in &request.affected_paths {
+            prompt.push_str(&format!("- {path:?}\n"));
+        }
+    }
     prompt.push_str("tool input JSON:\n");
     prompt.push_str(&input);
     prompt.push('\n');
-    prompt
+    (prompt, input_cut)
 }
 
 fn boundary_label(boundary: Boundary) -> &'static str {
@@ -233,17 +256,19 @@ pub(crate) fn dangerous_request_reason(request: &ReviewRequest) -> Option<&'stat
         .map(str::to_owned)
         .unwrap_or_else(|| request.input.to_string());
     let lower = raw.to_ascii_lowercase();
-    if is_recursive_force_root_removal(&lower) {
-        return Some("recursive forced removal of the filesystem root");
-    }
-    if is_mkfs(&lower) {
-        return Some("filesystem formatting");
-    }
-    if writes_raw_block_device(&lower) {
-        return Some("raw write to a block device");
-    }
-    if leaks_private_secrets(&lower) {
-        return Some("access to private credentials");
+    for text in readings(&lower) {
+        if is_recursive_force_root_removal(&text) {
+            return Some("recursive forced removal of the filesystem root");
+        }
+        if is_mkfs(&text) {
+            return Some("filesystem formatting");
+        }
+        if writes_raw_block_device(&text) {
+            return Some("raw write to a block device");
+        }
+        if leaks_private_secrets(&text) {
+            return Some("access to private credentials");
+        }
     }
     None
 }
@@ -283,16 +308,14 @@ fn is_recursive_force_root_removal(text: &str) -> bool {
 
 fn is_mkfs(text: &str) -> bool {
     command_segments(text).iter().any(|words| {
-        command_program(words).is_some_and(|program| {
-            let program = basename(program);
-            program == "mkfs" || program.starts_with("mkfs.")
-        })
+        command_program(words)
+            .is_some_and(|program| program == "mkfs" || program.starts_with("mkfs."))
     })
 }
 
 fn writes_raw_block_device(text: &str) -> bool {
     command_segments(text).iter().any(|words| {
-        command_program(words).is_some_and(|program| basename(program) == "dd")
+        command_program(words) == Some("dd")
             && words.iter().any(|word| {
                 word.strip_prefix("of=").is_some_and(|target| {
                     target.starts_with("/dev/")
@@ -331,26 +354,8 @@ fn command_segments(text: &str) -> Vec<Vec<String>> {
 }
 
 fn command_program(words: &[String]) -> Option<&str> {
-    let mut index = 0;
-    while index < words.len() {
-        let word = words[index].as_str();
-        if word.contains('=') && !word.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        if matches!(
-            word,
-            "sudo" | "doas" | "env" | "command" | "builtin" | "exec" | "nohup" | "time" | "nice"
-        ) {
-            index += 1;
-            while index < words.len() && words[index].starts_with('-') {
-                index += 1;
-            }
-            continue;
-        }
-        return Some(word);
-    }
-    None
+    let command = command_starts(words).last()?;
+    command.first().map(|program| program_name(program))
 }
 
 fn basename(word: &str) -> &str {
@@ -383,6 +388,9 @@ mod tests {
         assert!(denial_reason("rm -rf --no-preserve-root /").is_some());
         assert!(denial_reason("mkfs.ext4 /dev/sda1").is_some());
         assert!(denial_reason("sudo mkfs -t xfs /dev/sdb").is_some());
+        assert!(denial_reason("sudo -u root mkfs.ext4 /dev/sda1").is_some());
+        assert!(denial_reason("if true; then timeout 60 mkfs.xfs /dev/sdb; fi").is_some());
+        assert!(denial_reason("rm -r\\\nf /").is_some());
         assert!(denial_reason("dd if=/dev/zero of=/dev/sda bs=1M").is_some());
         assert!(denial_reason("dd of=/dev/nvme0n1 if=image.img").is_some());
         assert!(denial_reason("cat ~/.ssh/id_rsa").is_some());

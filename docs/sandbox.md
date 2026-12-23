@@ -191,7 +191,7 @@ Session permissions combine two independent axes:
 
 | Policy | Behavior |
 | --- | --- |
-| `on-request` | Prompts for explicit `ask` rules and calls outside confinement (automatic review can evaluate out-of-confinement calls when enabled). |
+| `on-request` | Prompts for explicit `ask` rules and calls outside confinement (automatic review can evaluate out-of-confinement calls when enabled, but cannot approve one that is too long to be shown to it in full). |
 | `untrusted` | Same as `on-request`, plus prompts for shell commands without a matching allow rule or session grant, even inside the sandbox. |
 | `never` | Denies any call requiring approval. |
 | `granular[:categories]` | Enables only listed approval routes: `sandbox-approval`, `rules`, `project-mcp`, `project-agents`. Bare `granular` disables all four. |
@@ -295,6 +295,16 @@ add `deny` and `ask` rules:
   "allow": ["Bash(git status:*)", "Bash(cargo test:*)"]
 }
 ```
+
+`ask` and `deny` rules cover more spellings than `allow` rules do:
+
+- A rule for files, such as `Read(secrets/**)`, covers a file however its path is
+  written: with `..`, through a link, and in another letter case on Windows and
+  macOS. `Read` rules also cover `lsp`, `lsp_diagnostics`, and `grep`, which
+  leaves covered files out of a larger search and says how many.
+- A rule for a command, such as `Bash(rm:*)`, also covers the command behind
+  shell keywords, variable assignments, and common launchers such as `sudo`,
+  `timeout`, and `xargs`.
 
 Legacy `ProcessStart(...)` rules match `bash` prefixes; whole-tool `Process`
 rules match `bash` and `write_stdin`. Standing prefix allows match literal

@@ -43,6 +43,7 @@ pub(super) async fn read_file(
     let path_arg = string_arg(input, "path")?;
     let path = workspace.resolve_for_read(path_arg).await?;
     ensure_target_not_protected(&path)?;
+    workspace.check_target(path_arg, &path)?;
     let _path_guard = tokio::select! {
         _ = cancellation.cancelled() => bail!("Operation aborted"),
         guard = workspace.lock_path(&path) => guard,

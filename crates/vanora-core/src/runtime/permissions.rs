@@ -21,11 +21,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use globset::{GlobBuilder, GlobMatcher};
+use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::runtime::CancellationToken;
+use crate::runtime::{
+    CancellationToken,
+    command_words::{command_starts, program_name, readings, same_program, unquoted},
+};
 
 /// Characters that separate one simple shell command from the next. A command
 /// containing any of them (or `$(`) is compound and cannot be proven to be a
@@ -493,6 +496,15 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
     }
 }
 
+/// Whether `name` shows what is in a file that its arguments name. `grep` prints
+/// lines of it, and a language server quotes it. Rules that keep `read` away
+/// from the file apply to these tools too.
+fn shows_named_files(name: &str) -> bool {
+    ["grep", "lsp", "lsp_diagnostics"]
+        .iter()
+        .any(|tool| name.eq_ignore_ascii_case(tool))
+}
+
 /// Whether `name` changes several files that its arguments name. That is the
 /// same capability as `write` and `edit`, so rules for those select it too.
 fn writes_listed_files(name: &str) -> bool {
@@ -526,20 +538,38 @@ pub struct PermissionCall<'a> {
     /// Every path a single call affects, for tools that mutate more than one
     /// file. Empty means the call's `path` argument is its only path.
     paths: &'a [String],
+    /// The workspace-relative names of the same files after `..` and `~` were
+    /// resolved. Only deny and ask rules match them.
+    resolved_paths: &'a [String],
+    /// The server and tool that an exposed MCP tool name stands for.
+    mcp_origin: Option<&'a (String, String)>,
 }
 
 impl<'a> PermissionCall<'a> {
     pub fn new(name: &'a str, input: &'a Value) -> Self {
-        Self {
-            name,
-            input,
-            paths: &[],
-        }
+        Self::with_paths(name, input, &[])
     }
 
     /// A call that affects several files, such as a multi-file patch.
     pub fn with_paths(name: &'a str, input: &'a Value, paths: &'a [String]) -> Self {
-        Self { name, input, paths }
+        Self {
+            name,
+            input,
+            paths,
+            resolved_paths: &[],
+            mcp_origin: None,
+        }
+    }
+
+    pub(crate) fn with_resolved_paths(self, resolved_paths: &'a [String]) -> Self {
+        Self {
+            resolved_paths,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_mcp_origin(self, mcp_origin: Option<&'a (String, String)>) -> Self {
+        Self { mcp_origin, ..self }
     }
 
     /// Every path this call affects, and none when it has no path argument.
@@ -573,12 +603,23 @@ impl<'a> PermissionCall<'a> {
         self.input.get("path").and_then(Value::as_str)
     }
 
-    /// Split `mcp__<server>__<tool>` back into its parts.
-    fn mcp_parts(&self) -> Option<(String, String)> {
+    /// Every server and tool under which an `Mcp(server/tool)` rule can name
+    /// this call.
+    ///
+    /// The exposed name is `mcp__<server>__<tool>`. It cannot always be split
+    /// again, because a server name can contain `__` and a long name is cut, so
+    /// the pair it stands for counts as well. The split remains for rules that
+    /// were written after the exposed name.
+    fn mcp_names(&self) -> impl Iterator<Item = (String, String)> {
         let name = self.name.to_ascii_lowercase();
-        let rest = name.strip_prefix("mcp__")?;
-        let (server, tool) = rest.split_once("__")?;
-        Some((server.to_owned(), tool.to_owned()))
+        let split = name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+            .map(|(server, tool)| (server.to_owned(), tool.to_owned()));
+        let origin = self
+            .mcp_origin
+            .map(|(server, tool)| (sanitize_mcp_part(server), sanitize_mcp_part(tool)));
+        split.into_iter().chain(origin)
     }
 }
 
@@ -669,7 +710,10 @@ pub enum RuleMatcher {
         /// Lowercase file tool name (`read`, `write`, or `edit`).
         tool: String,
         pattern: String,
+        /// Selects the files as an allow rule.
         glob: GlobMatcher,
+        /// Selects the files as a deny or ask rule, under every spelling.
+        guard: GlobSet,
     },
     /// A case-insensitive glob for externally submitted search queries.
     WebSearchQuery {
@@ -690,12 +734,7 @@ impl RuleMatcher {
                 !text.chars().any(char::is_whitespace),
                 "permission rule {text:?} must be a tool name or a tool rule"
             );
-            let tool = if text.eq_ignore_ascii_case("websearch") {
-                "web_search".to_owned()
-            } else {
-                text.to_ascii_lowercase()
-            };
-            return Ok(Self::Tool(tool));
+            return Ok(Self::Tool(rule_tool_name(text)));
         };
         ensure!(
             text.ends_with(')'),
@@ -711,20 +750,17 @@ impl RuleMatcher {
             !argument.is_empty(),
             "permission rule {text:?} is missing an argument"
         );
-        match tool.to_ascii_lowercase().as_str() {
+        match rule_tool_name(tool).as_str() {
             "bash" => parse_exec_prefix(argument)
                 .map(Self::BashPrefix)
                 .with_context(|| format!("permission rule {text:?}")),
             "processstart" => parse_exec_prefix(argument)
                 .map(Self::ProcessStartPrefix)
                 .with_context(|| format!("permission rule {text:?}")),
-            "read" | "write" | "edit" | "image_generate" => {
-                parse_path_rule(&tool.to_ascii_lowercase(), argument, text)
+            name @ ("read" | "write" | "edit" | "image_generate" | "apply_patch") => {
+                parse_path_rule(name, argument, text)
             }
-            "applypatch" | "apply_patch" => {
-                parse_path_rule(&tool.to_ascii_lowercase(), argument, text)
-            }
-            "websearch" | "web_search" => {
+            "web_search" => {
                 let glob = GlobBuilder::new(argument)
                     .case_insensitive(true)
                     .backslash_escape(true)
@@ -746,7 +782,7 @@ impl RuleMatcher {
             }
             "mcp" => parse_mcp_rule(argument).with_context(|| format!("permission rule {text:?}")),
             _ => bail!(
-                "permission rule {text:?} names unsupported tool {tool:?}; expected Bash, ProcessStart, Read, Write, Edit, image_generate, WebSearch, or Mcp"
+                "permission rule {text:?} names unsupported tool {tool:?}; expected Bash, ProcessStart, Read, Write, Edit, ApplyPatch, image_generate, WebSearch, or Mcp"
             ),
         }
     }
@@ -788,28 +824,49 @@ impl RuleMatcher {
                         .command()
                         .is_some_and(|command| exec_prefix_matches(prefix, command, action))
             }
-            Self::Path { tool, glob, .. } => {
+            Self::Path {
+                tool, glob, guard, ..
+            } => {
                 let tool_matches = call.name.eq_ignore_ascii_case(tool)
                     || (tool == "write" && call.name.eq_ignore_ascii_case("image_generate"))
                     || (matches!(tool.as_str(), "write" | "edit")
-                        && writes_listed_files(call.name));
+                        && writes_listed_files(call.name))
+                    || (tool == "read"
+                        && action != RuleAction::Allow
+                        && shows_named_files(call.name));
+                let mut paths = call.affected_paths().filter_map(normalize_rule_path);
                 tool_matches
-                    && call
-                        .affected_paths()
-                        .filter_map(normalize_rule_path)
-                        .any(|path| glob.is_match(&path))
+                    && match action {
+                        RuleAction::Allow => paths.any(|path| glob.is_match(&path)),
+                        RuleAction::Deny | RuleAction::Ask => paths
+                            .chain(
+                                call.resolved_paths
+                                    .iter()
+                                    .filter_map(|path| normalize_rule_path(path)),
+                            )
+                            .any(|path| guard.is_match(&path)),
+                    }
             }
             Self::WebSearchQuery { matcher, .. } => {
                 call.name.eq_ignore_ascii_case("web_search")
                     && web_search_query(call.input)
                         .is_some_and(|query| matcher.is_match(query.as_bytes()))
             }
-            Self::Mcp { server, tool } => {
-                call.mcp_parts().is_some_and(|(call_server, call_tool)| {
-                    call_server == *server && call_tool == *tool
-                })
-            }
+            Self::Mcp { server, tool } => call
+                .mcp_names()
+                .any(|(call_server, call_tool)| call_server == *server && call_tool == *tool),
         }
+    }
+}
+
+/// The name a tool is registered under, given how a rule spells it.
+fn rule_tool_name(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        "applypatch" => crate::runtime::tools::APPLY_PATCH_TOOL_NAME.to_owned(),
+        "webfetch" => "web_fetch".to_owned(),
+        "websearch" => "web_search".to_owned(),
+        _ => name,
     }
 }
 
@@ -852,6 +909,7 @@ fn parse_exec_prefix(argument: &str) -> Result<Vec<String>> {
 }
 
 fn parse_path_rule(tool: &str, argument: &str, text: &str) -> Result<RuleMatcher> {
+    let written = argument;
     // Call paths lose one leading `@` before matching, so a rule authored in
     // the same form (`Write(@src/**)`) keeps selecting the same files.
     let argument = argument.strip_prefix('@').unwrap_or(argument);
@@ -859,18 +917,35 @@ fn parse_path_rule(tool: &str, argument: &str, text: &str) -> Result<RuleMatcher
         !argument.contains(".."),
         "permission rule {text:?} cannot contain `..`"
     );
-    let glob = GlobBuilder::new(argument)
-        .literal_separator(true)
-        // Windows opens `Secrets/key` and `secrets/key` as the same file, so a
-        // rule that names one has to select both.
-        .case_insensitive(cfg!(windows))
+    let path_glob = |pattern: &str, ignore_case: bool| {
+        GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .case_insensitive(ignore_case)
+            .build()
+            .with_context(|| format!("permission rule {text:?} has an invalid glob"))
+    };
+    // Windows opens `Secrets/key` and `secrets/key` as the same file, so a
+    // rule that names one has to select both.
+    let glob = path_glob(argument, cfg!(windows))?.compile_matcher();
+    // Missing a file that a deny or ask rule names is worse than selecting one
+    // too many. These rules therefore also ignore letter case on macOS, where
+    // most but not all volumes do, read a leading `@` as part of a name such as
+    // `@types` too, and accept a leading `./`, which call paths never keep.
+    let mut guard = GlobSetBuilder::new();
+    for pattern in [argument, written] {
+        guard.add(path_glob(
+            pattern.trim_start_matches("./"),
+            cfg!(any(windows, target_os = "macos")),
+        )?);
+    }
+    let guard = guard
         .build()
-        .with_context(|| format!("permission rule {text:?} has an invalid glob"))?
-        .compile_matcher();
+        .with_context(|| format!("permission rule {text:?} has an invalid glob"))?;
     Ok(RuleMatcher::Path {
         tool: tool.to_owned(),
         pattern: argument.to_owned(),
         glob,
+        guard,
     })
 }
 
@@ -992,107 +1067,54 @@ fn exec_prefix_matches(prefix: &[String], command: &str, action: RuleAction) -> 
 }
 
 /// Deny and ask rules also cover any simple command inside a compound command,
-/// so `ls; rm -rf ~`, `FOO=1 /bin/rm -rf ~`, and `write_stdin` lines still
-/// match `Bash(rm:*)`.
+/// and the program that keywords, assignments, and launchers stand in front of.
+/// So `ls; rm -rf ~`, `FOO=1 /bin/rm -rf ~`, `then sudo rm -rf ~`, and
+/// `write_stdin` lines still match `Bash(rm:*)`.
 fn bash_segment_matches(prefix: &[String], command: &str) -> bool {
-    command
-        .split(|character| character == '\r' || SHELL_BOUNDARY_CHARACTERS.contains(&character))
-        .any(|segment| {
-            let tokens = bash_tokens(segment);
-            !tokens.is_empty() && deny_ask_tokens_match(&tokens, prefix)
-        })
-}
-
-fn is_env_assignment(token: &str) -> bool {
-    let Some((name, _)) = token.split_once('=') else {
-        return false;
-    };
-    let mut bytes = name.bytes();
-    bytes
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-fn strip_simple_quotes(token: &str) -> &str {
-    let token = token
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .or_else(|| {
-            token
-                .strip_prefix('\'')
-                .and_then(|rest| rest.strip_suffix('\''))
-        })
-        .unwrap_or(token);
-    token.strip_prefix('\\').unwrap_or(token)
+    readings(command).any(|command| {
+        command
+            .split(|character| character == '\r' || SHELL_BOUNDARY_CHARACTERS.contains(&character))
+            .any(|segment| {
+                let tokens = bash_tokens(segment);
+                command_starts(&tokens).any(|start| deny_ask_tokens_match(start, prefix))
+                    // Only the shell's own word splitting steps over a value
+                    // like `FOO="a b"`. It fails when the segment ends inside
+                    // a quote.
+                    || shell_words::split(segment).is_ok_and(|words| {
+                        command_starts(&words).any(|start| deny_ask_tokens_match(start, prefix))
+                    })
+            })
+    })
 }
 
 fn command_token_matches(token: &str, expected: &str) -> bool {
-    if token == expected {
-        return true;
-    }
-    let unquoted = strip_simple_quotes(token);
-    if unquoted == expected {
+    if token == expected || same_program(unquoted(token), expected) {
         return true;
     }
     if expected.contains('/') || expected.contains('\\') {
         return false;
     }
-    let basename = unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted);
-    let basename = basename.strip_suffix(".exe").unwrap_or(basename);
     let expected = expected.strip_suffix(".exe").unwrap_or(expected);
-    basename == expected
+    same_program(program_name(token), expected)
 }
 
-fn deny_ask_tokens_match(tokens: &[&str], prefix: &[String]) -> bool {
-    if tokens.is_empty() || prefix.is_empty() {
+fn deny_ask_tokens_match<S: AsRef<str>>(tokens: &[S], prefix: &[String]) -> bool {
+    let (Some((program, arguments)), Some((expected_program, expected_arguments))) =
+        (tokens.split_first(), prefix.split_first())
+    else {
         return false;
-    }
-    let matches_at = |slice: &[&str]| -> bool {
-        slice.len() >= prefix.len()
-            && command_token_matches(slice[0], &prefix[0])
-            && prefix[1..]
-                .iter()
-                .zip(&slice[1..])
-                .all(|(expected, token)| strip_simple_quotes(token) == expected.as_str())
     };
-    if matches_at(tokens) {
-        return true;
-    }
-    let mut index = 0;
-    while index < tokens.len() {
-        if is_env_assignment(tokens[index]) {
-            index += 1;
-            continue;
-        }
-        let command = strip_simple_quotes(tokens[index]);
-        let base = command.rsplit(['/', '\\']).next().unwrap_or(command);
-        if matches!(base, "env" | "command" | "exec") {
-            index += 1;
-            while index < tokens.len() {
-                if tokens[index] == "--" {
-                    index += 1;
-                    break;
-                }
-                if tokens[index] == "-u" && base == "env" {
-                    index = (index + 2).min(tokens.len());
-                    continue;
-                }
-                if tokens[index].starts_with('-') {
-                    index += 1;
-                    continue;
-                }
-                break;
-            }
-            continue;
-        }
-        break;
-    }
-    index < tokens.len() && matches_at(&tokens[index..])
+    command_token_matches(program.as_ref(), expected_program)
+        && arguments.len() >= expected_arguments.len()
+        && expected_arguments
+            .iter()
+            .zip(arguments)
+            .all(|(expected, argument)| unquoted(argument.as_ref()) == expected)
 }
 
 /// Normalize a workspace-relative path for glob matching. Absolute paths and
-/// paths containing `..` return `None`, so they never match a path rule.
+/// paths containing `..` return `None`. An allow rule never matches them, and
+/// deny and ask rules match the resolved name instead.
 fn normalize_rule_path(raw: &str) -> Option<String> {
     if raw.trim().is_empty() {
         return None;
@@ -1186,8 +1208,7 @@ impl PermissionRules {
     /// repository cannot widen its own permissions.
     pub fn load_project(project_dir: &Path) -> Result<Self> {
         let project_path = project_dir.join(".vanora").join("permissions.json");
-        let project = read_rules_file(&project_path)?;
-        load_layers(user_rules_path().as_deref(), &project)
+        load_layers(user_rules_path().as_deref(), &project_path)
     }
 
     /// Add project-level deny and ask rules to these rules.
@@ -1215,6 +1236,15 @@ impl PermissionRules {
 
     pub fn is_empty(&self) -> bool {
         self.allow.is_empty() && self.ask.is_empty() && self.deny.is_empty()
+    }
+
+    /// Whether a deny or ask rule names files, so that a call has to be judged
+    /// by the files it opens as well.
+    pub(crate) fn guards_files(&self) -> bool {
+        self.deny
+            .iter()
+            .chain(&self.ask)
+            .any(|rule| matches!(rule, RuleMatcher::Path { .. }))
     }
 
     /// First deny rule matching `call`.
@@ -1253,13 +1283,28 @@ fn rule_list_mut<'a>(
     })
 }
 
-fn load_layers(user_path: Option<&Path>, project: &PermissionRules) -> Result<PermissionRules> {
+pub(crate) fn load_layers(
+    user_path: Option<&Path>,
+    project_path: &Path,
+) -> Result<PermissionRules> {
     let mut rules = match user_path {
         Some(path) => read_rules_file(path)?,
         None => PermissionRules::empty(),
     };
-    rules.extend_project(project)?;
+    // A session in the home folder finds the user's own file here. It is no
+    // project layer, so its allow rules stand.
+    if !user_path.is_some_and(|path| is_same_file(path, project_path)) {
+        rules.extend_project(&read_rules_file(project_path)?)?;
+    }
     Ok(rules)
+}
+
+/// Whether both paths name one existing file.
+pub(crate) fn is_same_file(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 fn read_rules_file(path: &Path) -> Result<PermissionRules> {
@@ -1415,6 +1460,32 @@ impl ShellSessionTracker {
     }
 }
 
+/// The MCP server and tool behind every exposed tool name, shared across one
+/// session's snapshots.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct McpOrigins(
+    Arc<std::sync::RwLock<std::collections::HashMap<String, (String, String)>>>,
+);
+
+impl McpOrigins {
+    /// Add what an MCP manager of this session exposes. Nothing is removed,
+    /// because background work can hold a copy of the manager with other tools.
+    pub(crate) fn extend(&self, origins: impl IntoIterator<Item = (String, (String, String))>) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(origins);
+    }
+
+    pub(crate) fn get(&self, exposed_name: &str) -> Option<(String, String)> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(exposed_name)
+            .cloned()
+    }
+}
+
 /// Everything the tool gate needs to know about one session's permissions.
 ///
 /// `sandbox_active` reports whether commands are actually confined; the axes
@@ -1446,6 +1517,7 @@ pub struct SessionPermissions {
     pub(crate) action_review: crate::runtime::action_review::ActionReview,
     /// Confinement metadata for persistent `bash` sessions started in this session.
     pub(crate) shell_sessions: ShellSessionTracker,
+    pub(crate) mcp_origins: McpOrigins,
     /// Multi-user privacy guardrails: hard-deny host secret files and prevent
     /// silent full-access execution by collaborators.
     pub(crate) multi_user_privacy: bool,
@@ -1483,6 +1555,7 @@ impl SessionPermissions {
             web_search: crate::runtime::tools::SearchSession::default(),
             action_review: Default::default(),
             shell_sessions: ShellSessionTracker::default(),
+            mcp_origins: McpOrigins::default(),
             multi_user_privacy: false,
         }
     }
@@ -1507,6 +1580,7 @@ impl SessionPermissions {
             web_search: crate::runtime::tools::SearchSession::default(),
             action_review: Default::default(),
             shell_sessions: ShellSessionTracker::default(),
+            mcp_origins: McpOrigins::default(),
             multi_user_privacy: false,
         }
     }
@@ -1548,14 +1622,21 @@ impl SessionPermissions {
         self.shell_sessions.get(session_id)
     }
 
-    /// Only actual user messages supply intent. Tool results and runtime
+    /// Only a prompt of the user supplies intent. Tool results and runtime
     /// notifications cannot change the task seen by the reviewer.
+    ///
+    /// A prompt is stored with the time it was admitted. A plain `User` message
+    /// is not known to be one, because the output of a direct command is stored
+    /// that way and can hold text from anywhere. Participants of a shared
+    /// session also talk to each other, which asks nothing of the agent.
     pub(crate) fn update_review_task(&mut self, messages: &[super::model::Message]) {
         use super::model::Message;
         self.review_task = messages.iter().rev().find_map(|message| match message {
-            Message::User(text)
-            | Message::UserAt { text, .. }
-            | Message::UserWithImages { text, .. } => Some(Arc::from(text.as_str())),
+            Message::UserAt { text, .. } | Message::UserWithImages { text, .. }
+                if message.room_class() != Some(crate::protocol::RoomMessageClass::Chitchat) =>
+            {
+                Some(Arc::from(text.as_str()))
+            }
             _ => None,
         });
     }
@@ -1829,6 +1910,8 @@ pub struct ReviewRequest {
     pub task: Option<Arc<str>>,
     pub tool_name: String,
     pub input: Value,
+    /// Every file the call affects, as far as its arguments name them.
+    pub affected_paths: Vec<String>,
     pub boundary: Boundary,
     pub axes: PermissionAxes,
 }
@@ -1840,6 +1923,7 @@ impl ReviewRequest {
             task: None,
             tool_name: call.name.to_owned(),
             input: call.input.clone(),
+            affected_paths: call.affected_paths().map(str::to_owned).collect(),
             boundary,
             axes,
         }
@@ -2433,6 +2517,23 @@ mod tests {
             &PermissionCall::new("mcp__my_server__other", &json!({})),
             RuleAction::Deny
         ));
+
+        // The spelling of the documentation finds the name of the tool.
+        let input = json!({});
+        let paths = ["migrations/1.sql".to_owned()];
+        for (rule, tool) in [
+            ("ApplyPatch", "apply_patch"),
+            ("ApplyPatch(migrations/**)", "apply_patch"),
+            ("WebFetch", "web_fetch"),
+        ] {
+            assert!(
+                RuleMatcher::parse(rule).expect("tool rule").matches(
+                    &PermissionCall::with_paths(tool, &input, &paths),
+                    RuleAction::Deny
+                ),
+                "{rule}"
+            );
+        }
     }
 
     #[test]
@@ -2727,6 +2828,24 @@ mod tests {
                 .ask_match(&PermissionCall::new("edit", &write_call("@NOTES.md")))
                 .is_some()
         );
+
+        // Rules that withhold files also select them where an allow rule is
+        // not sure enough.
+        for (rule, path, selected) in [
+            ("Write(@types/**)", "./@types/index.d.ts", true),
+            ("Write(./src/**)", "src/main.rs", true),
+            (
+                "Write(src/**)",
+                "SRC/Main.rs",
+                cfg!(any(windows, target_os = "macos")),
+            ),
+        ] {
+            let input = write_call(path);
+            let call = PermissionCall::new("write", &input);
+            let rule = RuleMatcher::parse(rule).expect("path rule");
+            assert_eq!(rule.matches(&call, RuleAction::Deny), selected, "{rule}");
+            assert_eq!(rule.matches(&call, RuleAction::Ask), selected, "{rule}");
+        }
     }
 
     #[test]
@@ -3152,6 +3271,12 @@ mod tests {
         )
         .expect("rewrite project rules");
         assert!(PermissionRules::load_project(&project_dir).is_err());
+
+        // In the home folder the user's own file has the name of a project file.
+        let user_path = project_dir.join(".vanora/permissions.json");
+        let same_file = project_dir.join(".vanora/../.vanora/permissions.json");
+        let loaded = load_layers(Some(&user_path), &same_file).expect("the user's rules");
+        assert_eq!(loaded.allow_rules().len(), 1);
     }
 
     #[test]
@@ -3222,6 +3347,13 @@ mod tests {
             "command -p /bin/rm -rf /",
             "echo ok; FOO=bar /bin/rm -rf /",
             "\\rm -rf /",
+            "r\\\nm -rf /",
+            "for f in *; do rm -rf \"$f\"; done",
+            "sudo -u root rm -rf /",
+            "timeout 5 rm -rf /",
+            "ls | xargs -0 rm -rf",
+            "GIT_SSH_COMMAND=\"ssh -i key\" rm -rf /",
+            "bash -c \"rm -rf /\"",
         ] {
             let input = json!({"command": command});
             assert_eq!(
@@ -3243,7 +3375,11 @@ mod tests {
             );
         }
 
-        for command in ["VAR=1 git push --force", "/usr/bin/git push origin main"] {
+        for command in [
+            "VAR=1 git push --force",
+            "/usr/bin/git push origin main",
+            "git \\\n  push origin main",
+        ] {
             let input = json!({"command": command});
             assert_eq!(
                 decide_for("bash", &input, &ctx).action,
@@ -3257,7 +3393,12 @@ mod tests {
             DecisionAction::Ask
         );
 
-        // Allow rules must not widen to env-prefixed, path-qualified, or write_stdin calls.
+        // Naming a denied program is not running it.
+        let named = json!({"command": "timeout 5 echo rm"});
+        assert!(decide_for("bash", &named, &ctx).is_allowed());
+
+        // Allow rules must not widen to env-prefixed, launched, path-qualified,
+        // or write_stdin calls.
         let outside = context(
             PermissionPreset::AskForApproval,
             Boundary::OutsideSandbox,
@@ -3265,6 +3406,8 @@ mod tests {
         );
         for (tool, input) in [
             ("bash", json!({"command": "FOO=1 git status"})),
+            ("bash", json!({"command": "timeout 5 git status"})),
+            ("bash", json!({"command": "git \\\nstatus"})),
             ("bash", json!({"command": "/usr/bin/git status"})),
             (
                 "write_stdin",

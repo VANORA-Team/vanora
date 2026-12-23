@@ -34,13 +34,13 @@ impl TaskFiles {
         Ok(())
     }
 
-    pub(super) fn read_text(&self, path: &Path) -> Result<String> {
+    pub(super) fn read(&self, path: &Path) -> Result<Vec<u8>> {
         let (parent, name) = self.parent(path, false)?;
         let mut file = open_file(&parent, name, OFlags::RDONLY, false)
             .with_context(|| format!("open Host task edit target {}", path.display()))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes)
     }
 
     pub(super) fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {

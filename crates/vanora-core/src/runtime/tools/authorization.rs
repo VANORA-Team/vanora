@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::runtime::{
+    permissions::RuleAction,
     sandbox::resources::{PreparedResources, REQUEST_PERMISSIONS, ScopedGrant},
-    tool_fs::PathNotFound,
+    tool_fs::{PathNotFound, resolved_workspace_path},
 };
 
 fn uses_resources(call: &ToolCall, permissions: &SessionPermissions) -> bool {
@@ -212,7 +213,8 @@ async fn authorize_current(
     }
 
     if let (Some(review_boundary), Some(reviewer)) = (pending.review_boundary, reviewer) {
-        let permission_call = PermissionCall::new(&call.name, &call.input);
+        let permission_call =
+            PermissionCall::with_paths(&call.name, &call.input, &pending.patch_paths);
         let request = ReviewRequest::new(
             &permission_call,
             review_boundary,
@@ -248,6 +250,8 @@ struct PendingAuthorization {
     reason: String,
     prefix: Option<ProposedExecGrant>,
     review_boundary: Option<Boundary>,
+    /// Every file of a call that names several of them.
+    patch_paths: Vec<String>,
 }
 
 pub(super) async fn request_resources(
@@ -372,6 +376,7 @@ fn check_authorization(
                     reason: "an ask rule matches this tool".to_owned(),
                     prefix: None,
                     review_boundary: None,
+                    patch_paths: Vec::new(),
                 }),
             ));
         }
@@ -422,6 +427,17 @@ fn check_authorization(
     } else {
         PermissionCall::new(&call.name, policy_input.as_ref().unwrap_or(&call.input))
     };
+    let resolved_paths = patch_paths
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .chain(call.input["path"].as_str())
+        .filter_map(|path| resolved_policy_path(root, permissions, path))
+        .collect::<Vec<_>>();
+    let mcp_origin = permissions.mcp_origins.get(&call.name);
+    let permission_call = permission_call
+        .with_resolved_paths(&resolved_paths)
+        .with_mcp_origin(mcp_origin.as_ref());
     let mut boundary = if patch_paths.is_some() {
         patch_boundary(&call.id, &patch_policy_paths, permissions)
     } else {
@@ -515,6 +531,7 @@ fn check_authorization(
                         .to_owned(),
                 prefix: None,
                 review_boundary: None,
+                patch_paths: Vec::new(),
             }),
         ));
     }
@@ -550,6 +567,7 @@ fn check_authorization(
             reason: decision.reason,
             prefix,
             review_boundary: (decision.action == DecisionAction::Review).then_some(boundary),
+            patch_paths: patch_policy_paths,
         }),
     ))
 }
@@ -785,6 +803,60 @@ fn workspace_relative(root: &Path, permissions: &SessionPermissions, path: &str)
         .map(|relative| relative.to_string_lossy().into_owned())
 }
 
+/// The workspace-relative name under which deny and ask rules also match the
+/// file at `path`, however the caller spelled it.
+fn resolved_policy_path(
+    root: &Path,
+    permissions: &SessionPermissions,
+    path: &str,
+) -> Option<String> {
+    std::iter::once(root)
+        .chain(
+            permissions
+                .additional_workspace_roots
+                .iter()
+                .map(PathBuf::as_path),
+        )
+        .find_map(|workspace| resolved_workspace_path(root, workspace, path))
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// Refuse the file `target`, to which the path `requested` turned out to lead,
+/// when a deny or ask rule selects it.
+///
+/// An ask rule that selected `requested` as well is settled, because the user
+/// allowed this call. For any other ask rule nobody was asked about `target`.
+fn check_target_rules(
+    tool: &str,
+    root: &Path,
+    permissions: &SessionPermissions,
+    requested: &str,
+    target: &str,
+) -> Result<()> {
+    let names = |path: &str| {
+        std::iter::once(policy_path(root, permissions, path))
+            .chain(resolved_policy_path(root, permissions, path))
+            .collect::<Vec<_>>()
+    };
+    let (requested_names, target_names) = (names(requested), names(target));
+    let input = Value::Null;
+    let requested_call = PermissionCall::with_paths(tool, &input, &requested_names);
+    let target_call = PermissionCall::with_paths(tool, &input, &target_names);
+    if let Some(rule) = permissions.rules.deny_match(&target_call) {
+        bail!("denied by permission rule {rule}: {requested} leads to {target}");
+    }
+    let unasked = permissions.rules.ask_rules().iter().find(|rule| {
+        rule.matches(&target_call, RuleAction::Ask)
+            && !rule.matches(&requested_call, RuleAction::Ask)
+    });
+    if let Some(rule) = unasked {
+        bail!(
+            "{requested} leads to {target}, for which permission rule {rule} requires approval. Name {target} itself to request it."
+        );
+    }
+    Ok(())
+}
+
 /// The confinement a multi-file patch leaves: the strictest of its files.
 ///
 /// Each path is judged exactly as a `write` to that path is judged, so a patch
@@ -894,6 +966,29 @@ impl AuthorizedCall {
             };
             check_authorization(&call, root, permissions, &HashSet::new(), Origin::Agent).is_ok()
         })
+    }
+
+    /// `workspace` as this call may use it.
+    ///
+    /// The policy judged each path as the call spells it. A link, or another
+    /// name that the system accepts for a file, can lead from there to a file
+    /// that a deny or ask rule selects, which only shows once a tool resolved
+    /// the path.
+    pub(super) fn file_workspace(&self, root: &Path, workspace: &ToolWorkspace) -> ToolWorkspace {
+        let mut workspace = workspace.clone();
+        if let Some(permissions) = self
+            .file_permissions
+            .as_deref()
+            .filter(|permissions| permissions.rules.guards_files())
+        {
+            let tool = self.call.name.clone();
+            let root = root.to_owned();
+            let permissions = permissions.clone();
+            workspace.set_target_rules(Arc::new(move |requested: &str, target: &str| {
+                check_target_rules(&tool, &root, &permissions, requested, target)
+            }));
+        }
+        workspace
     }
 
     /// Report a failed file tool. A missing path comes with what exists around

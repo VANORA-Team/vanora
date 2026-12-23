@@ -393,13 +393,12 @@ impl ToolFileSystem for PluginToolFileSystem {
         })
     }
 
-    fn read_text<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, String> {
+    fn read_for_change<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, Vec<u8>> {
         Box::pin(async move {
             let value = self
                 .invoke("read", json!({ "path": path.as_str() }))
                 .await?;
-            let bytes = decode_seam_bytes(&value)?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+            decode_seam_bytes(&value)
         })
     }
 

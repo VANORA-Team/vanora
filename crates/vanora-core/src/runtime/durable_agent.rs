@@ -381,7 +381,13 @@ impl Runtime {
         if agent::persistent::codex_budget(&state.provider, &self.request_options).is_some() {
             tool_specs.specs.push(agent::persistent::clock_spec());
         }
-        state.tool_runtime.permissions.update_review_task(&messages);
+        // A Durable prompt is stored without a time (see `user_entry`), and
+        // nothing but prompts is stored that way here.
+        state.tool_runtime.permissions.review_task =
+            messages.iter().rev().find_map(|message| match message {
+                model::Message::User(text) => Some(Arc::from(text.as_str())),
+                _ => None,
+            });
         let base =
             agent::model_system_prompt(&self.system_prompt, &mut tool_specs, &state.provider);
         let review = access_review(&state.tool_runtime.permissions);
