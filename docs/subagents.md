@@ -178,6 +178,10 @@ The child starts after the initial save, so an abrupt exit before that save
 can lose queued work. If a resume reports that the task store is busy, retry
 the same resume.
 
+Children with their own worktrees run at most two builds at a time. Another
+`cargo`, `rustc`, `make`, or `ninja` build waits until one of them has ended.
+Commands that keep running, such as `cargo run` or `make serve`, do not count.
+
 In memory, each agent keeps up to 400 history entries (~768 KB): messages/replies
 capped at 16,000 chars, tool results at 12,000 chars (head + tail), and tool
 argument strings at 8,000 chars.
@@ -230,6 +234,10 @@ continue while it resumes. A chain must settle before one of its members can
 resume because the members share a checkout and depend on earlier results.
 A completed child requires an explicit follow-up in `task`.
 
+Resuming a child whose worktree was kept can move its branch back to its own
+last commit. Vanora refuses that while the branch is checked out or has commits
+that somebody else added, and names the commits and how to keep them.
+
 Passing the dispatch ID instead resumes its remaining children in their
 original order, using the saved results of completed members. Unfinished
 tool calls are reported as interrupted in the resumed conversation.
@@ -249,6 +257,14 @@ Each task accepts `cwd` (absolute or relative to the session directory) and
 External `cwd` paths follow the session's permission policy (waiting for
 approval if prompted). Ignored files listed in `.worktreeinclude` at the repo
 root are copied into new worktrees.
+
+Git cannot store a nested repository without a commit, or on Windows a file
+with a reserved name such as `nul` or `aux.c`. A child does not see such files
+in your checkout, and does not deliver its own. Its result names them.
+
+In a partial clone (`git clone --filter`), the history in a child's worktree
+starts at your current commit. Files that a sparse checkout leaves out are
+fetched from the remote, which has to be reachable for that.
 
 When a child completes, Vanora commits its remaining changes to its branch
 (`vanora/subagent/<id>`), saves a patch, and removes the worktree. Ignored
@@ -289,6 +305,12 @@ uncommitted work is kept. If any file conflicts, nothing is written. Pass
 conflicting files with conflict markers. The changes then count as integrated
 once the markers are gone. `Write` and `Edit` permission rules apply to every
 file, and approvals show them as `integrate_agent_changes`.
+
+Merging a child's branch with Git has other effects. The branch includes a
+snapshot of your uncommitted work. It also lacks private files that Vanora
+keeps from children, such as `.env.example`, `*.pem`, and `*.key`, even if the
+project tracks them, so a Git merge deletes them. The child's result names
+these files. `integrate` leaves them as they are.
 
 After `integrate` or `discard`, the worktree and branch are removed. The branch
 stays if somebody else committed to it or has it checked out. The patch is kept

@@ -29,6 +29,7 @@ use tokio::{
 use crate::runtime::{
     CancellationToken,
     queue::BackgroundInputSender,
+    subagent_workspace::REDIRECTING_GIT_VARIABLES,
     tool_fs::ToolPath,
     tool_shell::{ToolShell, tool_shell},
 };
@@ -483,6 +484,12 @@ pub trait ToolCommandExecutor: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
+    /// Complete once the command of a session has ended, however it ended.
+    /// Backends that cannot observe that complete at once.
+    fn session_ended(&self, _id: &str) -> ToolCommandFuture<'static, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Write bytes to the process's standard input.
     fn write_session<'a>(
         &'a self,
@@ -786,6 +793,10 @@ pub struct LocalToolCommandExecutor {
     tracker: BackgroundProcessTracker,
     next_session_id: AtomicU64,
     strip_sensitive_env: AtomicBool,
+    /// Whether the commands work in a repository that Vanora made for a
+    /// subagent. Variables that Vanora inherited must not send their Git to
+    /// another one.
+    own_repository: bool,
 }
 
 impl Default for LocalToolCommandExecutor {
@@ -809,7 +820,8 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         {
             return Ok(crate::runtime::sandbox::refuse_restricted_shell_without_sandbox());
         }
-        let child = Self::with_shell(self.shell);
+        let mut child = Self::with_shell(self.shell);
+        child.own_repository = self.own_repository;
         child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
         Ok(Arc::new(child))
     }
@@ -819,7 +831,8 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         _local_root: &Path,
         _git_checkout: &Path,
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
-        let child = Self::with_shell(self.shell);
+        let mut child = Self::with_shell(self.shell);
+        child.own_repository = true;
         child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
         Ok(Arc::new(child))
     }
@@ -921,9 +934,14 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     ) -> ToolCommandFuture<'a, ToolCommandOutput> {
         let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
         Box::pin(async move {
-            let output =
-                execute_local_command(self.shell, request, OutputCapture::Separate, strip_env)
-                    .await?;
+            let output = execute_local_command(
+                self.shell,
+                request,
+                OutputCapture::Separate,
+                strip_env,
+                self.own_repository,
+            )
+            .await?;
             Ok(ToolCommandOutput::captured(
                 output.stdout,
                 output.stderr,
@@ -938,9 +956,14 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
         let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
         Box::pin(async move {
-            let output =
-                execute_local_command(self.shell, request, OutputCapture::Combined, strip_env)
-                    .await?;
+            let output = execute_local_command(
+                self.shell,
+                request,
+                OutputCapture::Combined,
+                strip_env,
+                self.own_repository,
+            )
+            .await?;
             Ok((
                 output
                     .combined
@@ -963,6 +986,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 OutputCapture::StreamOnly,
                 Some(on_output),
                 strip_env,
+                self.own_repository,
             )
             .await?;
             Ok(exit_code_from_status(output.status))
@@ -1000,7 +1024,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
 
                 let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
                 let id = format!("cmd-{}-{sequence}", std::process::id());
-                let mut command = shell_command(self.shell, &request.command);
+                let mut command = shell_command(self.shell, &request.command, self.own_repository);
                 if self.strip_sensitive_env.load(Ordering::Acquire) {
                     crate::runtime::privacy::strip_sensitive_env(&mut command);
                 }
@@ -1185,6 +1209,28 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         })
     }
 
+    fn session_ended(&self, id: &str) -> ToolCommandFuture<'static, ()> {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        Box::pin(async move {
+            // A session leaves the table after its end, or when it is ended.
+            let Some(session) = session else {
+                return Ok(());
+            };
+            loop {
+                let changed = session.notify.notified();
+                if session.state.lock().await.exit_code.is_some() {
+                    return Ok(());
+                }
+                changed.await;
+            }
+        })
+    }
+
     fn terminate_session<'a>(
         &'a self,
         id: &'a str,
@@ -1209,6 +1255,7 @@ impl LocalToolCommandExecutor {
             tracker: BackgroundProcessTracker::default(),
             next_session_id: AtomicU64::new(0),
             strip_sensitive_env: AtomicBool::new(false),
+            own_repository: false,
         }
     }
 
@@ -1237,6 +1284,11 @@ impl LocalToolCommandExecutor {
             let mut command = self.shell.pty_command(&request.command);
             if self.strip_sensitive_env.load(Ordering::Acquire) {
                 crate::runtime::privacy::strip_sensitive_pty_env(&mut command);
+            }
+            if self.own_repository {
+                for name in REDIRECTING_GIT_VARIABLES {
+                    command.env_remove(name);
+                }
             }
             if let Some((
                 DesktopLaunch::X11 {
@@ -2094,8 +2146,17 @@ async fn execute_local_command(
     request: ToolCommandRequest,
     capture: OutputCapture,
     strip_sensitive_env: bool,
+    own_repository: bool,
 ) -> Result<CollectedChildOutput> {
-    execute_local_command_stream(shell, request, capture, None, strip_sensitive_env).await
+    execute_local_command_stream(
+        shell,
+        request,
+        capture,
+        None,
+        strip_sensitive_env,
+        own_repository,
+    )
+    .await
 }
 
 async fn execute_local_command_stream<'a>(
@@ -2104,9 +2165,10 @@ async fn execute_local_command_stream<'a>(
     capture: OutputCapture,
     on_output: Option<&'a mut ToolCommandOutputCallback<'a>>,
     strip_sensitive_env: bool,
+    own_repository: bool,
 ) -> Result<CollectedChildOutput> {
     request.sandbox_permissions.require_unscoped()?;
-    let mut command = shell_command(shell, &request.command);
+    let mut command = shell_command(shell, &request.command, own_repository);
     if strip_sensitive_env {
         crate::runtime::privacy::strip_sensitive_env(&mut command);
     }
@@ -2643,8 +2705,13 @@ fn local_path(path: &ToolPath) -> PathBuf {
     PathBuf::from(path.as_str())
 }
 
-fn shell_command(shell: &ToolShell, command: &str) -> Command {
+fn shell_command(shell: &ToolShell, command: &str, own_repository: bool) -> Command {
     let mut process = shell.command(command);
+    if own_repository {
+        for name in REDIRECTING_GIT_VARIABLES {
+            process.env_remove(name);
+        }
+    }
     configure_process_group(&mut process);
     process
 }

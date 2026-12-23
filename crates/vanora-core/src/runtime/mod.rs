@@ -334,6 +334,7 @@ pub use subagent_runtime::{
     SubagentDeliveryState, SubagentExecutionResult, SubagentStepSnapshot, SubagentStepStatus,
     execute_subagent_invocation,
 };
+pub use subagent_workspace::REDIRECTING_GIT_VARIABLES;
 pub use subagents::{
     AgentScope, BUILTIN_AGENT_IDS, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation,
     SubagentModelSource, SubagentModels, SubagentRoleModel, available_subagents_prompt,

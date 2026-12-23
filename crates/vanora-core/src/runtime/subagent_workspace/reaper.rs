@@ -86,7 +86,13 @@ pub(super) fn sweep(managed_root: &Path, retention: Duration, now: u64) {
 
 fn reap(container: &Path, retention: Duration, now: u64) -> Result<()> {
     let expired = |since: u64| Duration::from_millis(now.saturating_sub(since)) >= retention;
-    let Ok(manifest) = Manifest::read(container) else {
+    let recorded = Manifest::read(container);
+    // A manifest that is there still says what to keep, even if it cannot be
+    // read right now.
+    if recorded.is_err() && !matches!(container.join("manifest.json").try_exists(), Ok(false)) {
+        return recorded.map(drop);
+    }
+    let Ok(manifest) = recorded else {
         let created = fs::metadata(container)
             .and_then(|metadata| metadata.modified())
             .ok()
@@ -166,12 +172,19 @@ fn reap(container: &Path, retention: Duration, now: u64) -> Result<()> {
         {
             // The parent still has to settle these, however long it takes.
             // Deleting the branch by hand is another way to do that, after a
-            // merge or instead of one.
+            // merge or instead of one. While Git cannot tell which it was, the
+            // record stays as it is.
             if record.kept.is_none()
-                && branch_tip(&manifest.repository, &manifest.branch).is_none()
-                && !manifest.settle_if_integrated().unwrap_or(false)
+                && branch_tip(&manifest.repository, &manifest.branch)?.is_none()
             {
-                manifest.settle(State::Discarded, Some("the branch was deleted".to_owned()))?;
+                // Some time after the branch, Git deletes the commit as well.
+                let comparable = match &manifest.delivered_tip {
+                    Some(tip) => has_commit(&manifest.repository, tip)?,
+                    None => false,
+                };
+                if !comparable || !manifest.settle_if_integrated()? {
+                    manifest.settle(State::Discarded, Some("the branch was deleted".to_owned()))?;
+                }
             }
         }
         // Nobody resumed the subagent, or an older version left the checkout.
@@ -216,7 +229,7 @@ fn salvage(manifest: &mut Manifest, lease: Lease) -> Result<()> {
         };
     }
     if manifest.delivered_tip.is_some() && manifest.checkout_is_delivered()? {
-        if branch_tip(&manifest.repository, &manifest.branch).is_none() {
+        if branch_tip(&manifest.repository, &manifest.branch)?.is_none() {
             manifest.settle(State::Discarded, Some("the branch was deleted".to_owned()))?;
             return Ok(());
         }

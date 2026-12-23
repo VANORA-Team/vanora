@@ -176,6 +176,11 @@ pub(crate) async fn start_daemon(
     if let Some(agent_dir) = crate::runtime::explicit_agent_dir() {
         command.arg("--agent-dir").arg(agent_dir);
     }
+    // The Core serves every project of the user. Started from a Git hook, it
+    // would otherwise run the Git commands of all of them in that repository.
+    for name in crate::runtime::REDIRECTING_GIT_VARIABLES {
+        command.env_remove(name);
+    }
     command
         .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
         .env_remove("VANORA_RELAY_ACCESS_TOKEN")

@@ -75,7 +75,7 @@ impl Fixture {
     }
 
     fn has_branch(&self, manifest: &Manifest) -> bool {
-        branch_tip(&self.repo, &manifest.branch).is_some()
+        branch_tip(&self.repo, &manifest.branch).unwrap().is_some()
     }
 }
 
@@ -357,6 +357,35 @@ async fn cleanup_continues_where_a_dead_process_stopped() {
     assert!(alive.worktree_root().is_dir());
 }
 
+/// Git can fail for a while, for example until somebody accepts its license
+/// after an update. That says nothing about the branches.
+#[tokio::test]
+async fn cleanup_settles_nothing_while_git_cannot_tell() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let now = crate::runtime::subagent_runtime::now_ms();
+    let pending = fixture.deliver("pending", &[("a.txt", "a\n")]).await;
+    let git_dir = fixture.repo.join(".git");
+    // Git does not recognize a repository without the first of these, and an
+    // empty reference is what a power failure can leave behind.
+    for damaged in ["HEAD", &format!("refs/heads/{}", pending.branch)] {
+        let damaged = git_dir.join(damaged);
+        let contents = fs::read(&damaged).unwrap();
+        fs::write(&damaged, "").unwrap();
+        reaper::sweep(&fixture.managed, 14 * DAY, now);
+        fs::write(&damaged, contents).unwrap();
+
+        assert_eq!(
+            state_of(&pending),
+            Some(State::Pending),
+            "{}",
+            damaged.display()
+        );
+        assert!(fixture.has_branch(&pending));
+    }
+}
+
 #[tokio::test]
 async fn records_expire_once_nothing_needs_them() {
     let Some(fixture) = Fixture::new() else {
@@ -370,9 +399,11 @@ async fn records_expire_once_nothing_needs_them() {
     let lease = discarded.lease().unwrap().unwrap();
     discarded.settle(State::Discarded, None).unwrap();
     drop(lease);
-    // Deleting the branch is how a user drops changes without the parent.
+    // Deleting the branch is how a user drops changes without the parent. Git
+    // deletes the commit as well after a while.
     let dropped = fixture.deliver("dropped", &[("c.txt", "c\n")]).await;
     run_git(&fixture.repo, &["branch", "--quiet", "-D", &dropped.branch]);
+    run_git(&fixture.repo, &["prune", "--expire=now"]);
 
     reaper::sweep(&fixture.managed, retention, now);
     assert_eq!(state_of(&dropped), Some(State::Discarded));

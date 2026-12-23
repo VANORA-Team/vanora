@@ -18,6 +18,16 @@ pub(super) const OWNER_LEASE: &str = "owner.lock";
 /// Most files that a description of a delivery names.
 const MAX_LISTED_FILES: usize = 20;
 
+/// Name up to [`MAX_LISTED_FILES`] of `files`, and say how many more there are.
+pub(super) fn listed(files: &[String]) -> String {
+    let (named, rest) = files.split_at(files.len().min(MAX_LISTED_FILES));
+    let mut names = named.join(", ");
+    if !rest.is_empty() {
+        names.push_str(&format!(" and {} more", rest.len()));
+    }
+    names
+}
+
 /// Follows the description of changes that are held for later steps although
 /// their workflow has ended.
 const UNFINISHED_WORKFLOW: &str =
@@ -101,6 +111,9 @@ pub(crate) struct Manifest {
     pub(crate) updated_at_ms: u64,
     #[serde(default)]
     pub(crate) owner: Option<DeliveryOwner>,
+    /// New files of the parent that Git could not store in the snapshot.
+    #[serde(default)]
+    pub(crate) snapshot_omitted: Vec<String>,
     #[serde(default)]
     pub(crate) delivery: Option<DeliveryRecord>,
     #[serde(default)]
@@ -206,7 +219,7 @@ impl Manifest {
         let checkout = self.checkout();
         let git_dir = git_directory(&self.repository)?;
         let index = self.container.join(DELIVERY_INDEX);
-        index_worktree(&git_dir, &checkout, &index, &self.source_snapshot, tip)?;
+        let omitted = index_worktree(&git_dir, &checkout, &index, &self.source_snapshot, tip)?;
         Ok(!index_differs(&git_dir, &checkout, &index, tip)?
             && undelivered_work(
                 &self.repository,
@@ -215,6 +228,7 @@ impl Manifest {
                 &self.container,
                 &self.source_snapshot,
                 tip,
+                &omitted,
             )?
             .is_none())
     }
@@ -226,20 +240,23 @@ impl Manifest {
         lease: Lease,
         retention: CheckoutRetention,
     ) -> Result<WorktreeDelivery> {
-        let tip = branch_tip(&self.repository, &self.branch);
         if let Some(delivered) = &self.delivered_tip {
+            // The clone does not have the commit that delivery added to the
+            // branch, so its own commits fast-forward only the one before. An
+            // earlier attempt that broke off can have moved the branch there.
+            let child_tip = self.last_child_tip.as_ref().unwrap_or(delivered);
+            let tip = branch_tip(&self.repository, &self.branch)?
+                .filter(|tip| tip == delivered || tip == child_tip)
+                .with_context(|| format!("branch {} changed after the delivery", self.branch))?;
+            let branch_ref = format!("refs/heads/{}", self.branch);
             anyhow::ensure!(
-                tip.as_ref() == Some(delivered),
-                "branch {} changed after the delivery",
+                !is_checked_out(&self.repository, &branch_ref)?,
+                "branch {} is checked out, so nothing can be added to it",
                 self.branch
             );
-            // The clone does not have the commit that delivery added to the
-            // branch, so its own commits fast-forward only the one before.
-            let child_tip = self.last_child_tip.as_ref().unwrap_or(delivered);
-            let branch_ref = format!("refs/heads/{}", self.branch);
             git_output(
                 &self.repository,
-                ["update-ref", &branch_ref, child_tip, delivered],
+                ["update-ref", &branch_ref, child_tip, &tip],
             )
             .context("return the subagent's branch to its own last commit")?;
         }
@@ -277,7 +294,7 @@ impl Manifest {
     /// Delete the branch unless somebody moved it or works on it. Returns
     /// whether it is gone.
     fn delete_branch(&self) -> Result<bool> {
-        let Some(tip) = branch_tip(&self.repository, &self.branch) else {
+        let Some(tip) = branch_tip(&self.repository, &self.branch)? else {
             return Ok(true);
         };
         let own = [
@@ -290,11 +307,7 @@ impl Manifest {
             return Ok(false);
         }
         let branch_ref = format!("refs/heads/{}", self.branch);
-        let worktrees = git_text(&self.repository, ["worktree", "list", "--porcelain"])?;
-        if worktrees
-            .lines()
-            .any(|line| line.strip_prefix("branch ") == Some(branch_ref.as_str()))
-        {
+        if is_checked_out(&self.repository, &branch_ref)? {
             return Ok(false);
         }
         // Git compares the branch with `tip` once more while it holds the lock.

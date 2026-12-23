@@ -326,8 +326,7 @@ fn merge_text(ours: &[u8], base: &[u8], theirs: &[u8], scratch: &Path) -> Result
     for (name, contents) in [("ours", ours), ("base", base), ("theirs", theirs)] {
         fs::write(scratch.join(name), contents).context("prepare a file for merging")?;
     }
-    let output = Command::new("git")
-        .current_dir(scratch)
+    let output = git(scratch)
         .args(["merge-file", "-p", "-L", PARENT_LABEL, "-L"])
         .args(["starting snapshot", "-L", SUBAGENT_LABEL])
         .args(["ours", "base", "theirs"])
@@ -463,9 +462,7 @@ fn checked_out(repo_root: &Path, path: &str, blob: &str) -> Result<Vec<u8>> {
 }
 
 fn git_with_input(repo_root: &Path, args: &[&str], input: Vec<u8>) -> Result<Vec<u8>> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let mut child = git(repo_root)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

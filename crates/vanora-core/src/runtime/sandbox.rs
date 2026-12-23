@@ -647,7 +647,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         // configuration is Vanora's. The subagent can use it regardless of
         // the checkout's owner.
         config.git_safe_directories = vec![git_safe_directory(git_checkout)];
-        let child = Self::build(config, false)?;
+        let mut child = Self::build(config, false)?;
+        // Commands approved to run outside the sandbox use the same repository.
+        child.local = child.local.isolated_for(local_root, git_checkout)?;
         child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
         Ok(Arc::new(child))
     }
@@ -981,6 +983,32 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                     }
                 }),
             )
+        })
+    }
+
+    fn session_ended(&self, id: &str) -> ToolCommandFuture<'static, ()> {
+        if !id.starts_with("sbx-") {
+            return self.local.session_ended(id);
+        }
+        let shared = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .map(|session| Arc::clone(&session.shared));
+        Box::pin(async move {
+            // A session leaves the table after its end, or when it is
+            // cancelled.
+            let Some(shared) = shared else {
+                return Ok(());
+            };
+            loop {
+                let changed = shared.notify.notified();
+                if shared.is_finished() {
+                    return Ok(());
+                }
+                changed.await;
+            }
         })
     }
 
@@ -2532,6 +2560,21 @@ mod tests {
         assert!(ro_rx.try_recv().is_err());
         assert!(!executor.session_available("sbx-write"));
         assert!(executor.session_available("sbx-ro"));
+    }
+
+    /// A build of a subagent keeps its permit until this completes.
+    #[tokio::test]
+    async fn the_end_of_a_session_is_observed_after_it_left_the_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (session, _requests) = session("sbx-0", 0, SandboxMode::WorkspaceWrite);
+        let shared = Arc::clone(&session.shared);
+        let executor = executor_with(dir.path(), [session]);
+        let mut ended = executor.session_ended("sbx-0");
+        executor.discard_foreground_session("sbx-0");
+        assert!(futures_util::poll!(&mut ended).is_pending());
+
+        shared.fail("the sandbox host ended", false);
+        ended.await
     }
 
     /// The watcher of a background command waits for the same changes as a
