@@ -60,6 +60,7 @@ use crate::runtime::{
     action_review::{ActionReview, Origin, PendingRead},
     agent::RunPromptOutcome,
     html_preview::{self, PreviewPublisher},
+    js_sandbox::hooks::ScriptHooks,
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall},
     permissions::{
@@ -752,6 +753,7 @@ where
                         allowed_tools,
                         model_image_resize,
                         reviewer,
+                        &ScriptHooks::new(plugins, plugin_actions.as_ref(), session_id),
                     ))
                     .await;
                 }
@@ -794,6 +796,7 @@ where
                         allowed_tools,
                         model_image_resize,
                         reviewer,
+                        &ScriptHooks::new(plugins, plugin_actions.as_ref(), session_id),
                     ))
                     .await;
                 }
@@ -825,6 +828,7 @@ where
                 allowed_tools,
                 model_image_resize,
                 reviewer,
+                &ScriptHooks::new(plugins, plugin_actions.as_ref(), session_id),
             ))
             .await;
         }

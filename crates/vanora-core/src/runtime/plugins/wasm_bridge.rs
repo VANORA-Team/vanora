@@ -3,7 +3,10 @@
 use std::{
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError, RwLock, atomic::Ordering},
+    sync::{
+        Arc, Mutex, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -18,7 +21,9 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{
-    PluginActions, PluginError, PluginErrorCode, PluginId, PluginPermissions,
+    PluginActions, PluginError, PluginErrorCode, PluginId, PluginManifest, PluginPermissions,
+    PluginRuntime,
+    trust::SIGNATURE_FILE,
     wasm_driver::{PluginServiceHandle, VanoraHostSpec},
 };
 use crate::runtime::{
@@ -43,11 +48,15 @@ pub(crate) struct WasmHostBridge {
     pub session_id: String,
     pub view_only: bool,
     pub actions: Option<Arc<PluginActions>>,
+    /// The plugin aborted the turn during this very call.
+    pub aborts_turn: AtomicBool,
     pub kv_store: Option<Arc<PluginKvStore>>,
     pub fallback_kv_dir: PathBuf,
     pub dynamic_workspace_kv: Mutex<Option<(PathBuf, Arc<PluginKvStore>)>>,
     pub snapshot_rx: Option<watch::Receiver<Arc<tenon::CatalogSnapshot<VanoraHostSpec>>>>,
     pub bound_services: Arc<IndexMap<String, PluginServiceHandle>>,
+    /// See [`package_files`].
+    pub package_files: Arc<[PathBuf]>,
 }
 
 impl WasmHostBridge {
@@ -179,7 +188,13 @@ impl HostBridge for WasmHostBridge {
             }
             let cwd = self.effective_cwd();
             let session_permissions = self.actions.as_ref().map(|actions| &actions.permissions);
-            write_confined_plugin_file(path, &content, &cwd, session_permissions)
+            write_confined_plugin_file(
+                path,
+                &content,
+                &cwd,
+                session_permissions,
+                &self.package_files,
+            )
         })
     }
 
@@ -279,17 +294,20 @@ impl HostBridge for WasmHostBridge {
                     WasmError::invalid_params(format!("invalid tool input JSON: {err}"))
                 })?
             };
-            let value = actions
-                .call(
-                    "tools.call",
-                    json!({
-                        "name": name,
-                        "input": input,
-                    }),
-                    &self.permissions,
-                )
-                .await
-                .map_err(plugin_err_to_wasm)?;
+            // A tool watches the turn's cancellation itself. Dropped halfway, an
+            // edit or a command would leave its work unfinished, so the tool runs
+            // in its own task and settles even when nobody waits for this call.
+            let actions = Arc::clone(actions);
+            let permissions = self.permissions.clone();
+            let params = json!({
+                "name": name,
+                "input": input,
+            });
+            let value =
+                tokio::spawn(async move { actions.call("tools.call", params, &permissions).await })
+                    .await
+                    .map_err(|err| WasmError::runtime_error(format!("tool call failed: {err}")))?
+                    .map_err(plugin_err_to_wasm)?;
             serde_json::to_string(&value)
                 .map_err(|err| WasmError::runtime_error(format!("serialize tool output: {err}")))
         })
@@ -555,6 +573,7 @@ impl HostBridge for WasmHostBridge {
                 ));
             }
             let actions = self.require_actions("loop-abort")?;
+            self.aborts_turn.store(true, Ordering::Release);
             actions.cancellation.cancel();
             Ok(())
         })
@@ -1087,11 +1106,63 @@ fn resolve_confined_read_path(path: &str, cwd: &Path, allow_root_dir: bool) -> W
     Ok(canonical_target)
 }
 
+/// The files and folders that decide what a plugin is and may do: its manifest,
+/// everything the manifest names, its signature, and the user's lock file. Only
+/// an install or an update may change them, because those ask for approval.
+pub(super) fn package_files(
+    manifest: &PluginManifest,
+    root: &Path,
+    user_config_dir: &Path,
+) -> Arc<[PathBuf]> {
+    let component = manifest
+        .runtime
+        .as_ref()
+        .map(|PluginRuntime::Wasm { entry, .. }| entry);
+    let frontend = manifest.tui.as_ref().map(|tui| &tui.entry);
+    let panels = manifest
+        .ui
+        .as_ref()
+        .and_then(|ui| ui.tui.as_ref())
+        .and_then(|tui| tui.entry.as_ref());
+    let resources = &manifest.resources;
+    let named = [component, frontend, panels, resources.mcp.as_ref()]
+        .into_iter()
+        .flatten()
+        .chain(&resources.skills)
+        .chain(&resources.prompts)
+        .chain(&resources.subagents)
+        .map(|path| root.join(path));
+    ["plugin.json", SIGNATURE_FILE]
+        .map(|name| root.join(name))
+        .into_iter()
+        .chain(named)
+        .chain([user_config_dir.join("plugins.lock")])
+        .collect()
+}
+
+/// Whether `target` is one of `files` or lies below one of them. File systems
+/// may ignore the case of a name and know further names for the same file.
+fn belongs_to_package(target: &Path, files: &[PathBuf]) -> bool {
+    let comparable = |path: &Path| {
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        PathBuf::from(
+            dunce::simplified(&resolved)
+                .to_string_lossy()
+                .to_lowercase(),
+        )
+    };
+    let target = comparable(target);
+    files
+        .iter()
+        .any(|file| target.starts_with(comparable(file)))
+}
+
 fn write_confined_plugin_file(
     path: &str,
     content: &[u8],
     cwd: &Path,
     session_permissions: Option<&crate::runtime::permissions::SessionPermissions>,
+    package_files: &[PathBuf],
 ) -> WasmResult<String> {
     if content.len() > MAX_PLUGIN_FS_BYTES {
         return Err(WasmError::resource_limit(
@@ -1232,6 +1303,11 @@ fn write_confined_plugin_file(
     }
 
     let target = current.join(file_name);
+    if belongs_to_package(&target, package_files) {
+        return Err(WasmError::permission_denied(
+            "a plugin cannot change its own package or plugins.lock",
+        ));
+    }
     write_plugin_leaf(&current, file_name, &target, &canonical_cwd, content)?;
     Ok(target.to_string_lossy().into_owned())
 }
@@ -1410,6 +1486,51 @@ mod tests {
         session_tree::branch_navigation_tests::run_config,
     };
 
+    #[test]
+    fn a_plugin_cannot_write_the_files_that_define_it() {
+        let user = tempfile::tempdir().unwrap();
+        let root = user.path().join("plugins/demo");
+        fs::create_dir_all(root.join("skills")).unwrap();
+        for name in ["plugin.json", "plugin.wasm", "servers.json"] {
+            fs::write(root.join(name), "original").unwrap();
+        }
+        fs::write(user.path().join("plugins.lock"), "original").unwrap();
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 2,
+            "id": "demo",
+            "version": "1.0.0",
+            "runtime": { "kind": "wasm", "entry": "./plugin.wasm" },
+            "resources": { "skills": ["skills"], "mcp": "servers.json" },
+        }))
+        .unwrap();
+        let files = package_files(&manifest, &root.canonicalize().unwrap(), user.path());
+        let write = |path: &str, cwd: &Path| {
+            write_confined_plugin_file(path, b"changed", cwd, None, &files)
+        };
+        let mut protected = vec![
+            "plugin.json",
+            "PLUGIN.JSON",
+            "plugin.wasm",
+            "plugin.sig",
+            "servers.json",
+            "skills/new/SKILL.md",
+        ];
+        if cfg!(windows) {
+            // Another name of the same contents.
+            protected.push("plugin.json::$DATA");
+        }
+        for path in protected {
+            let error = write(path, &root).unwrap_err();
+            assert_eq!(error.code, WasmErrorCode::PermissionDenied, "{path}");
+        }
+        assert!(write("plugins.lock", user.path()).is_err());
+        for path in ["plugins/demo/plugin.json", "plugins.lock"] {
+            let contents = fs::read_to_string(user.path().join(path)).unwrap();
+            assert_eq!(contents, "original");
+        }
+        write("notes/today.md", &root).unwrap();
+    }
+
     // Only an invocation bound to a real session exercises both the bridge permissions
     // and the accounting seen by a reader after the process exits.
     #[tokio::test]
@@ -1430,11 +1551,13 @@ mod tests {
             session_id: id.to_string(),
             view_only: false,
             actions: Some(session.plugin_actions(&CancellationToken::new())),
+            aborts_turn: AtomicBool::new(false),
             kv_store: None,
             fallback_kv_dir: root.to_owned(),
             dynamic_workspace_kv: Mutex::new(None),
             snapshot_rx: None,
             bound_services: Arc::default(),
+            package_files: Arc::default(),
         };
         let record = json!({
             "kind":"subagent", "note":"explorer", "provider":"fixture", "model":"child",

@@ -22,7 +22,10 @@ use tokio::io::{AsyncBufRead, AsyncWrite};
 pub use filter::InboundFilter;
 pub use inbound::{DURABLE_INBOUND, INBOUND_JOURNAL_DIRECTORY, InboundJournal};
 pub use lanes::{ChatLanes, lane_key};
-pub use runner::{DEFAULT_ACTION_DEADLINE, Inbound, Performed, Platform, ServeOptions, serve};
+pub use runner::{
+    DEFAULT_ACTION_DEADLINE, FATAL_EXIT_CODE, Inbound, Performed, PermanentFailure, Platform,
+    ServeOptions, exit, serve,
+};
 
 use crate::channel::{
     codec::{RecordReader, write_record},

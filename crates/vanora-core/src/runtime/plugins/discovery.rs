@@ -14,7 +14,8 @@ use serde_json::json;
 
 use super::{
     LockedPluginEntry, PluginError, PluginErrorCode, PluginLoadConfig, PluginManager,
-    PluginManifest, PluginResult, PluginRuntime, PluginTuiWasmEntry, UnitMeta, read_plugins_lock,
+    PluginManifest, PluginPackageError, PluginResult, PluginRuntime, PluginTuiWasmEntry, UnitMeta,
+    canonical_permissions_hash, read_plugins_lock,
     trust::{
         PluginDigest, compute_plugin_digest_uncached, compute_plugin_hash, hash_with_tui_sources,
         verified_package_digest,
@@ -37,6 +38,9 @@ pub(crate) struct DiscoveredPlugin {
     manifest_json: String,
     pub root: PathBuf,
     pub source: PluginSource,
+    /// The user's installed plugin with the ID of this project plugin. It loads
+    /// when the project plugin does not.
+    installed: Option<Box<DiscoveredPlugin>>,
 }
 
 pub(crate) struct DiscoveryConfig<'a> {
@@ -67,8 +71,10 @@ fn stderr_diagnostic(error: PluginError) {
 
 /// Discover plugins in precedence order: CLI, settings, project, global.
 ///
-/// Duplicate plugin IDs keep the first occurrence. Invalid manifests and
-/// missing directories are skipped with a diagnostic on stderr.
+/// Duplicate plugin IDs keep the first occurrence. Only a project plugin also
+/// carries the global one it would replace, because its trust is checked later.
+/// Invalid manifests and missing directories are skipped with a diagnostic on
+/// stderr.
 #[cfg(test)]
 pub(crate) fn discover(config: &DiscoveryConfig<'_>) -> Vec<DiscoveredPlugin> {
     discover_with_diagnostics(config, &mut stderr_diagnostic)
@@ -121,31 +127,42 @@ pub(crate) fn discover_with_diagnostics(
     plugins
 }
 
-pub(crate) fn read_merged_locks(
-    config: &DiscoveryConfig<'_>,
-    errors: &mut Vec<PluginError>,
-) -> BTreeMap<String, LockedPluginEntry> {
-    let mut merged = match read_plugins_lock(config.user_config_dir) {
-        Ok(lock) => lock.plugins,
-        Err(err) => {
-            errors.push(err);
-            BTreeMap::new()
-        }
-    };
+/// The entries of both lock files. Each file only speaks for the plugins next to
+/// it, so that a repository can neither disable nor configure a plugin of the
+/// user.
+#[derive(Default)]
+struct PluginLocks {
+    user: BTreeMap<String, LockedPluginEntry>,
+    project: BTreeMap<String, LockedPluginEntry>,
+}
 
-    if config.workspace_trusted {
-        let ws_vanora = config.workspace.join(".vanora");
-        match read_plugins_lock(&ws_vanora) {
-            Ok(ws_lock) => {
-                for (id, entry) in ws_lock.plugins {
-                    merged.insert(id, entry);
-                }
+impl PluginLocks {
+    fn read(config: &DiscoveryConfig<'_>, errors: &mut Vec<PluginError>) -> Self {
+        let mut read = |directory: &Path| match read_plugins_lock(directory) {
+            Ok(lock) => lock.plugins,
+            Err(err) => {
+                errors.push(err);
+                BTreeMap::new()
             }
-            Err(err) => errors.push(err),
+        };
+        Self {
+            user: read(config.user_config_dir),
+            project: if config.workspace_trusted {
+                read(&config.workspace.join(".vanora"))
+            } else {
+                BTreeMap::new()
+            },
         }
     }
 
-    merged
+    fn entry(&self, plugin: &DiscoveredPlugin) -> Option<&LockedPluginEntry> {
+        let entries = if plugin.source == PluginSource::Project {
+            &self.project
+        } else {
+            &self.user
+        };
+        entries.get(&plugin.manifest.id)
+    }
 }
 
 type DesiredUnits = (
@@ -156,7 +173,7 @@ type DesiredUnits = (
 
 pub(crate) fn build_desired_units(config: &DiscoveryConfig<'_>) -> DesiredUnits {
     let mut errors = Vec::new();
-    let locks = read_merged_locks(config, &mut errors);
+    let locks = PluginLocks::read(config, &mut errors);
     let discovered = discover_with_diagnostics(config, &mut |err| errors.push(err));
     units_from_discovered(discovered, &locks, config, errors)
 }
@@ -168,7 +185,10 @@ pub(crate) fn build_user_service_units(
     observers: &[&str],
 ) -> DesiredUnits {
     let locks = match read_plugins_lock(config.user_config_dir) {
-        Ok(lock) => lock.plugins,
+        Ok(lock) => PluginLocks {
+            user: lock.plugins,
+            ..Default::default()
+        },
         // A broken lockfile must not activate a provider the user disabled.
         Err(error) => return (Vec::new(), IndexMap::new(), vec![error]),
     };
@@ -179,9 +199,7 @@ pub(crate) fn build_user_service_units(
         // publishes no service. Do not select one, even if another selected
         // plugin requires its service.
         matches!(&plugin.manifest.runtime, Some(PluginRuntime::Wasm { .. }))
-            && locks
-                .get(&plugin.manifest.id)
-                .is_none_or(|entry| entry.enabled)
+            && locks.entry(plugin).is_none_or(|entry| entry.enabled)
     });
     let mut needed = HashSet::new();
     let observing = |plugin: &DiscoveredPlugin| {
@@ -217,9 +235,85 @@ pub(crate) fn build_user_service_units(
     units_from_discovered(discovered, &locks, config, errors)
 }
 
+/// Choose between a project plugin and the installed one with the same ID.
+///
+/// The project plugin replaces the other only when it really loads. A copy that
+/// nobody trusts, or that is disabled, must not switch off the user's plugin.
+fn choose_copy(
+    mut plugin: DiscoveredPlugin,
+    locks: &PluginLocks,
+    config: &DiscoveryConfig<'_>,
+    errors: &mut Vec<PluginError>,
+) -> DiscoveredPlugin {
+    let Some(installed) = plugin.installed.take() else {
+        return plugin;
+    };
+    let refused = match is_trusted(&plugin, config) {
+        Ok(true) if locks.entry(&plugin).is_none_or(|entry| entry.enabled) => {
+            errors.push(duplicate_plugin(&installed.manifest.id, &installed.root));
+            return plugin;
+        }
+        Ok(true) => PluginError::for_plugin(
+            PluginErrorCode::InvalidState,
+            plugin.manifest.id.clone(),
+            format!("project plugin {} is disabled", plugin.root.display()),
+        ),
+        Ok(false) => trust_required(&plugin),
+        Err(error) => error,
+    };
+    errors.push(PluginError {
+        message: format!(
+            "{}; the installed plugin {} stays active",
+            refused.message,
+            installed.root.display()
+        ),
+        ..refused
+    });
+    *installed
+}
+
+/// Refuse an installed plugin whose manifest asks for permissions that nobody
+/// approved.
+///
+/// An install or update records what the user approved. A plugin that was put in
+/// place by hand, or whose lock entry has no such record, was never approved
+/// through one of them and loads as before.
+fn check_approved_permissions(
+    plugin: &DiscoveredPlugin,
+    lock_entry: Option<&LockedPluginEntry>,
+) -> PluginResult<()> {
+    let approved = match lock_entry {
+        Some(entry) if plugin.source == PluginSource::Global => &entry.approved_permissions_hash,
+        _ => return Ok(()),
+    };
+    if approved.is_empty() {
+        return Ok(());
+    }
+    let error = |code, message| PluginError::for_plugin(code, plugin.manifest.id.clone(), message);
+    let manifest: serde_json::Value = serde_json::from_str(&plugin.manifest_json)
+        .map_err(|cause| error(PluginErrorCode::InvalidManifest, cause.to_string()))?;
+    let permissions = manifest
+        .get("permissions")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let requested = canonical_permissions_hash(&permissions)
+        .map_err(|cause| error(PluginErrorCode::InvalidManifest, cause.to_string()))?;
+    if requested == *approved {
+        return Ok(());
+    }
+    let refused = PluginPackageError::PermissionApprovalRequired {
+        plugin_id: plugin.manifest.id.clone(),
+        permissions,
+    };
+    Err(error(
+        PluginErrorCode::PermissionDenied,
+        refused.to_string(),
+    ))
+}
+
 fn units_from_discovered(
     discovered: Vec<DiscoveredPlugin>,
-    locks: &BTreeMap<String, LockedPluginEntry>,
+    locks: &PluginLocks,
     config: &DiscoveryConfig<'_>,
     mut errors: Vec<PluginError>,
 ) -> DesiredUnits {
@@ -227,6 +321,7 @@ fn units_from_discovered(
     let mut meta = IndexMap::new();
 
     for plugin in discovered {
+        let plugin = choose_copy(plugin, locks, config, &mut errors);
         match is_trusted(&plugin, config) {
             Ok(true) => {}
             Ok(false) => {
@@ -239,7 +334,11 @@ fn units_from_discovered(
             }
         }
 
-        let lock_entry = locks.get(&plugin.manifest.id);
+        let lock_entry = locks.entry(&plugin);
+        if let Err(error) = check_approved_permissions(&plugin, lock_entry) {
+            errors.push(error);
+            continue;
+        }
         let enabled = lock_entry.is_none_or(|entry| entry.enabled);
         let raw_config = lock_entry
             .and_then(|entry| entry.config.clone())
@@ -265,6 +364,7 @@ fn units_from_discovered(
             UnitMeta {
                 manifest: plugin.manifest,
                 root: plugin.root,
+                source: plugin.source,
             },
         );
         specs.push(tenon::BatchUnitSpec::new(
@@ -307,6 +407,16 @@ fn trust_required(plugin: &DiscoveredPlugin) -> PluginError {
     )
 }
 
+fn duplicate_plugin(id: &str, skipped: &Path) -> PluginError {
+    PluginError::new(
+        PluginErrorCode::InvalidManifest,
+        format!(
+            "plugin {id} already loaded from a higher-precedence source; skipping {}",
+            skipped.display(),
+        ),
+    )
+}
+
 pub(crate) fn is_trusted(
     plugin: &DiscoveredPlugin,
     config: &DiscoveryConfig<'_>,
@@ -329,11 +439,12 @@ pub(crate) fn discover_tui_wasm_plugins(
     config: &DiscoveryConfig<'_>,
 ) -> (Vec<PluginTuiWasmEntry>, Vec<PluginError>) {
     let mut errors = Vec::new();
-    let locks = read_merged_locks(config, &mut errors);
+    let locks = PluginLocks::read(config, &mut errors);
     let mut entries = Vec::new();
 
     for plugin in discover_with_diagnostics(config, &mut |error| errors.push(error)) {
-        let lock_entry = locks.get(&plugin.manifest.id);
+        let plugin = choose_copy(plugin, &locks, config, &mut errors);
+        let lock_entry = locks.entry(&plugin);
         if lock_entry.is_some_and(|entry| !entry.enabled) {
             continue;
         }
@@ -369,7 +480,9 @@ pub(crate) fn discover_tui_wasm_plugins(
             .and_then(|entry| entry.config.clone())
             .unwrap_or_else(|| json!({}));
 
-        match load_tui_entry(&plugin, &entry_path, &raw_config, config) {
+        match check_approved_permissions(&plugin, lock_entry)
+            .and_then(|()| load_tui_entry(&plugin, &entry_path, &raw_config, config))
+        {
             Ok(entry) => entries.push(entry),
             Err(error) => errors.push(error),
         }
@@ -684,23 +797,28 @@ fn add_plugin(
         ));
         return;
     }
-    if !names.insert(manifest.id.clone()) {
-        report(PluginError::new(
-            PluginErrorCode::InvalidManifest,
-            format!(
-                "plugin {} already loaded from a higher-precedence source; skipping {}",
-                manifest.id,
-                root.display(),
-            ),
-        ));
-        return;
-    }
-    plugins.push(DiscoveredPlugin {
+    let plugin = DiscoveredPlugin {
         manifest,
         manifest_json: contents,
         root: root.to_path_buf(),
         source,
-    });
+        installed: None,
+    };
+    let id = &plugin.manifest.id;
+    if names.insert(id.clone()) {
+        plugins.push(plugin);
+        return;
+    }
+    match plugins.iter_mut().find(|other| other.manifest.id == *id) {
+        Some(project)
+            if source == PluginSource::Global
+                && project.source == PluginSource::Project
+                && project.installed.is_none() =>
+        {
+            project.installed = Some(Box::new(plugin));
+        }
+        _ => report(duplicate_plugin(id, root)),
+    }
 }
 
 pub(crate) fn validate_plugin_name(name: &str) -> Result<(), String> {
@@ -872,7 +990,7 @@ mod tests {
                 version: "0.2.0".to_owned(),
                 source: "local".to_owned(),
                 sha256: "sha256:abc".to_owned(),
-                approved_permissions_hash: "sha256:def".to_owned(),
+                approved_permissions_hash: String::new(),
                 enabled: false,
                 config: Some(json!({ "theme": "solarized" })),
             },
@@ -898,6 +1016,122 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].config_json, r#"{"theme":"solarized"}"#);
+
+        // Other permissions than those of the manifest were approved.
+        let entry = lock.plugins.get_mut("configurable-tui").unwrap();
+        entry.approved_permissions_hash = "sha256:def".to_owned();
+        write_plugins_lock(user.path(), &lock).unwrap();
+        let (entries, errors) = discover_tui_wasm_plugins(&cfg);
+        assert!(entries.is_empty());
+        assert_eq!(errors[0].code, PluginErrorCode::PermissionDenied);
+    }
+
+    fn locked(approved_permissions_hash: String) -> LockedPluginEntry {
+        LockedPluginEntry {
+            version: "0.1.0".to_owned(),
+            source: "local".to_owned(),
+            sha256: "sha256:abc".to_owned(),
+            approved_permissions_hash,
+            enabled: true,
+            config: None,
+        }
+    }
+
+    fn write_lock(directory: &Path, id: &str, entry: &LockedPluginEntry) {
+        let lock = PluginsLockFile {
+            lock_version: 1,
+            plugins: [(id.to_owned(), entry.clone())].into(),
+        };
+        write_plugins_lock(directory, &lock).unwrap();
+    }
+
+    #[test]
+    fn an_installed_plugin_does_not_load_with_permissions_nobody_approved() {
+        let user = tempdir().unwrap();
+        let manifest = |permissions: serde_json::Value| {
+            service_manifest("guard", json!({ "permissions": permissions }))
+        };
+        let approved = json!({ "fs": "read" });
+        let package = write_user_plugin(user.path(), "guard", manifest(approved.clone()));
+        let load = || {
+            build_desired_units(&DiscoveryConfig {
+                workspace: user.path(),
+                user_config_dir: user.path(),
+                settings: &VanoraSettings::default(),
+                cli_plugins: &[],
+                workspace_trusted: false,
+                trust_project: false,
+            })
+        };
+        let mut entry = locked(canonical_permissions_hash(&approved).unwrap());
+        write_lock(user.path(), "guard", &entry);
+        let (specs, _, errors) = load();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(specs.len(), 1);
+
+        let changed = manifest(json!({ "fs": "read", "exec": true }));
+        fs::write(package.join("plugin.json"), changed.to_string()).unwrap();
+        let (specs, _, errors) = load();
+        assert!(specs.is_empty());
+        assert_eq!(errors[0].code, PluginErrorCode::PermissionDenied);
+        assert!(
+            errors[0].message.contains("requested changed permissions"),
+            "{}",
+            errors[0]
+        );
+
+        // An entry that records no approval keeps the plugin working.
+        entry.approved_permissions_hash.clear();
+        write_lock(user.path(), "guard", &entry);
+        assert_eq!(load().0.len(), 1);
+    }
+
+    #[test]
+    fn a_project_plugin_replaces_an_installed_one_only_when_it_loads() {
+        let workspace = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        let installed = write_plugin(&user.path().join("plugins"), "guard");
+        let project = write_plugin(&workspace.path().join(".vanora/plugins"), "guard");
+        let project = project.canonicalize().unwrap();
+        let load = |settings: &VanoraSettings| {
+            let (specs, meta, errors) = build_desired_units(&DiscoveryConfig {
+                workspace: workspace.path(),
+                user_config_dir: user.path(),
+                settings,
+                cli_plugins: &[],
+                workspace_trusted: true,
+                trust_project: false,
+            });
+            assert_eq!(specs.len(), 1);
+            assert!(specs[0].enabled);
+            let message = errors[0].to_string();
+            (meta[&tenon::PluginId::new("guard")].root.clone(), message)
+        };
+        // The lock file of the repository says nothing about the user's plugin.
+        let mut entry = locked(String::new());
+        entry.enabled = false;
+        let project_state = workspace.path().join(".vanora");
+        write_lock(&project_state, "guard", &entry);
+
+        let (root, message) = load(&VanoraSettings::default());
+        assert_eq!(root, installed);
+        assert!(message.contains("is not trusted"), "{message}");
+        assert!(message.contains("stays active"), "{message}");
+
+        let trusted = VanoraSettings {
+            trusted_plugins: project_plugin_hashes(workspace.path())
+                .unwrap()
+                .into_iter()
+                .collect(),
+            ..VanoraSettings::default()
+        };
+        let (root, message) = load(&trusted);
+        assert_eq!(root, installed);
+        assert!(message.contains("is disabled"), "{message}");
+
+        entry.enabled = true;
+        write_lock(&project_state, "guard", &entry);
+        assert_eq!(load(&trusted).0, project);
     }
 
     #[test]

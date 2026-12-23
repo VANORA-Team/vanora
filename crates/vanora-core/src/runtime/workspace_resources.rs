@@ -25,6 +25,9 @@ pub struct WorkspaceResourceOptions {
     /// `--trust-project`: trust project plugins in every workspace this
     /// process opens, without recording their hashes.
     pub trust_project: bool,
+    /// The plugins of the running Core itself, whose scheduler and chat
+    /// bindings the plugins of each session share.
+    pub host_plugins: Option<Arc<PluginManager>>,
 }
 
 impl WorkspaceResourceOptions {
@@ -37,6 +40,7 @@ impl WorkspaceResourceOptions {
             extra_prompt_paths: Vec::new(),
             extra_skill_paths: Vec::new(),
             trust_project: false,
+            host_plugins: None,
         }
     }
 
@@ -85,7 +89,10 @@ impl WorkspaceResourceOptions {
         } else {
             VanoraSettings::read_for_user(&self.user_config_dir)
         });
-        let mut plugins = PluginManager::empty();
+        let mut plugins = match &self.host_plugins {
+            Some(host) if load_process_resources => host.for_session(),
+            _ => PluginManager::empty(),
+        };
         if load_process_resources && let Some(cli_plugins) = &self.cli_plugins {
             let config = PluginLoadConfig {
                 workspace,

@@ -5,6 +5,7 @@
 //! truncation without coupling any higher-level tool domains together.
 
 pub(crate) mod engine;
+pub(crate) mod hooks;
 pub(crate) mod output;
 pub(crate) mod pool;
 
@@ -19,8 +20,6 @@ pub(crate) use self::pool::normalize_script_workers;
 pub(crate) const MAX_TOOL_QUEUE: usize = 8;
 pub(crate) const MAX_OUTPUT_CHARS: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_OUTPUT_ITEMS: usize = 100_000;
-pub(crate) const STALLED_CHECK_INTERVAL: Duration = Duration::from_millis(25);
-pub(crate) const STALLED_IDLE_GRACE: Duration = Duration::from_millis(500);
 
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 

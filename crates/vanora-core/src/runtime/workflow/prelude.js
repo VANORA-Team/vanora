@@ -3,8 +3,6 @@ const __bridge = globalThis.__vanoraScriptBridge;
 delete globalThis.__vanoraScriptBridge;
 const __outputEvent = globalThis.__vanoraScriptOutput;
 delete globalThis.__vanoraScriptOutput;
-const __started = globalThis.__vanoraScriptStarted;
-delete globalThis.__vanoraScriptStarted;
 delete globalThis.WebAssembly;
 
 (function lockdown() {
@@ -85,9 +83,15 @@ delete globalThis.WebAssembly;
         Object.freeze(object);
     }
 })();
-__started();
 const __jsonParse = JSON.parse;
-const __jsonStringify = JSON.stringify;
+const __stringify = JSON.stringify;
+// A string that was cut inside an emoji contains half of it. The host cannot
+// read the escape that JSON.stringify writes for that, so it gets U+FFFD.
+function __jsonStringify(value) {
+    const json = __stringify(value);
+    if (json === undefined || !json.includes("\\ud")) return json;
+    return json.replace(/\\(?:\\|ud[89a-f][0-9a-f]{2})/g, (escape) => escape === "\\\\" ? escape : "\\ufffd");
+}
 const __manifest = __jsonParse(__VANORA_MANIFEST__);
 const __args = __jsonParse(__VANORA_ARGS__);
 const __MAX_OUTPUT_CHARS = __VANORA_MAX_OUTPUT_CHARS__;
@@ -98,10 +102,17 @@ const __outputItems = [];
 let __outputSize = 0;
 let __fatalOutputError;
 let __finished = false;
+// The script begins on the first line of the function around it, so the engine
+// counts its lines as its author does. Only the columns of that line are
+// shifted, and in frames with parentheses the engine counts them from zero.
+const __SCRIPT_START = "(async function () {";
 function __errorText(error) {
     const head = error.message ? error.name + ": " + error.message : String(error.name);
     const frames = typeof error.stack === "string"
-        ? error.stack.split("\n").filter((line) => line.trim() && !line.includes("workflow/prelude.js") && !line.includes("workflow_prelude.js"))
+        ? error.stack.split("\n")
+            // Frames of this file say nothing to the author of the script.
+            .filter((line) => line.trim() && !line.includes("(eval_script:") && !line.includes("at eval (native)"))
+            .map((line) => line.replace(/(\(?)<input>:1:(\d+)/, (_, call, column) => call + "<input>:1:" + (column - __SCRIPT_START.length + call.length)))
         : [];
     return [head, ...frames].join("\n");
 }
@@ -139,6 +150,7 @@ function __checkOutputLimit() {
 function __addOutput(rendered, isConsole) {
     if (__finished) return;
     if (__fatalOutputError) throw new RangeError(__fatalOutputError);
+    rendered = rendered.toWellFormed();
     __outputSize += rendered.length;
     __checkOutputLimit();
     if (isConsole) __consoleOutput.push(rendered);
@@ -262,9 +274,8 @@ function exit() {
 }
 Object.defineProperty(globalThis, "exit", { value: exit, enumerable: true });
 let __value;
-const __AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const __run = new __AsyncFunction(__VANORA_CODE__);
 try {
+    const __run = (0, eval)(__SCRIPT_START + __VANORA_CODE__ + "\n})");
     __value = await __run();
 } catch (error) {
     if (error !== __exit && !__finished && !__fatalOutputError) {

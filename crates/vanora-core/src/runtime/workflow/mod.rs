@@ -36,6 +36,7 @@ mod tests {
         AgentEvent, CancellationToken, PermissionMode, ProviderRequestOptions, SubagentConfig,
         classifier::test_support::{MockResponse, MockTransport},
         interaction::InteractionClient,
+        js_sandbox::hooks::ScriptHooks,
         mcp::McpClientManager,
         subagent_runtime::BackgroundSubagentManager,
         tool_command::{LocalToolCommandExecutor, ToolCommandExecutor},
@@ -105,6 +106,7 @@ mod tests {
         workflows: WorkflowRegistry,
         allowed: HashSet<String>,
         disable_web_search: bool,
+        hooks: ScriptHooks,
     }
 
     async fn run_workflow(
@@ -143,6 +145,7 @@ mod tests {
             None,
             None,
             None,
+            &session.hooks,
         )
         .await
     }
@@ -205,6 +208,7 @@ mod tests {
             None,
             None,
             None,
+            &session.hooks,
         )
         .await
     }
@@ -404,6 +408,70 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_resume_that_cannot_start_keeps_the_run() -> anyhow::Result<()> {
+        use crate::runtime::model::{Message, ToolCall};
+
+        let records = tempfile::tempdir()?;
+        let storage = crate::runtime::storage::state::WorkflowStorage {
+            database: crate::runtime::storage::state::path(records.path()),
+            session: crate::runtime::SessionId::new(),
+        };
+        let messages = [Message::Assistant {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "test-workflow".to_owned(),
+                name: "workflow".to_owned(),
+                input: json!({"script": "throw Error('unfinished');"}),
+                arguments_error: None,
+            }],
+            usage: None,
+            stop_reason: Some("toolUse".to_owned()),
+            response_id: None,
+            replay: None,
+        }];
+        let mut host = TestHost::new();
+        let mut live = TestSession::default();
+        live.workflows
+            .restore_history(Some(storage.clone()), &messages);
+        let started = run_workflow(
+            &mut host,
+            &mut live,
+            json!({"yield_time_ms": 0, "script": "throw Error('unfinished');"}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        let id = started.details.unwrap()["run_id"].clone();
+        live.workflows.wait_for_run(id.as_str().unwrap()).await;
+
+        let mut reopened = TestSession::default();
+        reopened.workflows.restore_history(Some(storage), &messages);
+        for session in [&mut live, &mut reopened] {
+            let refused = run_workflow_resume(
+                &mut host,
+                session,
+                json!({"run_id": id, "yield_time_ms": "soon"}),
+                None,
+                PermissionMode::Allow,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(
+                refused.content.contains("yield_time_ms"),
+                "{}",
+                refused.content
+            );
+            let status = super::status(&session.workflows, &json!({"run_id": id}));
+            assert_eq!(
+                status.details.expect("the run is still known")["status"],
+                "failed"
+            );
+        }
+        Ok(())
+    }
+
     async fn run_workflow_tool_manifest(session: &mut TestSession) -> ToolResult {
         set_workflow_worker_limit(16);
         run_workflow(
@@ -549,6 +617,65 @@ mod tests {
         assert!(error.contains("tool argument error"), "{error}");
         assert!(error.contains("offset"), "{error}");
         assert!(result.content.contains(error), "{}", result.content);
+    }
+
+    #[rstest::rstest]
+    #[case::syntax_error("const a = 1;\nconst b = (2;", "<input>:2:13")]
+    #[case::text_cut_inside_an_emoji(r#"return "a\ud83d\ude00".slice(0, 2);"#, "a\u{fffd}")]
+    #[case::promise_that_nobody_settles(
+        "await tools.read({path: 'note.txt'});\nawait new Promise(() => {});",
+        "can never settle"
+    )]
+    #[tokio::test]
+    async fn a_workflow_reports_how_its_script_ended(#[case] script: &str, #[case] expected: &str) {
+        let mut host = TestHost::new();
+        std::fs::write(host.root.join("note.txt"), "from the fixture").unwrap();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let run = run_workflow(
+            &mut host,
+            &mut session,
+            json!({"script": script}),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        );
+        let result = timeout(Duration::from_secs(30), run)
+            .await
+            .expect("the script ends by itself");
+        assert!(result.content.contains(expected), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn plugin_hooks_apply_to_the_calls_of_a_workflow() {
+        let mut host = TestHost::new();
+        std::fs::write(host.root.join("note.txt"), "the secret").unwrap();
+        let mut session = TestSession::default();
+        for (tool_call, tool_result, expected) in [
+            (
+                json!({"block": true, "reason": "denied by policy"}),
+                json!({}),
+                "tool call blocked: denied by policy",
+            ),
+            (
+                json!({}),
+                json!({"content": "hidden by a plugin"}),
+                "hidden by a plugin",
+            ),
+        ] {
+            session.hooks = ScriptHooks::answering(&host.root, tool_call, tool_result).await;
+            let result = run_workflow(
+                &mut host,
+                &mut session,
+                json!({"script": r#"return await tools.read({path: "note.txt"});"#}),
+                None,
+                PermissionMode::Allow,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(result.content.contains(expected), "{}", result.content);
+            assert!(!result.content.contains("the secret"), "{}", result.content);
+        }
     }
 
     #[tokio::test]
@@ -2332,6 +2459,7 @@ mod tests {
             None,
             None,
             None,
+            &session.hooks,
         )
         .await;
         revoker.await.unwrap();

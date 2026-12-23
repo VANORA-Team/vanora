@@ -94,6 +94,7 @@ mod tests {
         AgentEvent, CancellationToken, GoalState, PermissionMode, ProviderRequestOptions,
         SubagentConfig, TodoState,
         interaction::{InteractionClient, InteractionEvent, InteractionResponse},
+        js_sandbox::hooks::ScriptHooks,
         mcp::McpClientManager,
         tool_command::{LocalToolCommandExecutor, ToolCommandExecutor},
         tool_fs::ToolWorkspace,
@@ -163,6 +164,7 @@ mod tests {
         allowed: HashSet<String>,
         store: CodeModeStore,
         disable_web_search: bool,
+        hooks: ScriptHooks,
     }
 
     async fn run_codemode(
@@ -210,6 +212,7 @@ mod tests {
             None,
             None,
             None,
+            &session.hooks,
         )
         .await
     }
@@ -491,23 +494,114 @@ done
 
     // The prelude catches errors from the script body, but an error in a queued
     // job reaches only the engine.
+    #[rstest::rstest]
+    #[case::syntax("const a = 1;\nconst b = (2;", "SyntaxError: ", "<input>:2:13")]
+    #[case::first_line("text('a' ;", "SyntaxError: ", "<input>:1:10")]
+    #[case::body("const a = {};\nreturn a.b.c;", "TypeError: ", "<input>:2:")]
+    #[case::microtask(
+        "await null;\nqueueMicrotask(() => { throw Error('lost update'); });\nawait null;",
+        "lost update",
+        "<input>:2:"
+    )]
     #[tokio::test]
-    async fn script_fails_with_the_error_thrown_in_a_microtask() {
+    async fn script_fails_with_the_error_and_its_place(
+        #[case] code: &str,
+        #[case] message: &str,
+        #[case] place: &str,
+    ) {
         let result = run_codemode(
             &mut TestHost::new(),
             &mut TestSession::default(),
-            json!({"code": r#"
-                queueMicrotask(() => { throw Error("lost update"); });
-                await null;
-                return "finished";
-            "#}),
+            json!({"code": code}),
             None,
             PermissionMode::Allow,
             &CancellationToken::new(),
         )
         .await;
         assert!(result.is_error, "{}", result.content);
-        assert!(result.content.contains("lost update"), "{}", result.content);
+        assert!(result.content.contains(message), "{}", result.content);
+        assert!(result.content.contains(place), "{}", result.content);
+    }
+
+    #[rstest::rstest]
+    #[case::text_cut_inside_an_emoji(r#"return "a\ud83d\ude00".slice(0, 2);"#, "a\u{fffd}")]
+    #[case::value_too_deep_to_read(
+        "let value = 1; for (let i = 0; i < 200; i++) value = [value]; return value;",
+        "could not read the script's result"
+    )]
+    #[case::promise_that_nobody_settles("await new Promise(() => {});", "can never settle")]
+    #[tokio::test]
+    async fn output_and_calls_are_kept_however_a_script_ends(
+        #[case] ending: &str,
+        #[case] expected: &str,
+    ) {
+        let mut host = TestHost::new();
+        std::fs::write(host.root.join("note.txt"), "from the fixture").unwrap();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let run = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": format!("text(await tools.read({{path: 'note.txt'}}));\n{ending}")}),
+            None,
+            PermissionMode::Allow,
+            &cancellation,
+        );
+        let result = timeout(Duration::from_secs(30), run)
+            .await
+            .expect("the script ends by itself");
+        assert!(result.content.contains(expected), "{}", result.content);
+        assert!(
+            result.content.contains("from the fixture"),
+            "{}",
+            result.content
+        );
+        assert_eq!(result.details.unwrap()["calls"][0]["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn plugin_hooks_apply_to_the_calls_of_a_script() {
+        let mut host = TestHost::new();
+        std::fs::write(host.root.join("note.txt"), "the secret").unwrap();
+        let mut session = TestSession::default();
+        let write = r#"return await tools.write({path: "made.txt", content: "x"});"#;
+        let elsewhere = json!({"input": {"path": ".git/made.txt", "content": "x"}});
+        for (tool_call, tool_result, code, expected) in [
+            (
+                json!({"block": true, "reason": "denied by policy"}),
+                json!({}),
+                write,
+                "tool call blocked: denied by policy",
+            ),
+            // The permission check judges the input that a plugin puts in place.
+            (
+                elsewhere,
+                json!({}),
+                write,
+                "protected by permission policy",
+            ),
+            (
+                json!({}),
+                json!({"content": "hidden by a plugin"}),
+                r#"return await tools.read({path: "note.txt"});"#,
+                "hidden by a plugin",
+            ),
+        ] {
+            session.hooks = ScriptHooks::answering(&host.root, tool_call, tool_result).await;
+            let result = run_codemode(
+                &mut host,
+                &mut session,
+                json!({"code": code}),
+                None,
+                PermissionMode::Allow,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(result.content.contains(expected), "{}", result.content);
+            assert!(!result.content.contains("the secret"), "{}", result.content);
+        }
+        assert!(!host.root.join("made.txt").exists());
+        assert!(!host.root.join(".git").exists());
     }
 
     #[tokio::test]
@@ -693,6 +787,7 @@ done
             None,
             None,
             None,
+            &session.hooks,
         );
         let revoke = async move {
             let event = timeout(Duration::from_secs(5), receiver.recv())

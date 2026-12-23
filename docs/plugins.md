@@ -26,6 +26,15 @@ approved permissions in `plugins.lock`, and refuses a manifest that asks for a
 removed runtime kind or a retired executable resource. `vanora plugin config`
 reads and writes a plugin's configuration and can attach it to chat channels.
 
+An installed plugin loads only with the permissions that were approved. If its
+manifest later asks for others, it stays off with a warning until
+`vanora plugin add` or `vanora plugin update <id>` installs it again and you
+approve them.
+
+A project can bring its own copy of an installed plugin in `.vanora/plugins`.
+The copy replaces the installed plugin in that workspace once it is trusted and
+enabled. Until then the installed plugin stays active there.
+
 A package with no `runtime` is a declarative bundle: it contributes resources
 and TUI entries but runs no code.
 
@@ -55,6 +64,10 @@ capability fails with `permission-denied` rather than degrading silently.
 | `seams` | runtime seams such as `webhook` |
 | `tui` | TUI queries such as `session.recentMessages` |
 
+A plugin cannot write the files that define it: its manifest, its signature, the
+components and resources the manifest names, and `plugins.lock`. This holds even
+if `fs` grants write access to the directory they are in.
+
 ## Entry points
 
 `Plugin::register` declares tools, slash commands, hook subscriptions, seams,
@@ -66,6 +79,10 @@ and TUI panels. The host then calls:
 - `handle_service` for calls from other plugins and from chat channels;
 - `invoke_seam` for runtime seams;
 - `tui_init` and `tui_update` for declarative panels.
+
+The `tool_call` and `tool_result` hooks also run for the calls that a CodeMode
+or workflow script makes. If a hook changes the content of such a result, the
+script receives that text instead of the tool's structured value.
 
 `session_id` and `cwd` arrive in the session context. A hook or service that
 runs outside a session receives an empty context, so a plugin must check it
@@ -90,6 +107,11 @@ pending. Timers live in the Core's Durable store, so a restart still delivers a
 callback that came due. Delivery is retried with a growing backoff, and the
 callback receives a stable `id` so a plugin can make its side effects
 idempotent.
+
+A plugin that you installed receives its callbacks whether or not a session is
+open. A plugin of a project receives them only while a session is open in that
+workspace, or if the Core was started there. Otherwise the callback is dropped
+after about two and a half minutes of retries.
 
 A periodic task reschedules itself from its `scheduled` callback. The delay is
 bounded to at least one second and at most one year.

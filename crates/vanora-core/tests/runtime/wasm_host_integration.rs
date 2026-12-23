@@ -791,6 +791,126 @@ async fn timed_out_service_retains_the_worker_reservation_until_the_callback_exi
 }
 
 #[tokio::test]
+async fn work_started_by_a_host_callback_goes_on_after_the_guest_call() {
+    // Stands for a pooled connection, which a later request may pick up.
+    #[derive(Default)]
+    struct Connection {
+        used: Arc<tokio::sync::Notify>,
+        answered: Arc<tokio::sync::Notify>,
+    }
+    impl HostBridge for Connection {
+        fn ask_user<'a>(&'a self, _: &'a str) -> BoxFuture<'a, WasmResult<String>> {
+            let (used, answered) = (Arc::clone(&self.used), Arc::clone(&self.answered));
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    used.notified().await;
+                    answered.notify_one();
+                });
+                Ok("connected".to_owned())
+            })
+        }
+    }
+
+    let mut spec = ScriptedPluginSpec::new();
+    spec.tools.insert(
+        "connect".to_owned(),
+        ScriptedAction::HostAskUser {
+            questions_json: "{}".to_owned(),
+        },
+    );
+    let connection = Arc::new(Connection::default());
+    let host = WasmPluginHost::load(
+        &build_json_scripted_component(&spec).unwrap(),
+        None,
+        WasmPluginHostConfig::new("callback-runtime").with_bridge(connection.clone()),
+    )
+    .unwrap();
+    let ctx = SessionCtx::new("sess-callback", "/tmp");
+    let reply = host.execute_tool("connect", "{}", &ctx).await.unwrap();
+    assert_eq!(reply, "connected");
+
+    connection.used.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), connection.answered.notified())
+        .await
+        .expect("the connection must still answer after the guest call has returned");
+}
+
+#[tokio::test]
+async fn a_dropped_call_ends_its_callback_or_loop_and_frees_the_worker() {
+    #[derive(Default)]
+    struct Endless {
+        started: tokio::sync::Notify,
+        ended: Arc<tokio::sync::Notify>,
+    }
+    struct Ended(Arc<tokio::sync::Notify>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    impl HostBridge for Endless {
+        fn log(&self, _level: &str, _message: &str) {
+            self.started.notify_one();
+        }
+
+        fn ask_user<'a>(&'a self, _: &'a str) -> BoxFuture<'a, WasmResult<String>> {
+            Box::pin(async {
+                let _ended = Ended(Arc::clone(&self.ended));
+                self.started.notify_one();
+                std::future::pending::<WasmResult<String>>().await
+            })
+        }
+    }
+
+    let mut spec = ScriptedPluginSpec::new();
+    spec.tools.insert(
+        "wait".to_owned(),
+        ScriptedAction::HostAskUser {
+            questions_json: "{}".to_owned(),
+        },
+    );
+    spec.tools.insert(
+        "spin".to_owned(),
+        ScriptedAction::Sequence {
+            steps: vec![
+                ScriptedAction::HostLog {
+                    level: "info".to_owned(),
+                    message: "spinning".to_owned(),
+                },
+                ScriptedAction::InfiniteLoop,
+            ],
+        },
+    );
+    spec.tools
+        .insert("ping".to_owned(), ScriptedAction::ok("pong"));
+    let bridge = Arc::new(Endless::default());
+    // The default budget of a tool is far longer than this test may take.
+    let host = WasmPluginHost::load(
+        &build_json_scripted_component(&spec).unwrap(),
+        None,
+        WasmPluginHostConfig::new("dropped-calls").with_bridge(bridge.clone()),
+    )
+    .unwrap();
+    let ctx = SessionCtx::new("sess-dropped", "/tmp");
+    let limit = Duration::from_secs(10);
+    // Only the loop has to be interrupted. A guest whose callback was cancelled
+    // returns by itself and keeps its instance.
+    for (tool, recoveries) in [("wait", 0), ("spin", 1)] {
+        tokio::select! {
+            result = host.execute_tool(tool, "{}", &ctx) => panic!("{tool} ended: {result:?}"),
+            () = bridge.started.notified() => {}
+        }
+        let next = tokio::time::timeout(limit, host.execute_tool("ping", "{}", &ctx)).await;
+        let reply = next.expect("the next call must not wait for the dropped one");
+        assert_eq!(reply.unwrap(), "pong");
+        assert_eq!(host.recovery_count(), recoveries, "{tool}");
+    }
+    tokio::time::timeout(limit, bridge.ended.notified())
+        .await
+        .expect("the callback must end together with its call");
+}
+
+#[tokio::test]
 async fn best_effort_service_bounds_guest_cpu_and_keeps_ordinary_recovery() {
     let mut spec = ScriptedPluginSpec::new();
     spec.services

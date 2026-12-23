@@ -527,6 +527,11 @@ attachments; `sdk::ChatLanes` orders per-chat events while downloading across
 chats concurrently. The bridge re-checks authorization on every received
 message.
 
+When `run` fails, end the process with `sdk::exit` instead of returning from
+`main`, which would wait for more input from the bridge. Exit code `78` says that
+a restart cannot help, as after a refused token (`Inbound::Fatal`): the bridge
+stops the channel. For a failure that may pass, use `Inbound::Failed`.
+
 ## Operation
 
 - Exited adapters restart with backoff and must report the same instance name.

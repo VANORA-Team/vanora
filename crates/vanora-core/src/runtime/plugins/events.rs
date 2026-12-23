@@ -285,10 +285,9 @@ pub(super) struct Inbox(mpsc::Sender<Message>);
 impl Inbox {
     pub(super) fn new(runtime: Weak<WasmRuntimeHost>) -> Self {
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
-        // Delivery must outlive the call that queued it, including a guest
-        // import that runs on its own current-thread runtime. This task runs on
-        // the activation runtime and holds the plugin only weakly, so it ends
-        // when the plugin is disposed.
+        // Delivery must outlive the call that queued it. This task runs on the
+        // activation runtime and holds the plugin only weakly, so it ends when
+        // the plugin is disposed.
         tokio::spawn(async move {
             while let Some(message) = receiver.recv().await {
                 match message {

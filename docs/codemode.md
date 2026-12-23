@@ -102,7 +102,8 @@ Filesystem access, networking, timers, module loading, Node APIs, QuickJS
 `std`/`os`, and `WebAssembly` are unavailable.
 
 Nested tool calls follow the same authorization, workspace, cancellation, and
-output-limit rules as direct calls; stateless tools run concurrently. `goal`
+output-limit rules as direct calls, and pass the same
+[plugin hooks](plugins.md#entry-points); stateless tools run concurrently. `goal`
 and `todo` mutations persist on script completion using normal session entries.
 Each `tools.bash(...)` call that requests [additional sandbox permissions](sandbox.md#additional-sandbox-permissions)
 requires separate approval. Default calls use any resources the owner granted

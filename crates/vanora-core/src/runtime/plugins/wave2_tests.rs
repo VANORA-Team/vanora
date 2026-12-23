@@ -321,7 +321,7 @@ async fn live_reload_enable_disable_volatile_config_and_cross_plugin_call_servic
             version: "0.1.0".to_owned(),
             source: "local".to_owned(),
             sha256: "sha256:test".to_owned(),
-            approved_permissions_hash: "sha256:test".to_owned(),
+            approved_permissions_hash: canonical_permissions_hash(&json!({})).unwrap(),
             enabled: false,
             config: None,
         },
@@ -1134,6 +1134,65 @@ async fn http_send_net_allowlist_and_sqlite_kv_persistence_across_reload() {
         .unwrap();
     assert_eq!(after.content, "persisted-across-generations");
 
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_ends_a_hook_that_waits_for_the_network() {
+    let workspace = tempdir().expect("workspace");
+    let plugin_dir = tempdir().expect("plugin dir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let mut spec = ScriptedPluginSpec::new();
+    spec.activate = ScriptedAction::ok(json!({ "events": ["tool_call"] }).to_string());
+    spec.hooks.insert(
+        "tool_call".to_owned(),
+        ScriptedAction::HostHttpSend {
+            request: HostHttpRequest {
+                method: "GET".to_owned(),
+                url: format!("http://{}/policy", listener.local_addr().unwrap()),
+                timeout_ms: Some(120_000),
+                ..Default::default()
+            },
+        },
+    );
+    let pkg = write_wasm_package(
+        plugin_dir.path(),
+        "remote-guard",
+        json!({
+            "apiVersion": 2,
+            "id": "remote-guard",
+            "version": "0.1.0",
+            "runtime": { "kind": "wasm", "entry": "plugin.wasm" },
+            "permissions": { "net": ["127.0.0.1"] }
+        }),
+        &spec,
+    );
+    let manifest: PluginManifest =
+        serde_json::from_str(&fs::read_to_string(pkg.join("plugin.json")).unwrap()).unwrap();
+    let mut manager = PluginManager::empty();
+    manager.load_plugin(manifest, pkg).await.unwrap();
+
+    let transport = MockTransport::with_responses(Vec::new());
+    let session =
+        AgentSession::new(test_session_run_config(workspace.path(), transport)).expect("session");
+    let turn = crate::runtime::CancellationToken::new();
+    let bus = manager.bus_with_actions(Some(session.plugin_actions(&turn)));
+    let mut payload = json!({ "toolCallId": "call", "toolName": "read", "input": {} });
+    let cancel = async {
+        let (mut connection, _) = listener.accept().await.expect("the hook connects");
+        turn.cancel();
+        // The client closes the connection when it gives the request up.
+        let _ = connection.read_to_end(&mut Vec::new()).await;
+    };
+    let (decision, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(bus.tool_call(&mut payload, workspace.path(), "s1"), cancel)
+    })
+    .await
+    .expect("neither the hook nor its request may outlive the turn");
+    assert!(
+        decision.unwrap().block,
+        "a guard that gave no answer blocks"
+    );
     manager.shutdown_all().await;
 }
 

@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize},
     },
     time::Instant as StdInstant,
 };
@@ -14,7 +14,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant as TokioInstant, sleep},
+    time::Instant as TokioInstant,
 };
 
 use super::{
@@ -32,15 +32,15 @@ use crate::runtime::{
     InteractionResponse, PermissionDecision, ProviderUsage, SubagentConfig, TodoState,
     ToolCommandExecutor, ToolWorkspace,
     js_sandbox::{
-        MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS, MAX_TOOL_QUEUE, STALLED_CHECK_INTERVAL,
-        STALLED_IDLE_GRACE,
+        MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS, MAX_TOOL_QUEUE,
         engine::{
             DiscoveryHandler, ModelCall, NestedCallFuture, NestedToolCall, ScriptFailure,
             ScriptRuntimeInput, StopRuntimeOnDrop, render_prelude, run_script, stop_runtime,
         },
+        hooks::{NestedRefusal, ScriptHooks},
         output::{
             BridgeReply, ScriptNestedCall, ScriptOutputItem, finish_nested_result,
-            finish_script_result, preview_json, response_output_items, truncate_chars,
+            finish_script_result, preview_json, read_script_response, truncate_chars,
             worker_admission_result,
         },
         parse_source,
@@ -314,6 +314,7 @@ pub(crate) async fn execute(
     allowed_tools: Option<&HashSet<String>>,
     model_image_resize: Option<&crate::runtime::ModelImageResizeOptions>,
     reviewer: Option<&dyn AutoReviewer>,
+    hooks: &ScriptHooks,
 ) -> ToolResult {
     let Some(source) = input.get("code").and_then(Value::as_str) else {
         return error_result("codemode requires a string field `code`");
@@ -427,11 +428,7 @@ pub(crate) async fn execute(
     let (sender, mut receiver) = mpsc::channel::<NestedToolCall>(MAX_TOOL_QUEUE);
     let (model_sender, mut model_receiver) = mpsc::channel::<ModelCall>(MAX_TOOL_QUEUE);
     let (output_sender, mut output_receiver) = mpsc::unbounded_channel::<String>();
-    let pending_calls = Arc::new(AtomicUsize::new(0));
     let call_ids = Arc::new(AtomicUsize::new(0));
-    let started = Arc::new(AtomicBool::new(false));
-    let last_activity = Arc::new(AtomicU64::new(0));
-    let activity_epoch = StdInstant::now();
     let runtime_stopped = Arc::new(AtomicBool::new(false));
     let (stop_sender, stop_receiver) = oneshot::channel();
     let _stop_on_drop = StopRuntimeOnDrop(Arc::clone(&runtime_stopped));
@@ -442,11 +439,7 @@ pub(crate) async fn execute(
         model_sender: Some(model_sender),
         discovery: Some(discovery),
         output_sender,
-        pending_calls: Arc::clone(&pending_calls),
         call_ids: Arc::clone(&call_ids),
-        started: Arc::clone(&started),
-        last_activity: Arc::clone(&last_activity),
-        activity_epoch,
         cancellation: cancellation.clone(),
         deadline,
         runtime_stopped: Arc::clone(&runtime_stopped),
@@ -529,14 +522,6 @@ pub(crate) async fn execute(
                     None => output_receiver_open = false,
                 }
             }
-            result = &mut script => {
-                break match result {
-                    Ok(result) => result,
-                    Err(error) => Err(ScriptFailure::Sandbox(format!(
-                        "isolated script task failed: {error}"
-                    ))),
-                };
-            }
             event = nested_event_receiver.recv(), if nested_event_receiver_open => {
                 match event {
                     Some(event) => {
@@ -560,6 +545,16 @@ pub(crate) async fn execute(
                     );
                     let _ = reply_sender.send(reply);
                 }
+            }
+            // A script may end without waiting for its calls. Those that have
+            // ended by then are recorded above.
+            result = &mut script => {
+                break match result {
+                    Ok(result) => result,
+                    Err(error) => Err(ScriptFailure::Sandbox(format!(
+                        "isolated script task failed: {error}"
+                    ))),
+                };
             }
             model = model_receiver.recv(), if model_receiver_open => {
                 let Some(model) = model else {
@@ -726,8 +721,8 @@ pub(crate) async fn execute(
                         break Err(ScriptFailure::Timeout);
                     }
                     result = async {
-                        tools::prepare_call_with_schema(&mut nested_call, &manifest[tool_index].input_schema)
-                            .map_err(|error| format!("tool argument error: {error:#}"))?;
+                        let schema = &manifest[tool_index].input_schema;
+                        hooks.prepare_call(&mut nested_call, schema, root).await?;
                         tools::authorize(
                             &nested_call,
                             root,
@@ -736,28 +731,29 @@ pub(crate) async fn execute(
                             &mut local_grants,
                             cancellation,
                             reviewer,
-                        ).await.map_err(|error| format!("tool permission error: {error:#}"))
+                        ).await.map_err(|error| NestedRefusal::permission(&error))
                     } => result,
                 };
+                let hooks = hooks.clone();
+                let hooked_call = nested_call.clone();
+                let reply_sender = nested.reply;
+                let root = root.to_path_buf();
                 let authorized = match authorized {
                     Ok(authorized) => authorized,
-                    Err(error) => {
-                        let result = ToolResult::text(error, true);
-                        let reply = finish_nested_result(
-                            &mut calls[record_index],
-                            result,
-                            nested_started_at,
-                            cancellation.is_cancelled(),
-                        );
-                        let _ = nested.reply.send(reply);
+                    Err(refusal) => {
+                        running.push(Box::pin(async move {
+                            let mut result = ToolResult::text(refusal.message, true);
+                            if refusal.after_hooks {
+                                result = hooks.finish_call(&hooked_call, &root, result).await;
+                            }
+                            (record_index, reply_sender, result, nested_started_at)
+                        }));
                         continue;
                     }
                 };
                 if tools::is_stateless_tool(&nested_call.name) {
                     let event_sender = nested_event_sender.clone();
                     let mcp_snapshot = Arc::clone(&mcp_snapshot);
-                    let reply_sender = nested.reply;
-                    let root = root.to_path_buf();
                     let workspace = workspace.clone();
                     let command_executor = Arc::clone(command_executor);
                     let interaction = interaction.cloned();
@@ -783,6 +779,7 @@ pub(crate) async fn execute(
                             &mut nested_emit_event,
                         )
                         .await;
+                        let result = hooks.finish_call(&hooked_call, &root, result).await;
                         (record_index, reply_sender, result, nested_started_at)
                     }));
                     continue;
@@ -800,13 +797,10 @@ pub(crate) async fn execute(
                     },
                     name => error_result(format!("tool error: unknown tool: {name}")),
                 };
-                let reply = finish_nested_result(
-                    &mut calls[record_index],
-                    result,
-                    nested_started_at,
-                    cancellation.is_cancelled(),
-                );
-                let _ = nested.reply.send(reply);
+                running.push(Box::pin(async move {
+                    let result = hooks.finish_call(&hooked_call, &root, result).await;
+                    (record_index, reply_sender, result, nested_started_at)
+                }));
             }
             _ = cancellation.cancelled() => {
                 script_cancellation.cancel();
@@ -817,22 +811,6 @@ pub(crate) async fn execute(
                 script_cancellation.cancel();
                 stop_runtime(&runtime_stopped, &mut stop_sender);
                 break Err(ScriptFailure::Timeout);
-            }
-            _ = sleep(STALLED_CHECK_INTERVAL), if pending_calls.load(Ordering::Acquire) == 0 => {
-                if started.load(Ordering::Acquire) {
-                    let idle = activity_epoch
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64;
-                    let last = last_activity.load(Ordering::Acquire);
-                    if idle.saturating_sub(last) >= STALLED_IDLE_GRACE.as_millis() as u64 {
-                        script_cancellation.cancel();
-                        stop_runtime(&runtime_stopped, &mut stop_sender);
-                        break Err(ScriptFailure::Script(
-                            "The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here.".to_owned(),
-                        ));
-                    }
-                }
             }
         }
     };
@@ -862,13 +840,10 @@ pub(crate) async fn execute(
     let error;
 
     match response {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(response) => {
+        Ok(raw) => match read_script_response(&raw, "codemode") {
+            Ok((response, items)) => {
                 succeeded = response.get("ok").and_then(Value::as_bool) == Some(true);
-                output_items = match response_output_items(&response, "codemode") {
-                    Ok(items) => items,
-                    Err(message) => return error_result(message),
-                };
+                output_items = items;
                 error = response
                     .get("error")
                     .and_then(Value::as_str)
@@ -900,11 +875,7 @@ pub(crate) async fn execute(
                     }
                 }
             }
-            Err(error) => {
-                return error_result(format!(
-                    "codemode returned an invalid runtime result: {error}"
-                ));
-            }
+            Err(message) => error = Some(message),
         },
         Err(ScriptFailure::Script(message)) => {
             error = Some(message);

@@ -23,7 +23,7 @@ use crate::runtime::settings::{edit_settings_value_at, read_settings_value_at};
 
 const TRUSTED_PLUGINS: &str = "trustedPlugins";
 const TRUSTED_SIGNERS: &str = "trustedPluginSigners";
-const SIGNATURE_FILE: &str = "plugin.sig";
+pub(super) const SIGNATURE_FILE: &str = "plugin.sig";
 const SIGNATURE_DOMAIN: &str = "vanora-plugin-signature-v1\n";
 const MAX_SIGNATURE_BYTES: u64 = 4096;
 

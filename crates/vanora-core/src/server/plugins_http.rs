@@ -17,10 +17,12 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
+use crate::runtime::permissions::is_same_file;
 use crate::runtime::plugins::{
-    PluginError, PluginErrorCode, PluginPackageError, PluginScope, WebhookRequest,
-    install_plugin_package, remove_plugin_package, set_all_project_plugin_trust,
-    set_plugin_package_enabled, set_project_plugin_trust, update_plugin_packages,
+    PluginError, PluginErrorCode, PluginPackageError, PluginScope, PluginUnitSummary,
+    WebhookRequest, install_plugin_package, installed_plugin_summary, remove_plugin_package,
+    set_all_project_plugin_trust, set_plugin_package_enabled, set_project_plugin_trust,
+    update_plugin_packages,
 };
 
 use crate::server::{
@@ -496,45 +498,91 @@ async fn set_enabled_route(
     authorize(headers, &state.owner_token)?;
     validate_route_plugin_id(plugin_id)?;
 
-    if !body.is_empty() {
+    let manager = state.sessions.plugins();
+    if body.is_empty() {
+        if let Err(error) = manager.set_plugin_enabled(plugin_id, enabled).await {
+            return Ok(plugin_error_response(error));
+        }
+    } else {
         let request: PluginScopeRequest = match parse_optional_json(body) {
             Ok(request) => request,
             Err(response) => return Ok(response),
         };
+        let scope = request.scope;
         let workspace = match resolve_requested_workspace(state, request.workspace.as_deref()) {
             Ok(workspace) => workspace,
             Err(error) => return Ok(plugin_package_error_response(error)),
         };
         let user_config_dir = state.sessions.user_config_dir().to_path_buf();
-        if let Err(error) = set_plugin_package_enabled(
-            plugin_id,
-            request.scope,
-            &workspace,
-            &user_config_dir,
-            enabled,
-        )
-        .await
+        if let Err(error) =
+            set_plugin_package_enabled(plugin_id, scope, &workspace, &user_config_dir, enabled)
+                .await
         {
             return Ok(plugin_package_error_response(error));
         }
-    }
-
-    let manager = state.sessions.plugins();
-    if let Err(error) = manager.set_plugin_enabled(plugin_id, enabled).await {
-        return Ok(plugin_error_response(error));
+        match follow_saved_state(state, plugin_id, scope, &workspace, enabled).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return match installed_plugin_summary(
+                    plugin_id,
+                    scope,
+                    &workspace,
+                    &user_config_dir,
+                    enabled,
+                ) {
+                    Ok(summary) => enabled_response(&summary),
+                    Err(error) => Ok(plugin_package_error_response(error)),
+                };
+            }
+            Err(error) => return Ok(plugin_error_response(error)),
+        }
     }
 
     let summaries = manager.unit_summaries();
-    let Some(summary) = summaries.iter().find(|unit| unit.id == plugin_id).cloned() else {
+    let Some(summary) = summaries.iter().find(|unit| unit.id == plugin_id) else {
         return Err(StatusCode::NOT_FOUND);
     };
+    enabled_response(summary)
+}
 
-    let mut body = serde_json::to_value(&summary).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+/// Let the plugins of the Core itself follow a change of one installation, and
+/// say whether they include it.
+///
+/// They are the plugins of the user and of the Core's own workspace. For any
+/// other workspace, sessions read the lock file when they open.
+async fn follow_saved_state(
+    state: &ServerState,
+    plugin_id: &str,
+    scope: PluginScope,
+    workspace: &std::path::Path,
+    enabled: bool,
+) -> Result<bool, PluginError> {
+    if scope == PluginScope::Project && !is_same_file(workspace, state.sessions.default_workspace())
+    {
+        return Ok(false);
+    }
+    let manager = state.sessions.plugins();
+    let user_plugins = state.sessions.user_config_dir().join("plugins");
+    let loaded = manager.scope_of(plugin_id);
+    let hides_installed = scope == PluginScope::Project && user_plugins.join(plugin_id).is_dir();
+    if loaded == Some(scope) && (enabled || !hides_installed) {
+        manager.set_plugin_enabled(plugin_id, enabled).await?;
+    } else if scope == PluginScope::Project || loaded.is_none() {
+        // The project plugin and the installed one with this ID may take turns.
+        for error in state.sessions.reload_plugins().await {
+            log::warn!("vanora: plugin: {error}");
+        }
+    }
+    Ok(manager.scope_of(plugin_id) == Some(scope))
+}
+
+fn enabled_response(summary: &PluginUnitSummary) -> Result<Response, StatusCode> {
+    let mut body = serde_json::to_value(summary).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(obj) = body.as_object_mut() {
         obj.insert("protocolVersion".to_owned(), json!(PROTOCOL_VERSION));
         obj.insert(
             "plugin".to_owned(),
-            serde_json::to_value(&summary).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            serde_json::to_value(summary).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         );
     }
     Ok(Json(body).into_response())
@@ -2973,6 +3021,48 @@ mod tests {
                 .expect("global lock entry")
                 .enabled,
             "invalid workspace must not change the global lock"
+        );
+
+        // A plugin of another project, with the ID of the user's plugin.
+        let elsewhere = test._directory.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("create another workspace");
+        let elsewhere = resolve_workspace(&elsewhere).expect("resolve another workspace");
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "source": global_source.to_string_lossy(),
+                "scope": "project",
+                "workspace": elsewhere.to_string_lossy()
+            }))
+            .send()
+            .await
+            .expect("install in another workspace");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let response = client
+            .post(format!("{base}/v2/plugins/global-toggle-http/disable"))
+            .bearer_auth(&owner)
+            .json(&json!({"scope": "project", "workspace": elsewhere.to_string_lossy()}))
+            .send()
+            .await
+            .expect("disable in another workspace");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let disabled: serde_json::Value = response.json().await.expect("other disable JSON");
+        assert_eq!(disabled["plugin"]["id"], "global-toggle-http");
+        assert_eq!(disabled["plugin"]["version"], "0.1.0");
+        assert_eq!(disabled["plugin"]["enabled"], false);
+        assert!(
+            !read_plugins_lock(&elsewhere.join(".vanora"))
+                .expect("read the lock of the other workspace")
+                .plugins["global-toggle-http"]
+                .enabled
+        );
+        let running = state.sessions.plugins().unit_summaries();
+        assert!(
+            running
+                .iter()
+                .any(|unit| unit.id == "global-toggle-http" && unit.enabled),
+            "the user's plugin must keep running: {running:?}"
         );
 
         server.abort();

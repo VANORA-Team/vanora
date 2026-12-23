@@ -1,16 +1,18 @@
 //! Neutral QuickJS async runtime execution and host function bridges.
 
 use std::{
+    future::poll_fn,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant as StdInstant},
 };
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, FutureExt};
 use rquickjs::function::Async;
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Function};
+use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Function, Promise};
 use serde_json::Value;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -96,11 +98,7 @@ pub(crate) struct ScriptRuntimeInput {
     pub(crate) model_sender: Option<mpsc::Sender<ModelCall>>,
     pub(crate) discovery: Option<DiscoveryHandler>,
     pub(crate) output_sender: mpsc::UnboundedSender<String>,
-    pub(crate) pending_calls: Arc<AtomicUsize>,
     pub(crate) call_ids: Arc<AtomicUsize>,
-    pub(crate) started: Arc<AtomicBool>,
-    pub(crate) last_activity: Arc<AtomicU64>,
-    pub(crate) activity_epoch: StdInstant,
     pub(crate) cancellation: CancellationToken,
     pub(crate) deadline: Option<TokioInstant>,
     pub(crate) runtime_stopped: Arc<AtomicBool>,
@@ -117,11 +115,7 @@ pub(crate) async fn run_script(
         model_sender,
         discovery,
         output_sender,
-        pending_calls,
         call_ids,
-        started,
-        last_activity,
-        activity_epoch,
         cancellation,
         deadline,
         runtime_stopped,
@@ -136,7 +130,6 @@ pub(crate) async fn run_script(
     let sync_limit = sync_cpu_limit();
     let bridge_activity_gen = Arc::new(AtomicU64::new(0));
     let sync_timed_out = Arc::new(AtomicBool::new(false));
-    let last_activity_for_interrupt = Arc::clone(&last_activity);
     let bridge_activity_for_interrupt = Arc::clone(&bridge_activity_gen);
     let sync_timed_out_for_interrupt = Arc::clone(&sync_timed_out);
     let cancellation_for_interrupt = cancellation.clone();
@@ -156,19 +149,9 @@ pub(crate) async fn run_script(
                 sync_timed_out_for_interrupt.store(true, Ordering::Release);
                 return true;
             }
-            let should_stop = cancellation_for_interrupt.is_cancelled()
+            cancellation_for_interrupt.is_cancelled()
                 || runtime_stopped_for_interrupt.load(Ordering::Acquire)
-                || std_deadline.is_some_and(|deadline| now >= deadline);
-            if !should_stop {
-                last_activity_for_interrupt.store(
-                    activity_epoch
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
-                    Ordering::Release,
-                );
-            }
-            should_stop
+                || std_deadline.is_some_and(|deadline| now >= deadline)
         })))
         .await;
     let context = AsyncContext::full(&runtime).await.map_err(|error| {
@@ -177,7 +160,10 @@ pub(crate) async fn run_script(
 
     let tool_bridge_gen = Arc::clone(&bridge_activity_gen);
     let model_bridge_gen = Arc::clone(&bridge_activity_gen);
-    let outcome = context
+    let calls_in_flight = Arc::new(AtomicUsize::new(0));
+    let pending_calls = Arc::clone(&calls_in_flight);
+    let stalled = &AtomicBool::new(false);
+    let mut script = context
         .async_with(async move |ctx| {
             let output_sender = output_sender.clone();
             let output_bridge = Function::new(ctx.clone(), move |output: String| {
@@ -193,17 +179,13 @@ pub(crate) async fn run_script(
                         name,
                         arguments_json,
                         sender.clone(),
-                        Arc::clone(&pending_calls),
+                        PendingCallGuard::new(Arc::clone(&pending_calls)),
                         Arc::clone(&call_ids),
                         Arc::clone(&tool_bridge_gen),
                     )
                 }),
             )
             .map_err(|error| ScriptFailure::Sandbox(format!("create tool bridge: {error}")))?;
-            let started_bridge = Function::new(ctx.clone(), move || {
-                started.store(true, Ordering::Release);
-            })
-            .map_err(|error| ScriptFailure::Sandbox(format!("create start bridge: {error}")))?;
 
             ctx.globals()
                 .set("__vanoraScriptOutput", output_bridge)
@@ -213,11 +195,6 @@ pub(crate) async fn run_script(
             ctx.globals()
                 .set("__vanoraScriptBridge", bridge)
                 .map_err(|error| ScriptFailure::Sandbox(format!("install tool bridge: {error}")))?;
-            ctx.globals()
-                .set("__vanoraScriptStarted", started_bridge)
-                .map_err(|error| {
-                    ScriptFailure::Sandbox(format!("install start bridge: {error}"))
-                })?;
 
             if let Some(discovery) = discovery {
                 let discovery_bridge = Function::new(
@@ -244,7 +221,7 @@ pub(crate) async fn run_script(
                             operation,
                             arguments_json,
                             model_sender.clone(),
-                            Arc::clone(&model_pending_calls),
+                            PendingCallGuard::new(Arc::clone(&model_pending_calls)),
                             Arc::clone(&model_bridge_gen),
                         )
                     }),
@@ -259,16 +236,9 @@ pub(crate) async fn run_script(
 
             let promise = ctx
                 .eval_promise(source)
-                .map_err(|error| ScriptFailure::Script(error.to_string()))?;
-            let outer = tokio::select! {
-                biased;
-                result = promise.into_future::<rquickjs::Value>() => {
-                    result
-                        .catch(&ctx)
-                        .map_err(|error| ScriptFailure::Script(error.throw(&ctx).to_string()))
-                },
-                _ = &mut stop_receiver => Err(ScriptFailure::Aborted),
-            }?;
+                .catch(&ctx)
+                .map_err(|error| script_error(&error))?;
+            let outer = settle(&ctx, promise, &mut stop_receiver, stalled).await?;
             // QuickJS's async eval wraps the completion value in
             // `{ value: ... }`, and the prelude is an async IIFE, so that
             // property is itself a promise.
@@ -283,16 +253,8 @@ pub(crate) async fn run_script(
                 let promise = value.into_promise().ok_or_else(|| {
                     ScriptFailure::Sandbox("script result promise disappeared".to_owned())
                 })?;
-                let value = tokio::select! {
-                    biased;
-                    result = promise.into_future::<rquickjs::Value>() => {
-                        result
-                            .catch(&ctx)
-                            .map_err(|error| ScriptFailure::Script(error.throw(&ctx).to_string()))
-                    },
-                    _ = &mut stop_receiver => Err(ScriptFailure::Aborted),
-                }?;
-                value
+                settle(&ctx, promise, &mut stop_receiver, stalled)
+                    .await?
                     .get::<String>()
                     .map_err(|error| ScriptFailure::Script(error.to_string()))
             } else {
@@ -301,7 +263,19 @@ pub(crate) async fn run_script(
                     .map_err(|error| ScriptFailure::Script(error.to_string()))
             }
         })
-        .await;
+        .boxed_local();
+    // The engine waits only after it has run every job. From then on nothing but
+    // the reply to a call can bring it another one, so without a call in flight
+    // the script would wait forever.
+    let outcome = poll_fn(|cx| {
+        let outcome = script.as_mut().poll(cx);
+        if outcome.is_ready() || calls_in_flight.load(Ordering::Acquire) > 0 {
+            return outcome;
+        }
+        stalled.store(true, Ordering::Release);
+        script.as_mut().poll(cx)
+    })
+    .await;
     // Promises turn ordinary errors into rejections. A job fails only when a
     // `queueMicrotask` callback throws, or on an interrupt or another error that
     // scripts cannot catch. The engine then drops the script, because that job
@@ -309,15 +283,15 @@ pub(crate) async fn run_script(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(job_error) => {
-            let message = context
+            let failure = context
                 .with(|ctx| {
                     let error = job_error
                         .into_value(&ctx)
                         .map_or_else(|error| error, |thrown| ctx.throw(thrown));
-                    CaughtError::from_error(&ctx, error).to_string()
+                    script_error(&CaughtError::from_error(&ctx, error))
                 })
                 .await;
-            Err(ScriptFailure::Script(message.trim_end().to_owned()))
+            Err(failure)
         }
     };
 
@@ -336,12 +310,52 @@ pub(crate) async fn run_script(
     }
 }
 
+/// Wait for a promise of the script until the script is stopped or stalls.
+async fn settle<'js>(
+    ctx: &Ctx<'js>,
+    promise: Promise<'js>,
+    stop_receiver: &mut oneshot::Receiver<()>,
+    stalled: &AtomicBool,
+) -> std::result::Result<rquickjs::Value<'js>, ScriptFailure> {
+    let stall = poll_fn(|_| {
+        if stalled.load(Ordering::Acquire) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    tokio::select! {
+        biased;
+        result = promise.into_future::<rquickjs::Value>() => {
+            result.catch(ctx).map_err(|error| script_error(&error))
+        }
+        _ = stop_receiver => Err(ScriptFailure::Aborted),
+        () = stall => Err(ScriptFailure::Script(
+            "The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here.".to_owned(),
+        )),
+    }
+}
+
+/// Describe an error that ended the engine's work without passing the prelude,
+/// which renders all others.
+fn script_error(error: &CaughtError<'_>) -> ScriptFailure {
+    let message = error.to_string();
+    // The frames of the prelude say nothing to the author of the script.
+    let lines = message
+        .lines()
+        .filter(|line| !line.contains("(eval_script:"))
+        .collect::<Vec<_>>();
+    ScriptFailure::Script(lines.join("\n"))
+}
+
+/// `_pending` counts from the moment the script makes the call, because the
+/// engine polls this future only later.
 async fn invoke_tool(
     call_id_prefix: &'static str,
     name: String,
     arguments_json: String,
     sender: mpsc::Sender<NestedToolCall>,
-    pending_calls: Arc<AtomicUsize>,
+    _pending: PendingCallGuard,
     call_ids: Arc<AtomicUsize>,
     bridge_activity_gen: Arc<AtomicU64>,
 ) -> rquickjs::Result<String> {
@@ -363,7 +377,6 @@ async fn invoke_tool(
         }
     };
 
-    let _pending = PendingCallGuard::new(pending_calls);
     let (reply, result) = oneshot::channel();
     let call_number = call_ids.fetch_add(1, Ordering::AcqRel) + 1;
     let nested = NestedToolCall {
@@ -392,11 +405,10 @@ async fn invoke_model(
     operation: String,
     arguments_json: String,
     sender: mpsc::Sender<ModelCall>,
-    pending_calls: Arc<AtomicUsize>,
+    _pending: PendingCallGuard,
     bridge_activity_gen: Arc<AtomicU64>,
 ) -> rquickjs::Result<String> {
     let arguments = serde_json::from_str::<Value>(&arguments_json).unwrap_or(Value::Null);
-    let _pending = PendingCallGuard::new(pending_calls);
     let (reply, result) = oneshot::channel();
     let call = ModelCall {
         operation,

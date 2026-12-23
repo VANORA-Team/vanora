@@ -2,6 +2,7 @@
 //! epoch deadlines, host I/O epoch pausing, and trap recovery.
 
 use std::{
+    future::Future,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -12,12 +13,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{runtime::Runtime as TokioRuntime, sync::oneshot};
+use tokio::{
+    runtime::{Handle as TokioHandle, Runtime as TokioRuntime},
+    sync::oneshot,
+};
 use wasmtime::{
     Error as WasmtimeError, ResourceLimiter, Store, StoreLimitsBuilder, Trap, UpdateDeadline,
     component::{Component, HasSelf, Linker},
 };
 
+use crate::runtime::CancellationToken;
 use crate::wasm_host::{
     bindings::{
         VanoraPlugin, WitContextItemMeta, WitHttpRequest, WitHttpResponse, WitPluginError,
@@ -42,6 +47,10 @@ pub const DEFAULT_MAX_TABLE_ELEMENTS: usize = 10_000;
 
 /// Default maximum queued worker calls before shedding load.
 pub const DEFAULT_MAX_QUEUED_CALLS: usize = 64;
+
+/// CPU time a cancelled call still gets. A guest that returns within it keeps
+/// its instance, while a trap would discard everything the guest remembers.
+const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 /// Memory, table, and queue limits enforced on a [`WasmPluginHost`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -317,6 +326,41 @@ enum GuestCall {
     Terminate,
 }
 
+/// What a guest call shares with the caller that waits for it.
+#[derive(Clone, Default)]
+struct CallScope {
+    /// Runs the host callbacks of the call. A synchronous caller has none.
+    runtime: Option<TokioHandle>,
+    /// Ends the call together with the host callback it waits for.
+    cancelled: CancellationToken,
+}
+
+impl CallScope {
+    fn for_async_caller() -> Self {
+        Self {
+            runtime: TokioHandle::try_current().ok(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Cancels a guest call once its caller stops waiting for it.
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// The call on the worker thread, as far as others may end it.
+#[derive(Default)]
+struct RunningCall {
+    cancelled: CancellationToken,
+    /// The host is being dropped, so calls that still wait must not run.
+    closed: bool,
+}
+
 /// Loaded Wasm Component Model plugin executing on a dedicated OS worker thread.
 pub struct WasmPluginHost {
     plugin_id: String,
@@ -324,13 +368,13 @@ pub struct WasmPluginHost {
     cache_key: String,
     max_queued_calls: usize,
     queued_calls: Arc<AtomicUsize>,
-    aborted: Arc<AtomicBool>,
+    running: Arc<Mutex<RunningCall>>,
     recovery_count: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
     execution_timeout: Duration,
     // Reserve and enqueue under one lock so a best-effort call cannot slip
     // behind a concurrent ordinary call after observing an idle worker.
-    sender: Mutex<mpsc::Sender<GuestCall>>,
+    sender: Mutex<mpsc::Sender<(CallScope, GuestCall)>>,
     worker_thread: Option<JoinHandle<()>>,
 }
 
@@ -379,7 +423,7 @@ impl WasmPluginHost {
         let max_queued_calls = config.limits.max_queued_calls.max(1);
         let execution_timeout = config.timeouts.execution;
         let queued_calls = Arc::new(AtomicUsize::new(0));
-        let aborted = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(Mutex::new(RunningCall::default()));
         let recovery_count = Arc::new(AtomicU64::new(0));
         let healthy = Arc::new(AtomicBool::new(true));
 
@@ -388,7 +432,7 @@ impl WasmPluginHost {
 
         let engine_clone = engine.clone();
         let component = compiled.component;
-        let aborted_for_worker = Arc::clone(&aborted);
+        let running_for_worker = Arc::clone(&running);
         let recovery_for_worker = Arc::clone(&recovery_count);
         let healthy_for_worker = Arc::clone(&healthy);
 
@@ -402,7 +446,7 @@ impl WasmPluginHost {
                     config,
                     receiver,
                     init_tx,
-                    aborted_for_worker,
+                    running_for_worker,
                     recovery_for_worker,
                     healthy_for_worker,
                 );
@@ -420,7 +464,7 @@ impl WasmPluginHost {
                 cache_key,
                 max_queued_calls,
                 queued_calls,
-                aborted,
+                running,
                 recovery_count,
                 healthy,
                 execution_timeout,
@@ -463,13 +507,16 @@ impl WasmPluginHost {
     }
 
     /// Signals cooperative/preemptive cancellation of any currently executing Wasm call.
+    ///
+    /// Dropping the future of an asynchronous call cancels that call as well.
     pub fn abort_current_call(&self) {
-        self.aborted.store(true, Ordering::Release);
+        self.lock_running().cancelled.cancel();
     }
 
     /// Updates the default [`HostBridge`] used when per-call overrides are not supplied.
     pub async fn set_default_bridge(&self, bridge: Arc<dyn HostBridge>) -> WasmResult<()> {
-        self.enqueue_async(|reply| GuestCall::SetDefaultBridge { bridge, reply })?
+        let scope = CallScope::default();
+        self.enqueue_async(scope, |reply| GuestCall::SetDefaultBridge { bridge, reply })?
             .await
             .map_err(|_| self.worker_gone())
     }
@@ -714,15 +761,16 @@ impl WasmPluginHost {
                 ));
             }
             let (tx, rx) = oneshot::channel();
+            let call = GuestCall::HandleService {
+                service: service.to_owned(),
+                method: method.to_owned(),
+                payload_json: payload_json.to_owned(),
+                bridge: Some(bridge),
+                deadline: Some(deadline),
+                reply: ReplySender::Async(tx, permit),
+            };
             sender
-                .send(GuestCall::HandleService {
-                    service: service.to_owned(),
-                    method: method.to_owned(),
-                    payload_json: payload_json.to_owned(),
-                    bridge: Some(bridge),
-                    deadline: Some(deadline),
-                    reply: ReplySender::Async(tx, permit),
-                })
+                .send((CallScope::for_async_caller(), call))
                 .map_err(|_| self.worker_gone())?;
             rx
         };
@@ -902,7 +950,7 @@ impl WasmPluginHost {
                 reply,
             })
             .await;
-        let _ = self.lock_sender().send(GuestCall::Terminate);
+        self.send_terminate();
         if let Some(handle) = self.worker_thread.take() {
             let _ = tokio::task::spawn_blocking(move || handle.join()).await;
         }
@@ -915,7 +963,7 @@ impl WasmPluginHost {
             bridge: None,
             reply,
         });
-        let _ = self.lock_sender().send(GuestCall::Terminate);
+        self.send_terminate();
         if let Some(handle) = self.worker_thread.take() {
             let _ = handle.join();
         }
@@ -926,7 +974,9 @@ impl WasmPluginHost {
     where
         F: FnOnce(ReplySender<WasmResult<T>>) -> GuestCall,
     {
-        self.enqueue_async(build_cmd)?
+        let scope = CallScope::for_async_caller();
+        let _cancel = CancelOnDrop(scope.cancelled.clone());
+        self.enqueue_async(scope, build_cmd)?
             .await
             .map_err(|_| self.worker_gone())?
     }
@@ -940,19 +990,30 @@ impl WasmPluginHost {
             .map_err(|_| self.worker_gone())?
     }
 
-    fn lock_sender(&self) -> MutexGuard<'_, mpsc::Sender<GuestCall>> {
+    fn lock_sender(&self) -> MutexGuard<'_, mpsc::Sender<(CallScope, GuestCall)>> {
         self.sender.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_running(&self) -> MutexGuard<'_, RunningCall> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send_terminate(&self) {
+        let _ = self
+            .lock_sender()
+            .send((CallScope::default(), GuestCall::Terminate));
     }
 
     fn enqueue_async<T>(
         &self,
+        scope: CallScope,
         build: impl FnOnce(ReplySender<T>) -> GuestCall,
     ) -> WasmResult<oneshot::Receiver<T>> {
         let sender = self.lock_sender();
         let permit = self.acquire_queue_permit()?;
         let (tx, rx) = oneshot::channel();
         sender
-            .send(build(ReplySender::Async(tx, permit)))
+            .send((scope, build(ReplySender::Async(tx, permit))))
             .map_err(|_| self.worker_gone())?;
         Ok(rx)
     }
@@ -965,7 +1026,7 @@ impl WasmPluginHost {
         let permit = self.acquire_queue_permit()?;
         let (tx, rx) = mpsc::sync_channel(1);
         sender
-            .send(build(ReplySender::Sync(tx, permit)))
+            .send((CallScope::default(), build(ReplySender::Sync(tx, permit))))
             .map_err(|_| self.worker_gone())?;
         Ok(rx)
     }
@@ -994,8 +1055,12 @@ impl WasmPluginHost {
 
 impl Drop for WasmPluginHost {
     fn drop(&mut self) {
-        self.aborted.store(true, Ordering::Release);
-        let _ = self.lock_sender().send(GuestCall::Terminate);
+        {
+            let mut running = self.lock_running();
+            running.closed = true;
+            running.cancelled.cancel();
+        }
+        self.send_terminate();
         if let Some(handle) = self.worker_thread.take() {
             let _ = handle.join();
         }
@@ -1012,6 +1077,8 @@ struct CpuBudgetState {
     remaining: Duration,
     segment_start: Instant,
     tick_interval: Duration,
+    /// The call was cancelled and spends its [`CANCEL_GRACE`].
+    ending: bool,
     trap_reason: Option<TrapReason>,
 }
 
@@ -1021,6 +1088,7 @@ impl CpuBudgetState {
             remaining: Duration::from_secs(10),
             segment_start: Instant::now(),
             tick_interval,
+            ending: false,
             trap_reason: None,
         }
     }
@@ -1028,6 +1096,7 @@ impl CpuBudgetState {
     fn reset(&mut self, budget: Duration) {
         self.remaining = budget;
         self.segment_start = Instant::now();
+        self.ending = false;
         self.trap_reason = None;
     }
 }
@@ -1117,10 +1186,58 @@ struct StoreState {
     active_bridge: Arc<dyn HostBridge>,
     kv_store: Option<Arc<PluginKvStore>>,
     config_json: String,
-    aborted: Arc<AtomicBool>,
+    scope: CallScope,
     worker_rt: Arc<TokioRuntime>,
     cpu_budget: CpuBudgetState,
     resource_limiter: PluginResourceLimiter,
+}
+
+impl StoreState {
+    /// Wait on this thread for a host callback that uses the network or a timer.
+    ///
+    /// The callback runs on the runtime of the caller. The one of this thread
+    /// stands still between callbacks, so a pooled connection opened on it
+    /// would no longer answer the next request that takes it from the pool.
+    /// File and database work blocks and therefore stays on this thread.
+    fn host_io<T, F>(
+        &mut self,
+        callback: impl FnOnce(Arc<dyn HostBridge>) -> F,
+    ) -> Result<T, WitPluginError>
+    where
+        T: Send + 'static,
+        F: Future<Output = WasmResult<T>> + Send + 'static,
+    {
+        let CallScope { runtime, cancelled } = self.scope.clone();
+        let stopped = || WasmError::cancelled("the plugin call was cancelled");
+        if cancelled.is_cancelled() {
+            return Err(WitPluginError::from(stopped()));
+        }
+        let callback = callback(Arc::clone(&self.active_bridge));
+        let worker_rt = Arc::clone(&self.worker_rt);
+        let _pause = HostIoPauseGuard::new(&mut self.cpu_budget);
+        worker_rt
+            .block_on(async {
+                let Some(runtime) = runtime else {
+                    return tokio::select! {
+                        biased;
+                        () = cancelled.cancelled() => Err(stopped()),
+                        result = callback => result,
+                    };
+                };
+                let mut task = runtime.spawn(callback);
+                tokio::select! {
+                    biased;
+                    () = cancelled.cancelled() => {
+                        task.abort();
+                        Err(stopped())
+                    }
+                    result = &mut task => result.unwrap_or_else(|error| {
+                        Err(WasmError::runtime_error(format!("host callback failed: {error}")))
+                    }),
+                }
+            })
+            .map_err(WitPluginError::from)
+    }
 }
 
 impl vanora::plugin::types::Host for StoreState {}
@@ -1140,7 +1257,7 @@ impl vanora::plugin::host::Host for StoreState {
     }
 
     fn is_aborted(&mut self) -> bool {
-        self.aborted.load(Ordering::Acquire) || self.active_bridge.is_aborted()
+        self.scope.cancelled.is_cancelled() || self.active_bridge.is_aborted()
     }
 
     fn fs_read(&mut self, path: String) -> Result<Vec<u8>, WitPluginError> {
@@ -1171,14 +1288,9 @@ impl vanora::plugin::host::Host for StoreState {
     }
 
     fn http_send(&mut self, req: WitHttpRequest) -> Result<WitHttpResponse, WitPluginError> {
-        let bridge = Arc::clone(&self.active_bridge);
-        let worker_rt = Arc::clone(&self.worker_rt);
         let host_req = HostHttpRequest::from(req);
-        let _pause = HostIoPauseGuard::new(&mut self.cpu_budget);
-        worker_rt
-            .block_on(bridge.http_send(host_req))
+        self.host_io(|bridge| async move { bridge.http_send(host_req).await })
             .map(WitHttpResponse::from)
-            .map_err(WitPluginError::from)
     }
 
     fn exec_command(
@@ -1188,21 +1300,13 @@ impl vanora::plugin::host::Host for StoreState {
         cwd: Option<String>,
         timeout_ms: Option<u32>,
     ) -> Result<String, WitPluginError> {
-        let bridge = Arc::clone(&self.active_bridge);
-        let worker_rt = Arc::clone(&self.worker_rt);
-        let _pause = HostIoPauseGuard::new(&mut self.cpu_budget);
-        worker_rt
-            .block_on(bridge.exec_command(&program, args, cwd, timeout_ms))
-            .map_err(WitPluginError::from)
+        self.host_io(
+            |bridge| async move { bridge.exec_command(&program, args, cwd, timeout_ms).await },
+        )
     }
 
     fn call_tool(&mut self, name: String, input_json: String) -> Result<String, WitPluginError> {
-        let bridge = Arc::clone(&self.active_bridge);
-        let worker_rt = Arc::clone(&self.worker_rt);
-        let _pause = HostIoPauseGuard::new(&mut self.cpu_budget);
-        worker_rt
-            .block_on(bridge.call_tool(&name, &input_json))
-            .map_err(WitPluginError::from)
+        self.host_io(|bridge| async move { bridge.call_tool(&name, &input_json).await })
     }
 
     fn list_tools(&mut self) -> Result<String, WitPluginError> {
@@ -1284,12 +1388,7 @@ impl vanora::plugin::host::Host for StoreState {
     }
 
     fn ask_user(&mut self, questions_json: String) -> Result<String, WitPluginError> {
-        let bridge = Arc::clone(&self.active_bridge);
-        let worker_rt = Arc::clone(&self.worker_rt);
-        let _pause = HostIoPauseGuard::new(&mut self.cpu_budget);
-        worker_rt
-            .block_on(bridge.ask_user(&questions_json))
-            .map_err(WitPluginError::from)
+        self.host_io(|bridge| async move { bridge.ask_user(&questions_json).await })
     }
 
     fn notify_user(&mut self, level: String, message: String) {
@@ -1315,21 +1414,11 @@ impl vanora::plugin::host::Host for StoreState {
     }
 
     fn llm_sample(&mut self, request_json: String) -> Result<String, WitPluginError> {
-        let bridge = Arc::clone(&self.active_bridge);
-        let worker_rt = Arc::clone(&self.worker_rt);
-        let _pause = HostIoPauseGuard::new(&mut self.cpu_budget);
-        worker_rt
-            .block_on(bridge.llm_sample(&request_json))
-            .map_err(WitPluginError::from)
+        self.host_io(|bridge| async move { bridge.llm_sample(&request_json).await })
     }
 
     fn spawn_subagent(&mut self, request_json: String) -> Result<String, WitPluginError> {
-        let bridge = Arc::clone(&self.active_bridge);
-        let worker_rt = Arc::clone(&self.worker_rt);
-        let _pause = HostIoPauseGuard::new(&mut self.cpu_budget);
-        worker_rt
-            .block_on(bridge.spawn_subagent(&request_json))
-            .map_err(WitPluginError::from)
+        self.host_io(|bridge| async move { bridge.spawn_subagent(&request_json).await })
     }
 
     fn call_service(
@@ -1338,12 +1427,9 @@ impl vanora::plugin::host::Host for StoreState {
         method: String,
         payload_json: String,
     ) -> Result<String, WitPluginError> {
-        let bridge = Arc::clone(&self.active_bridge);
-        let worker_rt = Arc::clone(&self.worker_rt);
-        let _pause = HostIoPauseGuard::new(&mut self.cpu_budget);
-        worker_rt
-            .block_on(bridge.call_service(&service, &method, &payload_json))
-            .map_err(WitPluginError::from)
+        self.host_io(
+            |bridge| async move { bridge.call_service(&service, &method, &payload_json).await },
+        )
     }
 }
 
@@ -1361,7 +1447,7 @@ struct WorkerContext {
     default_bridge: Arc<dyn HostBridge>,
     last_activated_config: Option<String>,
     worker_rt: Arc<TokioRuntime>,
-    aborted: Arc<AtomicBool>,
+    running: Arc<Mutex<RunningCall>>,
     recovery_count: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
     live: LiveInstance,
@@ -1372,9 +1458,9 @@ fn worker_main(
     engine: WasmEngine,
     component: Component,
     config: WasmPluginHostConfig,
-    receiver: mpsc::Receiver<GuestCall>,
+    receiver: mpsc::Receiver<(CallScope, GuestCall)>,
     init_tx: mpsc::SyncSender<WasmResult<()>>,
-    aborted: Arc<AtomicBool>,
+    running: Arc<Mutex<RunningCall>>,
     recovery_count: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
 ) {
@@ -1409,7 +1495,7 @@ fn worker_main(
         &config,
         &default_bridge,
         &worker_rt,
-        &aborted,
+        CallScope::default(),
     ) {
         Ok(live) => live,
         Err(err) => {
@@ -1428,13 +1514,14 @@ fn worker_main(
         default_bridge,
         last_activated_config: None,
         worker_rt,
-        aborted,
+        running,
         recovery_count,
         healthy,
         live: initial_live,
     };
 
-    while let Ok(cmd) = receiver.recv() {
+    while let Ok((scope, cmd)) = receiver.recv() {
+        ctx.begin_call(scope);
         match cmd {
             GuestCall::Terminate => break,
             GuestCall::SetDefaultBridge { bridge, reply } => {
@@ -1606,6 +1693,28 @@ fn worker_main(
 }
 
 impl WorkerContext {
+    /// Let the host reach the cancellation of the call that runs from now on.
+    fn begin_call(&mut self, scope: CallScope) {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if running.closed {
+            scope.cancelled.cancel();
+        }
+        running.cancelled = scope.cancelled.clone();
+        drop(running);
+        self.live.store.data_mut().scope = scope;
+    }
+
+    /// Skip a call that was cancelled while it waited in the queue.
+    fn check_cancelled(&self, kind: CallKind) -> WasmResult<()> {
+        if self.live.store.data().scope.cancelled.is_cancelled() {
+            return Err(WasmError::cancelled(format!(
+                "wasm export '{}' was cancelled",
+                kind.as_str()
+            )));
+        }
+        Ok(())
+    }
+
     fn ensure_healthy(&mut self) -> WasmResult<()> {
         if !self.live.tainted {
             return Ok(());
@@ -1624,7 +1733,7 @@ impl WorkerContext {
             &self.config,
             &self.default_bridge,
             &self.worker_rt,
-            &self.aborted,
+            self.live.store.data().scope.clone(),
         )?;
 
         if let Some(activate_cfg) = self.last_activated_config.clone() {
@@ -1632,7 +1741,6 @@ impl WorkerContext {
                 &mut fresh.store,
                 CallKind::Activate.timeout(&self.config.timeouts),
                 self.engine.tick_interval(),
-                &self.aborted,
             );
             match fresh.plugin.call_activate(&mut fresh.store, &activate_cfg) {
                 Ok(Ok(_)) => {}
@@ -1684,6 +1792,7 @@ impl WorkerContext {
             &mut Store<StoreState>,
         ) -> wasmtime::Result<Result<T, WitPluginError>>,
     {
+        self.check_cancelled(kind)?;
         let configured_timeout = kind.timeout(&self.config.timeouts);
         let budget = if let Some(deadline) = deadline {
             // Recovery can run activation with the default bridge and lifecycle
@@ -1709,12 +1818,7 @@ impl WorkerContext {
         let saved_kv = deadline.and_then(|_| self.live.store.data_mut().kv_store.take());
         let active_bridge = bridge_override.unwrap_or_else(|| Arc::clone(&self.default_bridge));
         self.live.store.data_mut().active_bridge = active_bridge;
-        prepare_call_budget(
-            &mut self.live.store,
-            budget,
-            self.engine.tick_interval(),
-            &self.aborted,
-        );
+        prepare_call_budget(&mut self.live.store, budget, self.engine.tick_interval());
 
         let outcome = invoke(&self.live.plugin, &mut self.live.store);
         self.live.store.data_mut().active_bridge = Arc::clone(&self.default_bridge);
@@ -1742,17 +1846,13 @@ impl WorkerContext {
     where
         F: FnOnce(&VanoraPlugin, &mut Store<StoreState>) -> wasmtime::Result<()>,
     {
+        self.check_cancelled(kind)?;
         self.ensure_healthy()?;
 
         let budget = kind.timeout(&self.config.timeouts);
         let active_bridge = bridge_override.unwrap_or_else(|| Arc::clone(&self.default_bridge));
         self.live.store.data_mut().active_bridge = active_bridge;
-        prepare_call_budget(
-            &mut self.live.store,
-            budget,
-            self.engine.tick_interval(),
-            &self.aborted,
-        );
+        prepare_call_budget(&mut self.live.store, budget, self.engine.tick_interval());
 
         let outcome = invoke(&self.live.plugin, &mut self.live.store);
         self.live.store.data_mut().active_bridge = Arc::clone(&self.default_bridge);
@@ -1775,14 +1875,14 @@ fn instantiate_fresh(
     config: &WasmPluginHostConfig,
     default_bridge: &Arc<dyn HostBridge>,
     worker_rt: &Arc<TokioRuntime>,
-    aborted: &Arc<AtomicBool>,
+    scope: CallScope,
 ) -> WasmResult<LiveInstance> {
     let tick_interval = engine.tick_interval();
     let state = StoreState {
         active_bridge: Arc::clone(default_bridge),
         kv_store: config.kv_store.clone(),
         config_json: config.config_json.clone(),
-        aborted: Arc::clone(aborted),
+        scope,
         worker_rt: Arc::clone(worker_rt),
         cpu_budget: CpuBudgetState::new(tick_interval),
         resource_limiter: PluginResourceLimiter::new(config.limits),
@@ -1792,31 +1892,30 @@ fn instantiate_fresh(
     store.limiter(|data| &mut data.resource_limiter);
     store.epoch_deadline_callback(|mut ctx| {
         let data = ctx.data_mut();
-        if data.aborted.load(Ordering::Acquire) {
-            data.cpu_budget.trap_reason = Some(TrapReason::Cancelled);
-            return Err(WasmtimeError::msg("wasm execution cancelled"));
-        }
-
+        let cancelled = data.scope.cancelled.is_cancelled();
         let elapsed = data.cpu_budget.segment_start.elapsed();
         if elapsed >= data.cpu_budget.remaining {
             data.cpu_budget.remaining = Duration::ZERO;
+            if cancelled {
+                data.cpu_budget.trap_reason = Some(TrapReason::Cancelled);
+                return Err(WasmtimeError::msg("wasm execution cancelled"));
+            }
             data.cpu_budget.trap_reason = Some(TrapReason::Timeout);
             return Err(WasmtimeError::msg("wasm cpu budget exceeded"));
         }
 
         data.cpu_budget.remaining = data.cpu_budget.remaining.saturating_sub(elapsed);
         data.cpu_budget.segment_start = Instant::now();
+        if cancelled && !data.cpu_budget.ending {
+            data.cpu_budget.ending = true;
+            data.cpu_budget.remaining = data.cpu_budget.remaining.min(CANCEL_GRACE);
+        }
         let next_ticks =
-            duration_to_ticks(data.cpu_budget.remaining, data.cpu_budget.tick_interval);
+            ticks_until_check(data.cpu_budget.remaining, data.cpu_budget.tick_interval);
         Ok(UpdateDeadline::Continue(next_ticks))
     });
 
-    prepare_call_budget(
-        &mut store,
-        config.timeouts.lifecycle,
-        tick_interval,
-        aborted,
-    );
+    prepare_call_budget(&mut store, config.timeouts.lifecycle, tick_interval);
 
     let plugin = match VanoraPlugin::instantiate(&mut store, component, linker) {
         Ok(plugin) => plugin,
@@ -1837,20 +1936,17 @@ fn instantiate_fresh(
     })
 }
 
-fn prepare_call_budget(
-    store: &mut Store<StoreState>,
-    budget: Duration,
-    tick_interval: Duration,
-    aborted: &Arc<AtomicBool>,
-) {
-    aborted.store(false, Ordering::Release);
+fn prepare_call_budget(store: &mut Store<StoreState>, budget: Duration, tick_interval: Duration) {
     let data = store.data_mut();
     data.resource_limiter.take_limit_exceeded();
     data.cpu_budget.reset(budget);
-    // Check on the next epoch tick (or bounded ticks) so cancellation and host-I/O
-    // paused budgets are evaluated promptly without over-waiting.
-    let initial_ticks = duration_to_ticks(budget, tick_interval).min(5);
-    store.set_epoch_deadline(initial_ticks);
+    store.set_epoch_deadline(ticks_until_check(budget, tick_interval));
+}
+
+/// Check on the next epoch tick (or bounded ticks) so cancellation and host-I/O
+/// paused budgets are evaluated promptly without over-waiting.
+fn ticks_until_check(remaining: Duration, tick_interval: Duration) -> u64 {
+    duration_to_ticks(remaining, tick_interval).min(5)
 }
 
 fn duration_to_ticks(duration: Duration, tick_interval: Duration) -> u64 {

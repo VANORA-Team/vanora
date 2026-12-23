@@ -19,7 +19,7 @@ use tokio::{
 };
 use vanora_plugin_sdk::channel::{
     ActionError, AdapterNotice, AdapterSession, BridgeRecord, NoticeLevel, error_code,
-    sdk::{self, Inbound, InboundFilter, Performed, Platform, ServeOptions},
+    sdk::{self, Inbound, InboundFilter, Performed, PermanentFailure, Platform, ServeOptions},
 };
 
 use crate::{
@@ -72,17 +72,21 @@ async fn run_with(config: DiscordConfig, api: DiscordApi) -> Result<()> {
         match gateway.await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                let _ = inbound
-                    .send(Inbound::Fatal(AdapterNotice {
-                        level: NoticeLevel::Error,
-                        message: format!("{error:#}"),
-                        chat: None,
-                    }))
-                    .await;
+                let notice = AdapterNotice {
+                    level: NoticeLevel::Error,
+                    message: format!("{error:#}"),
+                    chat: None,
+                };
+                let stop = if error.is::<PermanentFailure>() {
+                    Inbound::Fatal(notice)
+                } else {
+                    Inbound::Failed(notice)
+                };
+                let _ = inbound.send(stop).await;
             }
             Err(error) => {
                 let _ = inbound
-                    .send(Inbound::Fatal(AdapterNotice {
+                    .send(Inbound::Failed(AdapterNotice {
                         level: NoticeLevel::Error,
                         message: format!("discord gateway task failed: {error}"),
                         chat: None,

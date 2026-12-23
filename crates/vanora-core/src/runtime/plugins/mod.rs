@@ -35,6 +35,7 @@ pub(crate) use actions::{PluginActions, SamplingCallback, SubagentCallback};
 pub use discovery::project_plugin_hashes;
 pub(crate) use hooks::HookBus;
 pub use im_guide::{ImSetupGuide, read_installed_im_setup_guide};
+pub(crate) use package::installed_plugin_summary;
 pub use package::{
     InstalledPlugin, PluginPackageError, PluginScope, RemovedPlugin, TrustedProjectPlugin,
     VPKG_MAGIC, canonical_permissions_hash, compute_entries_tree_sha256, compute_tree_sha256,
@@ -280,7 +281,9 @@ pub struct PluginUnitSummary {
     pub description: Option<String>,
     pub runtime_kind: String, // "wasm" | "declarative"
     pub enabled: bool,
-    pub state: String, // "active" | "disabled" | "blocked_by_deps" | "invalid_config" | "failed"
+    /// `active`, `disabled`, `blocked_by_deps`, `invalid_config` or `failed`, and
+    /// `inactive` for an enabled plugin that only sessions elsewhere load.
+    pub state: String,
     pub state_detail: Option<String>,
     pub generation: Option<u64>,
     pub provides: Vec<String>,
@@ -325,6 +328,8 @@ pub struct LockedPluginEntry {
     pub version: String,
     pub source: String,
     pub sha256: String,
+    /// Empty when no approval was recorded, for example in an entry written by hand.
+    #[serde(default)]
     pub approved_permissions_hash: String,
     #[serde(default = "default_enabled_true")]
     pub enabled: bool,
@@ -948,6 +953,7 @@ pub fn discover_tui_wasm_plugins(
 pub(crate) struct UnitMeta {
     pub manifest: PluginManifest,
     pub root: PathBuf,
+    pub source: discovery::PluginSource,
 }
 
 /// Arena retaining heap-allocated tool and command spec slices across hot-reload generations
@@ -1103,12 +1109,16 @@ impl fmt::Debug for PluginManager {
 
 impl PluginManager {
     pub fn empty() -> Self {
+        Self::with_facilities(Arc::default())
+    }
+
+    fn with_facilities(facilities: Arc<facilities::Facilities>) -> Self {
         let active_claims = Arc::new(Mutex::new(IndexMap::new()));
         let host_ctx = VanoraHostContext {
+            facilities: Arc::clone(&facilities),
             active_claims: Arc::clone(&active_claims),
             ..VanoraHostContext::default()
         };
-        let facilities = host_ctx.facilities.clone();
         let kernel = tenon::Kernel::new(host_ctx);
         Self {
             inner: Arc::new(PluginManagerInner {
@@ -1128,6 +1138,22 @@ impl PluginManager {
     /// Lock-free point-in-time [`tenon::CatalogSnapshot`] of active plugins and services.
     pub fn snapshot(&self) -> Arc<tenon::CatalogSnapshot<VanoraHostSpec>> {
         self.inner.kernel.snapshot()
+    }
+
+    /// Which installation of plugin `id` this manager holds, active or not.
+    /// Plugins named on the command line or in the user's settings follow the
+    /// user's lock file and therefore count as global.
+    pub(crate) fn scope_of(&self, id: &str) -> Option<PluginScope> {
+        let units = self
+            .inner
+            .unit_meta
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let unit = units.get(&tenon::PluginId::from(id))?;
+        Some(match unit.source {
+            discovery::PluginSource::Project => PluginScope::Project,
+            _ => PluginScope::Global,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1553,6 +1579,7 @@ impl PluginManager {
                 UnitMeta {
                     manifest: manifest.clone(),
                     root,
+                    source: discovery::PluginSource::Cli,
                 },
             );
 

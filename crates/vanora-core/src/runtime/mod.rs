@@ -172,7 +172,9 @@ pub use crate::protocol::{BackgroundProcessSnapshot, BackgroundProcessStatus};
 pub use browser_use::{BrowserControl, BrowserStatus};
 pub use computer_use::{serve_computer_use_mcp, serve_computer_use_mcp_with_clipboard};
 pub use computer_use_control::ComputerUseControl;
-pub(crate) use mcp::{list_server_tools, mcp_tool_name, test_server_connection};
+pub(crate) use mcp::{
+    list_server_tools, mcp_tool_name, servers_started_unasked, test_server_connection,
+};
 pub use model::{ImageContent, RUNTIME_NOTIFICATION_TYPE, RawImageContent};
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,

@@ -1472,10 +1472,8 @@ impl McpHttpClient {
                 if message["method"] != "subscriptions/listen" {
                     self.state.transport_failed.store(true, Ordering::Release);
                 }
-                anyhow::anyhow!(
-                    "send MCP Streamable HTTP request failed: {}",
-                    error.without_url()
-                )
+                anyhow::Error::new(error.without_url())
+                    .context("send MCP Streamable HTTP request failed")
             })?;
         if response.status().is_success() {
             self.capture_session(&response)?;
@@ -1585,10 +1583,8 @@ impl McpHttpClient {
             .send()
             .await
             .map_err(|error| {
-                anyhow::anyhow!(
-                    "send MCP server-request reply failed: {}",
-                    error.without_url()
-                )
+                anyhow::Error::new(error.without_url())
+                    .context("send MCP server-request reply failed")
             })?;
         if response.status().is_success() {
             self.capture_session(&response)?;
@@ -1645,24 +1641,19 @@ impl McpHttpClient {
     async fn run_event_stream(&self) {
         let mut attempt = 0usize;
         let mut auth_refreshed = false;
+        let mut streamed = None;
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return;
             }
-            let last_event_id = self
-                .state
-                .last_event_id
-                .lock()
-                .ok()
-                .and_then(|id| id.clone());
             let opened_at = Instant::now();
-            match self.open_event_stream(last_event_id.as_deref()).await {
+            match self.open_session_stream(&mut streamed).await {
                 Ok(None) => return,
                 Ok(Some(mut response)) => {
                     // A later stream failure may need a fresh provider token again.
                     auth_refreshed = false;
                     let mut cursor = SseCursor {
-                        last_event_id: last_event_id.clone(),
+                        last_event_id: self.last_event_id(),
                         retry_ms: None,
                     };
                     let result = consume_sse(
@@ -1760,6 +1751,48 @@ impl McpHttpClient {
         }
     }
 
+    fn last_event_id(&self) -> Option<String> {
+        self.state.last_event_id.lock().ok()?.clone()
+    }
+
+    /// Open the stream of the current session. `streamed` is the session whose
+    /// stream was open last. A server that has restarted does not know it any
+    /// more and answers 404, and a new session takes its place. Without an
+    /// earlier stream, 404 only says that the server does not offer one.
+    async fn open_session_stream(&self, streamed: &mut Option<u64>) -> Result<Option<Response>> {
+        let mut forgotten = None;
+        loop {
+            timeout(self.timeout, self.ensure_reinitialized(forgotten))
+                .await
+                .context("MCP HTTP session recovery timed out")??;
+            let session = self.session_generation();
+            if streamed.is_some_and(|last| last != session) {
+                // The new session has its own events, and changes of the tools
+                // since the old one were not announced to it.
+                *streamed = None;
+                if let Ok(mut last) = self.state.last_event_id.lock() {
+                    *last = None;
+                }
+                self.state.tools_changed.store(true, Ordering::Release);
+            }
+            let opened = self
+                .open_event_stream(self.last_event_id().as_deref())
+                .await;
+            if let Err(error) = &opened
+                && streamed.is_some()
+                && let Some(error) = error.downcast_ref::<McpHttpStatusError>()
+                && error.status == reqwest::StatusCode::NOT_FOUND
+            {
+                forgotten = Some(session);
+                continue;
+            }
+            if matches!(opened, Ok(Some(_))) {
+                *streamed = Some(session);
+            }
+            return opened;
+        }
+    }
+
     fn push_stream_error(&self, error: &anyhow::Error) {
         self.push_log(format!(
             "MCP server {:?} server-to-client stream: {error:#}",
@@ -1805,10 +1838,8 @@ impl McpHttpClient {
             .send()
             .await
             .map_err(|error| {
-                anyhow::anyhow!(
-                    "open MCP server-to-client stream failed: {}",
-                    error.without_url()
-                )
+                anyhow::Error::new(error.without_url())
+                    .context("open MCP server-to-client stream failed")
             })?;
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Ok(None);

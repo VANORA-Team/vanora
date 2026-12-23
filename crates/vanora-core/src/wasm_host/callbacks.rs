@@ -228,6 +228,10 @@ pub struct HostHttpResponse {
 /// Every capability defaults to `Unsupported` (or a safe read-only default for
 /// `log`, `notify_user`, `get_config_json`, and `is_aborted`), allowing restricted
 /// front ends such as `vanora-tui` to implement only the callbacks they permit.
+///
+/// Callbacks that wait for the network, a timer, or another task run on the Tokio
+/// runtime of the caller, and are dropped when the guest call is cancelled. The
+/// others run on the plugin's own thread.
 pub trait HostBridge: Send + Sync + 'static {
     fn log(&self, _level: &str, _message: &str) {}
 

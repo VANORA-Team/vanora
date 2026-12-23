@@ -14,7 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt, future::join_all, stream::SplitSink};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -32,7 +32,7 @@ use tokio_tungstenite::{
 };
 use vanora_plugin_sdk::channel::{
     AdapterNotice, AdapterRecord, Attachment, NoticeLevel,
-    sdk::{ChatLanes, InboundFilter, lane_key},
+    sdk::{ChatLanes, InboundFilter, PermanentFailure, lane_key},
 };
 
 use crate::{
@@ -307,7 +307,7 @@ enum SessionEnd {
     /// Forget the session and identify again, no sooner than `delay`.
     Reidentify { reason: String, delay: Duration },
     /// Stop the adapter.
-    Fatal(anyhow::Error),
+    Fatal(PermanentFailure),
 }
 
 impl SessionEnd {
@@ -387,7 +387,7 @@ impl Gateway {
             let end = self.session(&identify_url).await;
             let lasted = self.established_at.map(|since| since.elapsed());
             let delay = match end {
-                SessionEnd::Fatal(error) => return Err(error),
+                SessionEnd::Fatal(failure) => return Err(failure.into()),
                 SessionEnd::Reconnect { level, reason } => {
                     let action = if self.session.is_some() {
                         "resuming"
@@ -802,9 +802,9 @@ fn closed_by_discord(frame: Option<&CloseFrame>) -> SessionEnd {
             reason: format!("discord ended the gateway session ({detail})"),
             delay: Duration::ZERO,
         },
-        CloseReaction::Fatal(hint) => {
-            SessionEnd::Fatal(anyhow!("discord closed the gateway ({detail}): {hint}"))
-        }
+        CloseReaction::Fatal(hint) => SessionEnd::Fatal(PermanentFailure(format!(
+            "discord closed the gateway ({detail}): {hint}"
+        ))),
     }
 }
 

@@ -421,7 +421,8 @@ async fn prepare(
         workspace_trusted,
     );
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
-    let resource_options = workspace_resource_options(&args.runtime, user_config_dir.clone());
+    let mut resource_options = workspace_resource_options(&args.runtime, user_config_dir.clone());
+    resource_options.host_plugins = Some(Arc::clone(&plugin_manager));
     let mut sessions = crate::server::SessionManager::with_prompt_resources_at(
         store,
         state_directory.map_or_else(|| user_config_dir.clone(), Path::to_path_buf),

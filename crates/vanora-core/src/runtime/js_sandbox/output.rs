@@ -127,7 +127,23 @@ pub(crate) fn finish_nested_result(
     }
 }
 
-pub(crate) fn response_output_items(
+/// Read what a script returned when it ended. By then it has already printed and
+/// called tools, so a value that cannot be read is an error of the script and
+/// not a reason to withhold the rest.
+pub(crate) fn read_script_response(
+    raw: &str,
+    tool_label: &str,
+) -> std::result::Result<(Value, Vec<ScriptOutputItem>), String> {
+    let response = serde_json::from_str::<Value>(raw).map_err(|error| {
+        format!(
+            "{tool_label} could not read the script's result ({error}). Return a string or a less deeply nested value."
+        )
+    })?;
+    let items = response_output_items(&response, tool_label)?;
+    Ok((response, items))
+}
+
+fn response_output_items(
     response: &Value,
     tool_label: &str,
 ) -> std::result::Result<Vec<ScriptOutputItem>, String> {

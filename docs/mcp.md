@@ -39,6 +39,10 @@ effective session permissions:
 If an overlay is denied, the session continues with user-level servers until a
 new session starts.
 
+Core's tool list (`GET /v2/tools`, read by Desktop) applies the same rules with
+Core's default permissions. It neither starts nor contacts a project server that
+needs approval, and names it in `mcpServersNeedingApproval`.
+
 ```json
 {
   "mcpServers": {
@@ -72,7 +76,7 @@ Use distinct names after replacing hyphens with underscores.
 `timeout` sets per-request timeout in seconds (default `60`). Invalid server
 configs, failed initializations, or malformed tool schemas are skipped with a
 warning so other servers continue loading. Transient startup failures (network,
-408, 429, 5xx) are retried once at startup; later server failures are not
+408, 429, 5xx) are retried twice at startup; later server failures are not
 retried automatically. MCP servers are not inherited by subagents, and remote
 TUI tabs use the Core host's configuration.
 
@@ -164,7 +168,9 @@ cursors, and registers tools as `mcp__<server>__<tool>`.
 
 After initialization, Vanora opens a `GET` `text/event-stream` for stateful HTTP servers
 and reconnects on drop with `Last-Event-ID` and exponential backoff (preserving
-the `POST` session). `405` disables the stream without retry; `401`/`403` uses
+the `POST` session). If the server answers that with `404`, for example after a
+restart, Vanora initializes a new session, opens its stream and refreshes the
+tools at the next prompt. `405` disables the stream without retry; `401`/`403` uses
 the same `auth.provider` refresh path. A best-effort `DELETE` is sent on close.
 
 For stateless servers that advertise `tools.listChanged`, Vanora requests

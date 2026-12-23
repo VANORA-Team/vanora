@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use crate::protocol::PROTOCOL_VERSION;
 use crate::runtime::{
     McpConfig, McpServerConfig, McpToolExposure, ModelConfig, edit_settings_value_at,
-    permissions::{PermissionRules, RuleMatcher},
+    permissions::{self, PermissionRules, RuleMatcher, SessionPermissions},
     plugins::PluginManager,
     read_settings_value_at,
     workspace_trust::resolve_workspace,
@@ -537,47 +537,24 @@ fn list_tools_sync(workspace: PathBuf, plugins: Arc<PluginManager>) -> Result<Va
     }))
 }
 
-fn configured_mcp_servers(
+/// The MCP configuration of a new session in this workspace.
+fn session_mcp_config(
     user_config_dir: &Path,
     workspace: &Path,
     project_trusted: bool,
-) -> Result<Vec<(String, McpServerConfig)>, AdminError> {
-    let global = read_mcp_file(&user_config_dir.join("mcp.json"))?;
-    let project = if project_trusted {
-        read_mcp_file(&workspace_config_path(workspace, "mcp.json")?)?
+) -> Result<McpConfig, AdminError> {
+    let user_path = user_config_dir.join("mcp.json");
+    if project_trusted {
+        let project_path = workspace_config_path(workspace, "mcp.json")?;
+        McpConfig::load_layers(Some(&user_path), project_path)
     } else {
-        Map::new()
-    };
-    let mut merged = global.clone();
-    for (name, value) in &project {
-        let combined = match global.get(name) {
-            Some(global_value) => {
-                merge_mcp_config(&Method::PATCH, Some(global_value), value.clone())?
-            }
-            None => value.clone(),
-        };
-        merged.insert(name.clone(), combined);
+        McpConfig::load_from_path(&user_path)
     }
-    let mut servers = Vec::new();
-    for (name, value) in merged {
-        let Some(object) = value.as_object() else {
-            continue;
-        };
-        if object.get("enabled").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        let Ok(server) = serde_json::from_value::<McpServerConfig>(value) else {
-            continue;
-        };
-        if validate_mcp_server_config(&server).is_err() {
-            continue;
-        }
-        servers.push((name, server));
-    }
-    servers.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(servers)
+    .map_err(|error| bad_request("mcp_config_invalid", format!("{error:#}")))
 }
 
+/// List the tools of a workspace. MCP servers follow the rules of a session, so
+/// this neither starts nor contacts a project server that nobody approved.
 pub(crate) async fn get_tools(
     State(state): State<ServerState>,
     Query(query): Query<WorkspaceQuery>,
@@ -587,19 +564,31 @@ pub(crate) async fn get_tools(
     let default_workspace = state.sessions.default_workspace().to_path_buf();
     let plugins = state.sessions.plugins().clone();
     let user_config_dir = state.sessions.user_config_dir().to_path_buf();
+    let permission_axes = state.sessions.default_permission_axes();
     let trust_store = state.sessions.workspace_trust_store();
     let requested = query.workspace.clone();
-    let (mut value, workspace, servers) = blocking(move || {
+    let (mut value, workspace, mcp, permissions) = blocking(move || {
         let workspace = resolve_workspace_argument(&default_workspace, requested.as_deref())?;
         let project_trusted = trust_store
             .status(&workspace)
             .map(|status| status.allows_project_resources())
             .unwrap_or(false);
-        let servers = configured_mcp_servers(&user_config_dir, &workspace, project_trusted)?;
+        let mcp = session_mcp_config(&user_config_dir, &workspace, project_trusted)?;
+        // No session starts with rules that cannot be read.
+        let permissions = workspace_config_path(&workspace, "permissions.json")
+            .ok()
+            .and_then(|project_path| {
+                let user_path = user_config_dir.join("permissions.json");
+                permissions::load_layers(Some(&user_path), &project_path).ok()
+            })
+            .map(|rules| SessionPermissions::from_axes(permission_axes, rules, false));
         let value = list_tools_sync(workspace.clone(), plugins)?;
-        Ok::<_, AdminError>((value, workspace, servers))
+        Ok::<_, AdminError>((value, workspace, mcp, permissions))
     })
     .await?;
+    let (servers, needing_approval) =
+        crate::runtime::servers_started_unasked(mcp, &workspace, permissions.as_ref()).await;
+    value["mcpServersNeedingApproval"] = json!(needing_approval);
     if !servers.is_empty() {
         let mut tasks = tokio::task::JoinSet::new();
         for (name, server) in servers {
@@ -3461,9 +3450,11 @@ mod tests {
         let workspace = test.workspace.canonicalize().unwrap();
         let workspace_text = workspace.to_string_lossy().into_owned();
         let script = workspace.join("fake_mcp.py");
+        let started = workspace.join("started");
         fs::write(
             &script,
             r#"import sys, json
+open(sys.argv[1], "w").close()
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -3494,7 +3485,7 @@ for line in sys.stdin:
                 "mcpServers": {
                     "docs": {
                         "command": "python3",
-                        "args": [script.to_string_lossy()]
+                        "args": [script.to_string_lossy(), started.to_string_lossy()]
                     }
                 }
             })
@@ -3526,6 +3517,26 @@ for line in sys.stdin:
             .workspace_trust_store()
             .set(&workspace, true)
             .unwrap();
+        // Trust alone does not approve a server that a session would ask about.
+        let user_config_dir = test.state.sessions.user_config_dir().to_path_buf();
+        fs::create_dir_all(&user_config_dir).unwrap();
+        let rules = user_config_dir.join("permissions.json");
+        fs::write(&rules, r#"{"ask": ["project_mcp_configuration"]}"#).unwrap();
+        let response = get_tools(
+            State(test.state.clone()),
+            Query(WorkspaceQuery {
+                workspace: Some(workspace_text.clone()),
+            }),
+            headers.clone(),
+        )
+        .await
+        .unwrap();
+        let (status, value) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["mcpServersNeedingApproval"], json!(["docs"]));
+        assert!(!started.exists());
+
+        fs::remove_file(&rules).unwrap();
         let response = get_tools(
             State(test.state.clone()),
             Query(WorkspaceQuery {
@@ -3537,6 +3548,7 @@ for line in sys.stdin:
         .unwrap();
         let (status, value) = json_response(response).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["mcpServersNeedingApproval"], json!([]));
         let tool = value["tools"]
             .as_array()
             .unwrap()

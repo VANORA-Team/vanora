@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize},
     },
     time::{Duration, Instant as StdInstant},
 };
@@ -20,7 +20,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant as TokioInstant, sleep, sleep_until},
+    time::{Instant as TokioInstant, sleep_until},
 };
 
 use crate::runtime::storage::state::WorkflowStorage;
@@ -34,15 +34,15 @@ use crate::runtime::{
     SubagentConfig, ToolCommandExecutor, ToolWorkspace,
     codemode_declarations::to_codemode_identifier,
     js_sandbox::{
-        MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS, MAX_TOOL_QUEUE, ParsedSource, STALLED_CHECK_INTERVAL,
-        STALLED_IDLE_GRACE,
+        MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS, MAX_TOOL_QUEUE, ParsedSource,
         engine::{
             NestedCallFuture, NestedToolCall, ScriptFailure, ScriptRuntimeInput, StopRuntimeOnDrop,
             render_prelude, run_script, stop_runtime,
         },
+        hooks::{NestedRefusal, ScriptHooks},
         output::{
             BridgeReply, ScriptNestedCall, ScriptOutputItem, finish_nested_result,
-            finish_script_result, preview_json, response_output_items, worker_admission_result,
+            finish_script_result, preview_json, read_script_response, worker_admission_result,
         },
         parse_source,
         pool::{SCRIPT_WORKER_WAIT, ScriptWorkerPool, WorkerAdmissionError},
@@ -385,6 +385,12 @@ struct WorkflowRunRecord {
 
 type WorkflowRunMap = Arc<Mutex<HashMap<String, Arc<WorkflowRunRecord>>>>;
 
+/// The record of a run that is being resumed, taken out of the registry.
+enum PreviousRun {
+    Live(Arc<WorkflowRunRecord>),
+    Restored(usize, Box<WorkflowRecord>),
+}
+
 /// Session-scoped registry of background workflow runs.
 #[derive(Default)]
 pub(crate) struct WorkflowRegistry {
@@ -437,6 +443,22 @@ impl WorkflowRegistry {
 
     fn remove(&self, id: &str) {
         lock_runs(&self.runs).remove(id);
+    }
+
+    fn put_back(&self, previous: PreviousRun) {
+        match previous {
+            PreviousRun::Live(record) => {
+                lock_runs(&self.runs).insert(record.id.clone(), record);
+            }
+            PreviousRun::Restored(position, record) => {
+                let mut restored = self
+                    .restored
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let position = position.min(restored.len());
+                restored.insert(position, *record);
+            }
+        }
     }
 
     /// A cloneable handle that reads or stops workflow runs without locking the session.
@@ -660,6 +682,7 @@ struct WorkflowJob {
     background_subagents: Option<BackgroundSubagentManager>,
     cancellation: CancellationToken,
     model_image_resize: Option<crate::runtime::ModelImageResizeOptions>,
+    hooks: ScriptHooks,
     started_at: StdInstant,
     started_at_ms: u64,
     deadline: Option<TokioInstant>,
@@ -735,6 +758,7 @@ pub(crate) async fn start(
     allowed_tools: Option<&HashSet<String>>,
     model_image_resize: Option<&crate::runtime::ModelImageResizeOptions>,
     reviewer: Option<&dyn AutoReviewer>,
+    hooks: &ScriptHooks,
 ) -> ToolResult {
     start_with_seed(
         registry,
@@ -756,6 +780,7 @@ pub(crate) async fn start(
         allowed_tools,
         model_image_resize,
         reviewer,
+        hooks,
     )
     .await
 }
@@ -783,10 +808,12 @@ pub(crate) async fn resume(
     allowed_tools: Option<&HashSet<String>>,
     model_image_resize: Option<&crate::runtime::ModelImageResizeOptions>,
     reviewer: Option<&dyn AutoReviewer>,
+    hooks: &ScriptHooks,
 ) -> ToolResult {
     let Some(run_id) = input.get("run_id").and_then(Value::as_str) else {
         return error_result("workflow resume requires a string field `run_id`");
     };
+    let previous;
     let (script, args, title, original_call_id, seed) = if let Some(record) = registry.get(run_id) {
         let (outcome_state, delivered) = {
             let shared = record
@@ -820,6 +847,7 @@ pub(crate) async fn resume(
         let title = record.title.clone();
         let started_at_ms = record.started_at_ms;
         registry.remove(run_id);
+        previous = PreviousRun::Live(record);
         (
             resume_meta.script,
             resume_meta.args,
@@ -853,7 +881,9 @@ pub(crate) async fn resume(
                     "Workflow {run_id} cannot be resumed because its saved record does not include script source."
                 ));
             }
-            restored.remove(position)
+            let record = restored.remove(position);
+            previous = PreviousRun::Restored(position, Box::new(record.clone()));
+            record
         };
         let script = restored_record.script.expect("script checked above");
         let args = if restored_record.args.is_null() {
@@ -890,7 +920,7 @@ pub(crate) async fn resume(
     if let Some(yield_time) = input.get("yield_time_ms") {
         resume_input["yield_time_ms"] = yield_time.clone();
     }
-    start_with_seed(
+    let result = start_with_seed(
         registry,
         &original_call_id,
         &resume_input,
@@ -910,8 +940,15 @@ pub(crate) async fn resume(
         allowed_tools,
         model_image_resize,
         reviewer,
+        hooks,
     )
-    .await
+    .await;
+    // Without a new run under this ID, the earlier one can still be read and
+    // resumed.
+    if registry.get(run_id).is_none() {
+        registry.put_back(previous);
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -935,6 +972,7 @@ async fn start_with_seed(
     allowed_tools: Option<&HashSet<String>>,
     model_image_resize: Option<&crate::runtime::ModelImageResizeOptions>,
     reviewer: Option<&dyn AutoReviewer>,
+    hooks: &ScriptHooks,
 ) -> ToolResult {
     let Some(source) = input
         .get("script")
@@ -1040,6 +1078,7 @@ async fn start_with_seed(
         background_subagents: background_subagents.cloned(),
         cancellation: cancellation.clone(),
         model_image_resize: model_image_resize.cloned(),
+        hooks: hooks.clone(),
         started_at,
         started_at_ms,
         deadline,
@@ -1440,11 +1479,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
 
     let (sender, mut receiver) = mpsc::channel::<NestedToolCall>(MAX_TOOL_QUEUE);
     let (output_sender, mut output_receiver) = mpsc::unbounded_channel::<String>();
-    let pending_calls = Arc::new(AtomicUsize::new(0));
     let call_ids = Arc::new(AtomicUsize::new(0));
-    let started = Arc::new(AtomicBool::new(false));
-    let last_activity = Arc::new(AtomicU64::new(0));
-    let activity_epoch = StdInstant::now();
     let runtime_stopped = Arc::new(AtomicBool::new(false));
     let (stop_sender, stop_receiver) = oneshot::channel();
     let _stop_on_drop = StopRuntimeOnDrop(Arc::clone(&runtime_stopped));
@@ -1459,11 +1494,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
         model_sender: None,
         discovery: None,
         output_sender,
-        pending_calls: Arc::clone(&pending_calls),
         call_ids: Arc::clone(&call_ids),
-        started: Arc::clone(&started),
-        last_activity: Arc::clone(&last_activity),
-        activity_epoch,
         cancellation: script_cancellation.clone(),
         deadline,
         runtime_stopped: Arc::clone(&runtime_stopped),
@@ -1536,14 +1567,6 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                     None => output_receiver_open = false,
                 }
             }
-            result = &mut script => {
-                break match result {
-                    Ok(result) => result,
-                    Err(error) => Err(ScriptFailure::Sandbox(format!(
-                        "isolated workflow task failed: {error}"
-                    ))),
-                };
-            }
             event = nested_event_receiver.recv(), if nested_event_receiver_open => {
                 match event {
                     Some(event) => {
@@ -1588,6 +1611,16 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                     }
                     let _ = reply_sender.send(reply);
                 }
+            }
+            // A script may end without waiting for its calls. Those that have
+            // ended by then are recorded above.
+            result = &mut script => {
+                break match result {
+                    Ok(result) => result,
+                    Err(error) => Err(ScriptFailure::Sandbox(format!(
+                        "isolated workflow task failed: {error}"
+                    ))),
+                };
             }
             nested = receiver.recv(), if tool_receiver_open => {
                 let Some(nested) = nested else {
@@ -1642,8 +1675,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         break Err(ScriptFailure::Timeout);
                     }
                     result = async {
-                        tools::prepare_call_with_schema(&mut nested_call, &tool.input_schema)
-                            .map_err(|error| format!("tool argument error: {error:#}"))?;
+                        job.hooks.prepare_call(&mut nested_call, &tool.input_schema, &job.root).await?;
                         tools::authorize(
                             &nested_call,
                             &job.root,
@@ -1652,25 +1684,27 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                             &mut job.session_allowed_tools,
                             &script_cancellation,
                             reviewer,
-                        ).await.map_err(|error| format!("tool permission error: {error:#}"))
+                        ).await.map_err(|error| NestedRefusal::permission(&error))
                     } => result,
                 };
+                let hooks = job.hooks.clone();
+                let hooked_call = nested_call.clone();
+                let reply_sender = nested.reply;
+                let root = job.root.clone();
                 let authorized = match authorized {
                     Ok(authorized) => authorized,
-                    Err(error) => {
-                        let result = ToolResult::text(error, true);
-                        let reply = finish_nested_result(
-                            &mut calls[record_index],
-                            result,
-                            nested_started_at,
-                            script_cancellation.is_cancelled(),
-                        );
-                        let _ = nested.reply.send(reply);
+                    Err(refusal) => {
+                        running.push(Box::pin(async move {
+                            let mut result = ToolResult::text(refusal.message, true);
+                            if refusal.after_hooks {
+                                result = hooks.finish_call(&hooked_call, &root, result).await;
+                            }
+                            (record_index, reply_sender, result, nested_started_at)
+                        }));
                         continue;
                     }
                 };
                 if nested_call.name == "agent" {
-                    let reply_sender = nested.reply;
                     let mut call = authorized.into_call();
                     let step_key = canonical_workflow_agent_key(&call.input);
                     let ordinal = {
@@ -1719,13 +1753,10 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                             );
                             let mut cached = ToolResult::text(output, false);
                             cached.codemode_value = value;
-                            let reply = finish_nested_result(
-                                &mut calls[record_index],
-                                cached,
-                                nested_started_at,
-                                false,
-                            );
-                            let _ = reply_sender.send(reply);
+                            running.push(Box::pin(async move {
+                                let result = hooks.finish_call(&hooked_call, &root, cached).await;
+                                (record_index, reply_sender, result, nested_started_at)
+                            }));
                             continue;
                         }
                         if live.is_some() {
@@ -1736,7 +1767,6 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         }
                     }
                     let background_call = call.input.get("background").and_then(Value::as_bool).unwrap_or(true);
-                    let root = job.root.clone();
                     let workspace = job.workspace.clone();
                     let command_executor = Arc::clone(&job.command_executor);
                     let interaction = job.interaction.clone();
@@ -1763,7 +1793,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         let (result, grants) = tools::execute_subagent_nested(
                             "start".to_owned(),
                             call,
-                            root,
+                            root.clone(),
                             workspace,
                             command_executor,
                             subagent_permission,
@@ -1790,6 +1820,9 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                                 result.codemode_value.clone(),
                             );
                         }
+                        // A replayed step passes these hooks again, so the
+                        // record above keeps the result as it was.
+                        let result = hooks.finish_call(&hooked_call, &root, result).await;
                         (record_index, reply_sender, result, nested_started_at, grants)
                     }));
                     continue;
@@ -1797,8 +1830,6 @@ async fn run_workflow_job<S: WorkflowEventSink>(
 
                 let event_sender = nested_event_sender.clone();
                 let mcp_snapshot = Arc::clone(&mcp_snapshot);
-                let reply_sender = nested.reply;
-                let root = job.root.clone();
                 let workspace = job.workspace.clone();
                 let command_executor = Arc::clone(&job.command_executor);
                 let interaction = job.interaction.clone();
@@ -1823,6 +1854,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         &mut nested_emit_event,
                     )
                     .await;
+                    let result = hooks.finish_call(&hooked_call, &root, result).await;
                     (record_index, reply_sender, result, nested_started_at)
                 }));
             }
@@ -1835,22 +1867,6 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                 script_cancellation.cancel();
                 stop_runtime(&runtime_stopped, &mut stop_sender);
                 break Err(ScriptFailure::Timeout);
-            }
-            _ = sleep(STALLED_CHECK_INTERVAL), if pending_calls.load(Ordering::Acquire) == 0 => {
-                if started.load(Ordering::Acquire) {
-                    let idle = activity_epoch
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64;
-                    let last = last_activity.load(Ordering::Acquire);
-                    if idle.saturating_sub(last) >= STALLED_IDLE_GRACE.as_millis() as u64 {
-                        script_cancellation.cancel();
-                        stop_runtime(&runtime_stopped, &mut stop_sender);
-                        break Err(ScriptFailure::Script(
-                            "The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here.".to_owned(),
-                        ));
-                    }
-                }
             }
         }
     };
@@ -1876,15 +1892,10 @@ async fn run_workflow_job<S: WorkflowEventSink>(
     let error;
 
     match response {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(response) => {
+        Ok(raw) => match read_script_response(&raw, "workflow") {
+            Ok((response, items)) => {
                 succeeded = response.get("ok").and_then(Value::as_bool) == Some(true);
-                output_items = match response_output_items(&response, "workflow") {
-                    Ok(items) => items,
-                    Err(message) => {
-                        return job.into_outcome(error_result(message), sink.into_events());
-                    }
-                };
+                output_items = items;
                 error = response
                     .get("error")
                     .and_then(Value::as_str)
@@ -1913,14 +1924,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                     }
                 }
             }
-            Err(error) => {
-                return job.into_outcome(
-                    error_result(format!(
-                        "workflow returned an invalid runtime result: {error}"
-                    )),
-                    sink.into_events(),
-                );
-            }
+            Err(message) => error = Some(message),
         },
         Err(ScriptFailure::Script(message)) => {
             error = Some(message);

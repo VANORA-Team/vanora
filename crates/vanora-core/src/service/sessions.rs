@@ -1244,6 +1244,11 @@ impl SessionManager {
         &self.config.tool_dir
     }
 
+    /// The permissions of a session that does not choose its own.
+    pub(crate) fn default_permission_axes(&self) -> crate::runtime::permissions::PermissionAxes {
+        crate::runtime::permission_axes_for_config(&self.config)
+    }
+
     pub(crate) fn workspace_trust_store(&self) -> WorkspaceTrustStore {
         WorkspaceTrustStore::new(self.workspace_resource_options.user_config_dir.clone())
     }

@@ -30,7 +30,7 @@ use vanora_plugin_sdk::channel::{
     ThreadKind, ThreadsCapability, error_code,
     sdk::{
         self, ChatLanes, DURABLE_INBOUND, Inbound, InboundFilter, InboundJournal, Performed,
-        Platform, ServeOptions, lane_key,
+        PermanentFailure, Platform, ServeOptions, lane_key,
     },
 };
 
@@ -115,7 +115,7 @@ pub async fn run() -> Result<()> {
                 NoticeLevel::Error,
                 format!("Telegram inbound journal: {error:#}"),
             );
-            let _ = polling_adapter.outbound.send(Inbound::Fatal(notice)).await;
+            let _ = polling_adapter.outbound.send(Inbound::Failed(notice)).await;
         }
     });
     sdk::serve(session, Arc::new(adapter), inbox, serve_options()).await
@@ -236,7 +236,11 @@ async fn get_me(client: &TelegramClient) -> Result<BotUser> {
             Ok(bot) => return Ok(bot),
             Err(error) => {
                 if error.permanent || attempt == GET_ME_ATTEMPTS {
-                    bail!("telegram getMe failed: {}", error.message);
+                    let message = format!("telegram getMe failed: {}", error.message);
+                    if error.is_token_rejected() {
+                        return Err(PermanentFailure(message).into());
+                    }
+                    bail!(message);
                 }
                 eprintln!(
                     "vanora-channel-telegram: getMe failed: {}; retrying",
@@ -746,7 +750,7 @@ mod tests {
             .expect("the adapter keeps running")
         {
             Inbound::Record(record) => record,
-            Inbound::Fatal(notice) => panic!("unexpected fatal notice {notice:?}"),
+            stop => panic!("unexpected end of the adapter {stop:?}"),
         }
     }
 

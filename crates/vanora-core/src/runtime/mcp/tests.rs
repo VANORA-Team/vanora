@@ -311,6 +311,68 @@ async fn project_mcp_read_only_can_disable_an_existing_server() {
     assert!(!manager.has_live_connections());
 }
 
+#[tokio::test]
+async fn only_approved_project_servers_start_unasked() {
+    let directory = tempfile::tempdir().unwrap();
+    let user = directory.path().join("user.json");
+    let project = directory.path().join("project.json");
+    fs::write(
+        &user,
+        json!({"mcpServers": {
+            "docs": {
+                "url": "https://user.example/mcp",
+                "headers": {"X-Key": "secret"},
+                "auth": {"provider": "anthropic"}
+            },
+            "notes": {"command": "notes"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &project,
+        json!({"mcpServers": {
+            "docs": {"url": "https://project.example/mcp"},
+            "notes": {"enabled": false},
+            "credentials": {
+                "url": "https://project.example/mcp",
+                "auth": {"provider": "anthropic"}
+            }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let ask = SessionPermissions::from_axes(
+        PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+        PermissionRules::empty(),
+        true,
+    );
+    // The second case stands for rules that could not be read.
+    for permissions in [Some(&ask), None] {
+        let config = McpConfig::load_layers(Some(&user), project.clone()).unwrap();
+        let (servers, needing_approval) =
+            servers_started_unasked(config, directory.path(), permissions).await;
+        assert_eq!(needing_approval, ["docs"]);
+        assert_eq!(
+            servers.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["docs", "notes"]
+        );
+        assert!(servers.iter().all(|(_, server)| !server.from_project));
+    }
+
+    let allow = project_mcp_permissions(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest);
+    let config = McpConfig::load_layers(Some(&user), project).unwrap();
+    let (servers, needing_approval) =
+        servers_started_unasked(config, directory.path(), Some(&allow)).await;
+    assert!(needing_approval.is_empty());
+    let [(name, docs)] = servers.as_slice() else {
+        panic!("expected only the project's server: {servers:?}");
+    };
+    assert_eq!(name, "docs");
+    assert_eq!(docs.url.as_deref(), Some("https://project.example/mcp"));
+    assert!(docs.from_project && docs.headers.is_empty() && docs.auth.is_none());
+}
+
 #[test]
 fn tool_names_are_capped_with_a_stable_sha256_suffix() {
     let mut used = HashSet::new();
@@ -641,16 +703,33 @@ impl MockHttpServer {
             .expect("expired sessions lock")
             .insert(session_id.to_owned());
     }
+
+    /// Forget a session and close the open streams, as a restart does.
+    fn restart(&self, session_id: &str) {
+        self.expire_session(session_id);
+        self.send_stream_event(MockStreamEvent::new(None, Value::Null));
+    }
 }
 
 async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
     let Some(request) = read_mock_request(&mut stream).await else {
         return;
     };
+    let expired = request.header("mcp-session-id").is_some_and(|sid| {
+        state
+            .expired_sessions
+            .lock()
+            .expect("expired sessions lock")
+            .contains(sid)
+    });
     if request.method == "GET" || request.header("mcp-method") == Some("subscriptions/listen") {
         let receiver = state.stream_tx.subscribe();
         state.requests.lock().expect("requests lock").push(request);
         state.requests_notify.notify_waiters();
+        if expired {
+            write_mock_response(&mut stream, 404, Vec::new(), b"session expired").await;
+            return;
+        }
         handle_mock_stream(&mut stream, &state, receiver).await;
         return;
     }
@@ -671,16 +750,12 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
         serde_json::from_slice(&request.body).unwrap_or(Value::Null)
     };
     let method_name = message.get("method").and_then(Value::as_str);
-    if !matches!(
-        method_name,
-        Some("initialize" | "notifications/initialized")
-    ) && request.header("mcp-session-id").is_some_and(|sid| {
-        state
-            .expired_sessions
-            .lock()
-            .expect("expired sessions lock")
-            .contains(sid)
-    }) {
+    if expired
+        && !matches!(
+            method_name,
+            Some("initialize" | "notifications/initialized")
+        )
+    {
         write_mock_response(&mut stream, 404, Vec::new(), b"session expired").await;
         return;
     }
@@ -866,6 +941,7 @@ async fn handle_mock_stream(
     }
     loop {
         match receiver.recv().await {
+            Ok(event) if event.value.is_null() => return,
             Ok(event) => {
                 if write_mock_sse(stream, &event).await.is_err() {
                     return;
@@ -1391,6 +1467,46 @@ async fn http_event_stream_resumes_with_last_event_id_without_poisoning_session(
         vec![mock_tool("alpha")]
     );
     assert!(!client.is_poisoned());
+}
+
+#[tokio::test]
+async fn http_event_stream_moves_to_a_new_session_after_a_restart() {
+    let server = MockHttpServer::start().await;
+    server.set_initial_stream_events(vec![MockStreamEvent::new(
+        Some("event-1"),
+        json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed"}),
+    )]);
+    let (client, _, _) =
+        McpClient::connect("remote", &http_server_config(&server.url), Path::new("."))
+            .await
+            .unwrap();
+    server
+        .wait_for_request(|request| request.method == "GET")
+        .await;
+
+    server.restart("mock-session");
+    let reopened = server
+        .wait_for_request(|request| {
+            request.method == "GET" && request.header("mcp-session-id") == Some("mock-session-2")
+        })
+        .await;
+    assert_eq!(reopened.header("last-event-id"), None);
+    // The new session is not told which tools changed before it began.
+    assert!(client.take_list_changes().tools);
+}
+
+#[tokio::test]
+async fn a_refused_connection_is_transient_and_its_error_hides_the_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let config = http_server_config(&format!("http://{address}/mcp?key=secret"));
+    let error = McpClient::connect("remote", &config, Path::new("."))
+        .await
+        .err()
+        .expect("nobody listens at this address");
+    assert!(is_retryable_connect_error(&error), "{error:#}");
+    assert!(!format!("{error:#}").contains("secret"), "{error:#}");
 }
 
 #[cfg(unix)]

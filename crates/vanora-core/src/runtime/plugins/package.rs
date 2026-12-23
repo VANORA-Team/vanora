@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    LockedPluginEntry, MAX_PACKAGE_BYTES, PluginError, PluginErrorCode, PluginResources,
-    merge_trusted_plugins, read_plugins_lock, remove_trusted_plugins, validate_package_id,
-    validate_package_path, write_plugins_lock,
+    LockedPluginEntry, MAX_PACKAGE_BYTES, PluginError, PluginErrorCode, PluginManifest,
+    PluginResources, PluginRuntime, PluginUnitSummary, merge_trusted_plugins, read_plugins_lock,
+    remove_trusted_plugins, validate_package_id, validate_package_path, write_plugins_lock,
 };
 
 /// Magic header prefix identifying a v1 `.vpkg` plugin archive.
@@ -1220,6 +1220,39 @@ pub async fn set_plugin_package_enabled(
     entry.enabled = enabled;
     write_plugins_lock(&scope_paths.lock_dir, &lock).map_err(map_plugin_error)?;
     Ok(())
+}
+
+/// Describe an installation that this process has not loaded, from its package.
+pub(crate) fn installed_plugin_summary(
+    id: &str,
+    scope: PluginScope,
+    workspace: &Path,
+    user_config_dir: &Path,
+    enabled: bool,
+) -> Result<PluginUnitSummary, PluginPackageError> {
+    let scope_paths = resolve_scope_paths(scope, workspace, user_config_dir)?;
+    let root = scope_paths.plugins_parent.join(id);
+    let manifest: PluginManifest = fs::read_to_string(root.join("plugin.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let runtime_kind = manifest
+        .runtime
+        .as_ref()
+        .map_or("declarative", PluginRuntime::kind_str);
+    Ok(PluginUnitSummary {
+        id: id.to_owned(),
+        version: manifest.version,
+        description: manifest.description,
+        runtime_kind: runtime_kind.to_owned(),
+        enabled,
+        state: if enabled { "inactive" } else { "disabled" }.to_owned(),
+        state_detail: enabled.then(|| "the Core itself has not loaded this plugin".to_owned()),
+        generation: None,
+        provides: manifest.provides,
+        requires: manifest.requires,
+        root,
+    })
 }
 
 /// Re-fetches locked plugin packages and updates their lock entries.

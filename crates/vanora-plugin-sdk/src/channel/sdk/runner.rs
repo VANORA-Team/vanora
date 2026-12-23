@@ -117,8 +117,43 @@ impl From<Result<Option<String>, ActionError>> for Performed {
 pub enum Inbound {
     /// Write the record.
     Record(AdapterRecord),
-    /// Write the notice, then stop the adapter with its message as the error.
+    /// Write the notice, then stop the adapter with its message as a
+    /// [`PermanentFailure`].
     Fatal(AdapterNotice),
+    /// Write the notice, then stop the adapter with its message as an error
+    /// that a restart may fix.
+    Failed(AdapterNotice),
+}
+
+/// An error that a restart cannot fix, such as a refused token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermanentFailure(pub String);
+
+impl std::fmt::Display for PermanentFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PermanentFailure {}
+
+/// The exit code of an adapter that stops with a [`PermanentFailure`] (BSD
+/// `EX_CONFIG`). The bridge then stops the channel. After any other failure it
+/// starts the adapter again.
+pub const FATAL_EXIT_CODE: i32 = 78;
+
+/// End the adapter process because of `error`.
+///
+/// Do not return from `main` instead. Tokio reads standard input on a thread
+/// that the process then waits for, and the bridge keeps that input open while
+/// it takes the adapter for connected.
+pub fn exit(error: &anyhow::Error) -> ! {
+    eprintln!("Error: {error:?}");
+    std::process::exit(if error.is::<PermanentFailure>() {
+        FATAL_EXIT_CODE
+    } else {
+        1
+    })
 }
 
 impl From<AdapterRecord> for Inbound {
@@ -252,6 +287,11 @@ where
             item = inbound.recv(), if receiving => match item.map(Into::<Inbound>::into) {
                 Some(Inbound::Record(record)) => write_record(&mut writer, &record).await?,
                 Some(Inbound::Fatal(notice)) => {
+                    let message = notice.message.clone();
+                    write_record(&mut writer, &AdapterRecord::Notice(notice)).await?;
+                    return Err(PermanentFailure(message).into());
+                }
+                Some(Inbound::Failed(notice)) => {
                     let message = notice.message.clone();
                     write_record(&mut writer, &AdapterRecord::Notice(notice)).await?;
                     bail!(message);
@@ -678,6 +718,7 @@ mod tests {
             .expect("the serve task")
             .expect_err("a fatal notice is an error");
         assert!(error.to_string().contains("token was rejected"));
+        assert!(error.is::<PermanentFailure>());
     }
 
     #[tokio::test]

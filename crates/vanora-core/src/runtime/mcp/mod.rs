@@ -49,6 +49,7 @@ use crate::runtime::{
     model::ToolSpec,
     permissions::{
         Boundary, DecisionAction, McpOrigins, PermissionCall, SandboxMode, SessionPermissions,
+        is_same_file,
     },
     tools::ToolResult,
 };
@@ -414,8 +415,23 @@ impl McpConfig {
     /// configured working directory. The overlay is held until the runtime
     /// obtains permission to apply it, since a project file may start commands.
     pub fn load_for_project(project_dir: &Path) -> Result<Self> {
-        let mut config = Self::load_default()?;
-        let path = project_config_path(project_dir);
+        Self::load_layers(
+            user_config_path().as_deref(),
+            project_config_path(project_dir),
+        )
+    }
+
+    /// Load the user file and record the overlay of the project file at `path`.
+    pub(crate) fn load_layers(user_path: Option<&Path>, path: PathBuf) -> Result<Self> {
+        let mut config = match user_path {
+            Some(user_path) => Self::load_from_path(user_path)?,
+            None => Self::default(),
+        };
+        // A session in the home folder finds the user's own file here. It is no
+        // project layer.
+        if user_path.is_some_and(|user_path| is_same_file(user_path, &path)) {
+            return Ok(config);
+        }
         let raw = match std::fs::read(&path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(config),
@@ -2068,6 +2084,43 @@ fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
         bail!("command cannot be empty");
     }
     Ok(())
+}
+
+/// The servers that a new session with these permissions starts without asking,
+/// and the names of the project's servers that need approval first. Without
+/// permissions, nothing of the project counts as approved.
+pub(crate) async fn servers_started_unasked(
+    config: McpConfig,
+    working_directory: &Path,
+    permissions: Option<&SessionPermissions>,
+) -> (Vec<(String, McpServerConfig)>, Vec<String>) {
+    let mut manager = McpClientManager::new(config, working_directory.to_path_buf());
+    let mut needing_approval = Vec::new();
+    if let Some(project) = manager.config.project_config.take() {
+        let starting = project
+            .servers
+            .iter()
+            .filter(|(_, entry)| entry.starts_server())
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        let approved = match permissions {
+            Some(permissions) => manager
+                .apply_project_config(project, permissions, None)
+                .await
+                .is_ok(),
+            None => false,
+        };
+        if !approved {
+            needing_approval = starting;
+        }
+    }
+    let servers = std::mem::take(&mut manager.config.servers)
+        .into_iter()
+        .filter(|(name, server)| {
+            server.enabled != Some(false) && validate_server(name, server).is_ok()
+        })
+        .collect();
+    (servers, needing_approval)
 }
 
 /// Controlled, owner-initiated MCP connection test used by the local Core

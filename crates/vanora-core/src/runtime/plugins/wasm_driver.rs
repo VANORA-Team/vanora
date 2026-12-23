@@ -6,9 +6,13 @@
 use std::{
     collections::HashSet,
     fs,
+    future::Future,
     io::Read as _,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{
+        Arc, Mutex, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::wasm_host::{
@@ -24,7 +28,7 @@ use super::{
     CommandOutcome, PluginActions, PluginCommandSpec, PluginError, PluginErrorCode,
     PluginEventName, PluginId, PluginManifest, PluginPermissions, PluginResult, PluginRuntime,
     PluginToolSpec, validate_resources,
-    wasm_bridge::{WasmHostBridge, wasm_err_to_plugin},
+    wasm_bridge::{WasmHostBridge, package_files, wasm_err_to_plugin},
 };
 use crate::runtime::tools::ToolResult;
 
@@ -297,6 +301,7 @@ pub struct WasmRuntimeHost {
     default_permissions: PluginPermissions,
     requires: Vec<String>,
     root: PathBuf,
+    package_files: Arc<[PathBuf]>,
     kv_store: Option<Arc<PluginKvStore>>,
     fallback_kv_dir: PathBuf,
     snapshot_rx: Option<watch::Receiver<Arc<tenon::CatalogSnapshot<VanoraHostSpec>>>>,
@@ -416,6 +421,7 @@ impl WasmRuntimeHost {
         .map(Arc::new)
         .map_err(|err| wasm_err_to_plugin(manifest.id.clone(), err))?;
 
+        let package_files = package_files(manifest, &canonical_root, &fallback_kv_dir);
         let default_bridge: Arc<dyn HostBridge> = Arc::new(WasmHostBridge {
             facilities: host_ctx.facilities.clone(),
             plugin_id: plugin_id.clone(),
@@ -429,11 +435,13 @@ impl WasmRuntimeHost {
             session_id: String::new(),
             view_only: false,
             actions: None,
+            aborts_turn: AtomicBool::new(false),
             kv_store: Some(Arc::clone(&kv_store)),
             fallback_kv_dir: fallback_kv_dir.clone(),
             dynamic_workspace_kv: Mutex::new(None),
             snapshot_rx: host_ctx.snapshot_rx.clone(),
             bound_services: Arc::clone(&bound_services),
+            package_files: Arc::clone(&package_files),
         });
 
         // Supplying a store directly would bypass the active bridge's storage
@@ -459,6 +467,7 @@ impl WasmRuntimeHost {
             default_permissions: manifest.permissions.clone(),
             requires: manifest.requires.clone(),
             root: canonical_root,
+            package_files,
             kv_store: Some(kv_store),
             fallback_kv_dir,
             snapshot_rx: host_ctx.snapshot_rx.clone(),
@@ -564,7 +573,7 @@ impl WasmRuntimeHost {
         view_only: bool,
         actions: Option<Arc<PluginActions>>,
         permissions: PluginPermissions,
-    ) -> Arc<dyn HostBridge> {
+    ) -> Arc<WasmHostBridge> {
         Arc::new(self.call_bridge(cwd, session_id, view_only, actions, permissions))
     }
 
@@ -590,11 +599,42 @@ impl WasmRuntimeHost {
             session_id: session_id.to_owned(),
             view_only,
             actions,
+            aborts_turn: AtomicBool::new(false),
             kv_store: self.kv_store.clone(),
             fallback_kv_dir: self.fallback_kv_dir.clone(),
             dynamic_workspace_kv: Mutex::new(None),
             snapshot_rx: self.snapshot_rx.clone(),
             bound_services: Arc::clone(&self.bound_services),
+            package_files: Arc::clone(&self.package_files),
+        }
+    }
+
+    /// Stop waiting for a call when the turn it belongs to is cancelled.
+    ///
+    /// The plugin's thread ends a call that nobody waits for any more. A plugin
+    /// that aborts the turn itself may still finish the call it does that in.
+    async fn within_turn<T>(
+        &self,
+        bridge: &WasmHostBridge,
+        call: impl Future<Output = PluginResult<T>>,
+    ) -> PluginResult<T> {
+        let Some(actions) = bridge.actions.as_ref() else {
+            return call.await;
+        };
+        let cancelled = async {
+            actions.cancellation.cancelled().await;
+            if bridge.aborts_turn.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancelled => Err(PluginError::for_plugin(
+                PluginErrorCode::Cancelled,
+                self.plugin.clone(),
+                "the turn was cancelled",
+            )),
+            result = call => result,
         }
     }
 
@@ -615,10 +655,9 @@ impl WasmRuntimeHost {
             )
         })?;
         let ctx = SessionCtx::new(session_id, cwd.to_string_lossy());
-        let cancel_forward = spawn_cancel_forwarder(&self.instance, actions.as_ref()).await;
         let bridge = self.build_call_bridge(cwd, session_id, false, actions, permissions);
 
-        let result = {
+        let call = async {
             let guard = self.instance.read().await;
             let Some(host) = guard.as_ref() else {
                 return Err(PluginError::for_plugin(
@@ -627,14 +666,11 @@ impl WasmRuntimeHost {
                     "wasm plugin instance is shut down",
                 ));
             };
-            host.execute_tool_with_bridge(name, &input_json, &ctx, Some(bridge))
+            host.execute_tool_with_bridge(name, &input_json, &ctx, Some(bridge.clone()))
                 .await
+                .map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))
         };
-        if let Some(handle) = cancel_forward {
-            handle.abort();
-        }
-
-        let raw = result.map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))?;
+        let raw = self.within_turn(&bridge, call).await?;
         parse_tool_result_output(&raw)
     }
 
@@ -648,10 +684,9 @@ impl WasmRuntimeHost {
         permissions: PluginPermissions,
     ) -> PluginResult<CommandOutcome> {
         let ctx = SessionCtx::new(session_id, cwd.to_string_lossy());
-        let cancel_forward = spawn_cancel_forwarder(&self.instance, actions.as_ref()).await;
         let bridge = self.build_call_bridge(cwd, session_id, false, actions, permissions);
 
-        let result = {
+        let call = async {
             let guard = self.instance.read().await;
             let Some(host) = guard.as_ref() else {
                 return Err(PluginError::for_plugin(
@@ -660,14 +695,11 @@ impl WasmRuntimeHost {
                     "wasm plugin instance is shut down",
                 ));
             };
-            host.execute_command_with_bridge(name, args, &ctx, Some(bridge))
+            host.execute_command_with_bridge(name, args, &ctx, Some(bridge.clone()))
                 .await
+                .map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))
         };
-        if let Some(handle) = cancel_forward {
-            handle.abort();
-        }
-
-        let raw = result.map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))?;
+        let raw = self.within_turn(&bridge, call).await?;
         parse_command_outcome(&raw)
     }
 
@@ -684,9 +716,14 @@ impl WasmRuntimeHost {
         let ctx = SessionCtx::new(session_id, cwd.to_string_lossy());
         let bridge = self.build_call_bridge(cwd, session_id, false, actions, permissions);
 
-        let raw = self
-            .call_hook(event.as_str(), &payload_json, &ctx, bridge)
-            .await?;
+        let call = self.call_hook(event.as_str(), &payload_json, &ctx, bridge.clone());
+        // Observers also hear of a turn that was cancelled, and a plugin may
+        // still have to remove something from a result that stays in the session.
+        let raw = if event.notification_name().is_some() || event == PluginEventName::ToolResult {
+            call.await?
+        } else {
+            self.within_turn(&bridge, call).await?
+        };
 
         if raw.trim().is_empty() {
             Ok(json!({}))
@@ -748,17 +785,20 @@ impl WasmRuntimeHost {
         let ctx = SessionCtx::new(session_id, cwd.to_string_lossy()).with_view_only(true);
         let bridge = self.build_call_bridge(cwd, session_id, true, actions, permissions);
 
-        let guard = self.instance.read().await;
-        let Some(host) = guard.as_ref() else {
-            return Err(PluginError::for_plugin(
-                PluginErrorCode::InvalidState,
-                self.plugin.clone(),
-                "wasm plugin instance is shut down",
-            ));
+        let call = async {
+            let guard = self.instance.read().await;
+            let Some(host) = guard.as_ref() else {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::InvalidState,
+                    self.plugin.clone(),
+                    "wasm plugin instance is shut down",
+                ));
+            };
+            host.on_context_build_with_bridge(items, &ctx, Some(bridge.clone()))
+                .await
+                .map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))
         };
-        host.on_context_build_with_bridge(items, &ctx, Some(bridge))
-            .await
-            .map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))
+        self.within_turn(&bridge, call).await
     }
 
     pub(crate) async fn handle_service(
@@ -814,17 +854,20 @@ impl WasmRuntimeHost {
     ) -> PluginResult<String> {
         let ctx = SessionCtx::new(session_id, cwd.to_string_lossy());
         let bridge = self.build_call_bridge(cwd, session_id, false, actions, permissions);
-        let guard = self.instance.read().await;
-        let Some(host) = guard.as_ref() else {
-            return Err(PluginError::for_plugin(
-                PluginErrorCode::InvalidState,
-                self.plugin.clone(),
-                "wasm plugin instance is shut down",
-            ));
+        let call = async {
+            let guard = self.instance.read().await;
+            let Some(host) = guard.as_ref() else {
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::InvalidState,
+                    self.plugin.clone(),
+                    "wasm plugin instance is shut down",
+                ));
+            };
+            host.invoke_seam_with_bridge(seam, op, payload_json, &ctx, Some(bridge.clone()))
+                .await
+                .map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))
         };
-        host.invoke_seam_with_bridge(seam, op, payload_json, &ctx, Some(bridge))
-            .await
-            .map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))
+        self.within_turn(&bridge, call).await
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -833,21 +876,6 @@ impl WasmRuntimeHost {
             let _ = host.shutdown().await;
         }
     }
-}
-
-async fn spawn_cancel_forwarder(
-    instance: &AsyncRwLock<Option<WasmPluginHost>>,
-    actions: Option<&Arc<PluginActions>>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let actions = actions?;
-    let cancel = actions.cancellation.clone();
-    if cancel.is_cancelled() {
-        if let Some(host) = instance.read().await.as_ref() {
-            host.abort_current_call();
-        }
-        return None;
-    }
-    None
 }
 
 fn parse_tool_result_output(raw: &str) -> PluginResult<ToolResult> {
