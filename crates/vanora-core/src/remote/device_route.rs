@@ -1,8 +1,9 @@
 //! Resolve an authenticated route to the selected device before sending a request.
 
 use std::{
+    ops::Deref,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
@@ -11,17 +12,56 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{Sink, Stream};
 use reqwest::{Method, Request, RequestBuilder, Response, Url};
 use ring::digest::{Digest, SHA256, digest};
-use tokio::time::{Interval, interval};
-use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval};
+use tokio_tungstenite::tungstenite::{
+    error::ProtocolError,
+    protocol::frame::coding::{Data, OpCode},
+};
 
 use super::{
     HeaderValue, Message, RawSocket, RemotePeer, WebSocketError,
-    devices::{Device, RemoteSwitches},
+    devices::{Device, DeviceRoute, RemoteSwitches},
     header,
     relay::Forwarder,
 };
 
 const DEVICE_BASE: &str = "https://device.invalid/";
+
+/// The device that a peer stands for, with the route its last request took. All
+/// copies of the peer share the route, and it ends with the last of them.
+pub(super) struct DeviceTarget {
+    device: Device,
+    route: Mutex<Option<DeviceRoute>>,
+}
+
+impl Deref for DeviceTarget {
+    type Target = Device;
+
+    fn deref(&self) -> &Device {
+        &self.device
+    }
+}
+
+impl DeviceTarget {
+    fn route(&self) -> MutexGuard<'_, Option<DeviceRoute>> {
+        self.route.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn connect(&self, prefer_relay: bool) -> Result<RemotePeer> {
+        let last = self.route().clone();
+        let route = self.device.connect(last, prefer_relay).await;
+        *self.route() = route.as_ref().ok().cloned();
+        Ok(route?.client)
+    }
+
+    /// A request got no answer over the route, so the next one takes another.
+    fn route_failed(&self, direct: bool) {
+        *self.route() = None;
+        if !direct {
+            self.device.retry_lan();
+        }
+    }
+}
 
 impl RemotePeer {
     pub(crate) fn for_device(device: Device) -> Result<Self> {
@@ -32,10 +72,14 @@ impl RemotePeer {
                     .is_ok(),
             "invalid Remote device ID"
         );
-        Self::from_target(Url::parse(DEVICE_BASE)?, None, Some(Arc::new(device)))
+        let target = DeviceTarget {
+            device,
+            route: Mutex::default(),
+        };
+        Self::from_target(Url::parse(DEVICE_BASE)?, None, Some(Arc::new(target)))
     }
 
-    async fn select_device(&self, device: &Device, prefer_relay: bool) -> Result<Self> {
+    async fn select_device(&self, device: &DeviceTarget, prefer_relay: bool) -> Result<Self> {
         let mut client = device.connect(prefer_relay).await?;
         ensure!(
             client.device.is_none()
@@ -62,12 +106,14 @@ impl RemotePeer {
         let retry = retry_input(&input);
         let direct = client.relay.is_none();
         let result = execute(client, input).await;
-        if let Some(retry) = retry
-            && let Err(error) = &result
+        if let Err(error) = &result
             && transport_failure(error)
         {
-            let alternate = self.select_device(device, direct).await?;
-            return execute(alternate, retry).await;
+            device.route_failed(direct);
+            if let Some(retry) = retry {
+                let alternate = self.select_device(device, direct).await?;
+                return execute(alternate, retry).await;
+            }
         }
         result
     }
@@ -164,10 +210,15 @@ fn transport_failure(error: &anyhow::Error) -> bool {
         )
 }
 
+/// How often an open socket checks that it may still be used.
+const ACCESS_CHECK: Duration = Duration::from_secs(2);
+
 pub(super) struct SocketAccess {
     account: Option<Digest>,
     relay: bool,
     check: Interval,
+    /// The last check that passed.
+    checked: Instant,
 }
 
 impl SocketAccess {
@@ -185,10 +236,16 @@ impl SocketAccess {
         } else {
             None
         };
-        Ok((account.is_some() || relay).then(|| Self {
-            account,
-            relay,
-            check: interval(Duration::from_secs(2)),
+        Ok((account.is_some() || relay).then(|| {
+            // One check covers every tick that was missed, as during sleep.
+            let mut check = interval(ACCESS_CHECK);
+            check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            Self {
+                account,
+                relay,
+                check,
+                checked: Instant::now(),
+            }
         }))
     }
 
@@ -199,11 +256,27 @@ impl SocketAccess {
             .map(|key| digest(&SHA256, &key))
     }
 
-    fn valid(&self) -> bool {
-        (!self.relay || RemoteSwitches::load().is_ok_and(|flags| flags.enabled && flags.relay))
+    fn valid(&mut self) -> bool {
+        let valid = (!self.relay
+            || RemoteSwitches::load().is_ok_and(|flags| flags.enabled && flags.relay))
             && self.account.is_none_or(|expected| {
                 Self::account().is_some_and(|current| current.as_ref() == expected.as_ref())
-            })
+            });
+        if valid {
+            self.checked = Instant::now();
+        }
+        valid
+    }
+
+    /// Whether `message` may be sent. Every record is checked, so that none
+    /// follows a sign-out. A long record has many more parts, and for those a
+    /// recent check is enough.
+    fn allows(&mut self, message: &Message) -> bool {
+        let part = match message {
+            Message::Frame(frame) => frame.header().opcode != OpCode::Data(Data::Text),
+            message => message.is_ping(),
+        };
+        (part && self.checked.elapsed() < ACCESS_CHECK) || self.valid()
     }
 }
 
@@ -234,11 +307,14 @@ impl Stream for SessionSocket {
         mut self: Pin<&mut Self>,
         context: &mut TaskContext<'_>,
     ) -> Poll<Option<Self::Item>> {
-        if let Some(access) = &mut self.access
-            && access.check.poll_tick(context).is_ready()
-            && !access.valid()
-        {
-            return Poll::Ready(None);
+        if let Some(access) = &mut self.access {
+            // Only a pending interval wakes this task for its next tick. After
+            // a tick that is ready, a quiet socket would never check again.
+            while access.check.poll_tick(context).is_ready() {
+                if !access.valid() {
+                    return Poll::Ready(None);
+                }
+            }
         }
         Pin::new(&mut self.socket).poll_next(context)
     }
@@ -255,7 +331,9 @@ impl Sink<Message> for SessionSocket {
     }
 
     fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
-        if self.access.as_ref().is_some_and(|access| !access.valid()) {
+        if let Some(access) = &mut self.access
+            && !access.allows(&message)
+        {
             return Err(WebSocketError::ConnectionClosed);
         }
         Pin::new(&mut self.socket).start_send(message)

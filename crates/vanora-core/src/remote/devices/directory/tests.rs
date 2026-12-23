@@ -166,9 +166,23 @@ async fn an_unverified_host_needs_its_own_working_manual_grant() -> Result<()> {
             .is_err()
     );
     controller.saved.pair(target.clone(), "paired".into());
-    let (verified, _) = controller.authorize(target, client, true).await?;
+    let (verified, client) = controller.authorize(target, client, true).await?;
     assert!(verified.account_tag.is_none());
     assert!(!serde_json::to_string(&verified)?.contains("paired"));
+
+    // A known route serves another request only while the device accepts it.
+    let mut route = DeviceRoute {
+        client,
+        grounds: Grounds {
+            account: None,
+            pairing: None,
+            relay: None,
+            network: None,
+        },
+    };
+    assert!(route.answers().await);
+    route.client = route.client.with_bearer_token("revoked")?;
+    assert!(!route.answers().await);
     server.abort();
     Ok(())
 }

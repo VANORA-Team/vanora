@@ -3,8 +3,9 @@
 //! Session workers queue a report when a run settles or starts waiting for
 //! the user's answer or approval. The account Relay host
 //! sends each report on its Control socket and keeps it until Relay accepts
-//! it, so a report survives a reconnect. The task and result summaries are
-//! sealed with the account device key, so Relay forwards them unread.
+//! it, so a report survives a reconnect and Relay's rate limit. The task and
+//! result summaries are sealed with the account device key, so Relay forwards
+//! them unread.
 
 use std::{
     collections::VecDeque,
@@ -21,7 +22,10 @@ use ring::{
     hkdf,
 };
 use serde_json::{Value, json};
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep_until},
+};
 
 use crate::remote::lan_discovery::fill_random;
 pub use crate::service::task_reports::{
@@ -31,6 +35,9 @@ pub use crate::service::task_reports::{
 /// Reports wait at most this long and this many deep for Relay to take them.
 const MAX_PENDING: usize = 32;
 const MAX_AGE: Duration = Duration::from_secs(600);
+/// How long reports wait after Relay's rate limit refused one. Relay takes a
+/// report per second once a host has used up its burst.
+const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(2);
 const COMPLETION_CONTEXT: &str = "vanora-task-completion-v1";
 const INPUT_CONTEXT: &str = "vanora-input-request-v1";
 const SEAL_INFO: &[u8] = b"vanora task notification v1";
@@ -86,6 +93,8 @@ struct State {
     route: Option<(String, u64)>,
     generation: u64,
     pending: VecDeque<Pending>,
+    /// When to send the postponed reports again.
+    retry: Option<Instant>,
 }
 
 struct Pending {
@@ -163,6 +172,7 @@ impl TaskReports {
     pub(super) fn unsent(&self) -> Vec<(String, TaskReport)> {
         let mut state = self.state();
         let now = Instant::now();
+        state.retry = None;
         state
             .pending
             .retain(|pending| now.duration_since(pending.queued) < MAX_AGE);
@@ -182,8 +192,29 @@ impl TaskReports {
         self.state().pending.retain(|pending| pending.id != id);
     }
 
+    /// Relay takes no more reports for the moment, so this one is sent again
+    /// after a pause.
+    pub(super) fn postponed(&self, id: &str) {
+        let mut state = self.state();
+        if let Some(pending) = state.pending.iter_mut().find(|pending| pending.id == id) {
+            pending.sent = false;
+        }
+        state.retry = Some(Instant::now() + RATE_LIMIT_PAUSE);
+    }
+
+    /// Resolves once there are reports to send, new or postponed ones.
     pub(super) async fn queued(&self) {
-        self.wake.notified().await;
+        let retry = self.state().retry;
+        let postponed = async {
+            match retry {
+                Some(at) => sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = self.wake.notified() => {}
+            () = postponed => {}
+        }
     }
 
     /// The `task_completed` or `input_required` Control command. The summaries

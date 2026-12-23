@@ -213,6 +213,9 @@ impl RemotePeer {
         peer.http = http_client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            // The other Core serves a limited number of connections and Relay
+            // tunnels, and an idle one takes a place too.
+            .pool_max_idle_per_host(1)
             .use_preconfigured_tls((*tls).clone())
             .build()?;
         peer.websocket_tls = Some(tls);

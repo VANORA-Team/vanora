@@ -32,7 +32,7 @@ use tokio::{
 
 use super::{
     CONNECT_TIMEOUT, Message, RemotePeer, RemoteServerHttpError, RemoteSessionFrame, SessionSocket,
-    StatusCode, WEBSOCKET_SUBPROTOCOL, WEBSOCKET_WRITE_TIMEOUT,
+    StatusCode, WEBSOCKET_SUBPROTOCOL, WEBSOCKET_WRITE_TIMEOUT, fragments::text_messages,
 };
 use crate::protocol::connection::{
     ClientFrame, MAX_CONNECTION_MESSAGE_BYTES, SUBSCRIPTION_WINDOW_BYTES, ServerFrame,
@@ -200,7 +200,8 @@ struct Link {
 }
 
 struct Outgoing {
-    message: Message,
+    /// One message of the connection, or all parts of a long one.
+    messages: Vec<Message>,
     written: Option<oneshot::Sender<std::result::Result<(), String>>>,
 }
 
@@ -388,7 +389,7 @@ impl Subscription {
         self.link
             .outbound
             .send(Outgoing {
-                message: Message::Text(frame.to_json().into()),
+                messages: text_messages(frame.to_json()),
                 written: Some(written),
             })
             .map_err(|_| anyhow!("the connection to the Vanora Core is closed"))?;
@@ -401,7 +402,7 @@ impl Subscription {
     /// Queue a frame nobody waits for.
     fn post(&self, frame: ClientFrame<'_>) {
         let _ = self.link.outbound.send(Outgoing {
-            message: Message::Text(frame.to_json().into()),
+            messages: text_messages(frame.to_json()),
             written: None,
         });
     }
@@ -549,14 +550,25 @@ async fn run(
                 }
                 () = sleep_until(last + PING_AFTER), if !pinged => {
                     pinged = true;
-                    Outgoing { message: Message::Ping(Default::default()), written: None }
+                    Outgoing {
+                        messages: vec![Message::Ping(Default::default())],
+                        written: None,
+                    }
                 }
             };
-            let result = match timeout(WEBSOCKET_WRITE_TIMEOUT, sink.send(outgoing.message)).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err("timed out writing to it".to_owned()),
-            };
+            let mut result = Ok(());
+            for message in outgoing.messages {
+                // The limit is for each part of a long record, so a slow
+                // connection may take longer while it makes progress.
+                result = match timeout(WEBSOCKET_WRITE_TIMEOUT, sink.send(message)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(_) => Err("timed out writing to it".to_owned()),
+                };
+                if result.is_err() {
+                    break;
+                }
+            }
             if let Some(written) = outgoing.written {
                 let _ = written.send(result.clone());
             }

@@ -847,6 +847,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                 let Some(command) = command else {
                     return ActorExit::Closed;
                 };
+                let started = Instant::now();
                 match command {
                     ActorCommand::Close { response } => {
                         if !updates.is_closed()
@@ -873,7 +874,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                             let _ = response.send(Err(error));
                             continue;
                         }
-                        match write_before_idle_deadline(idle_deadline, writer.send_record(record)).await {
+                        match writer.send_record(record).await {
                             Ok(()) => {
                                 let _ = response.send(Ok(()));
                             }
@@ -896,8 +897,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                             let _ = response.send(Err(error));
                             continue;
                         }
-                        let write = writer.send_envelope(envelope);
-                        match write_before_idle_deadline(idle_deadline, write).await {
+                        match writer.send_envelope(envelope).await {
                             Ok(()) => {
                                 let _ = response.send(Ok(()));
                             }
@@ -909,6 +909,12 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                         }
                     }
                 }
+                // Nothing was read during the write, which may take long over
+                // a slow connection, so that time is no silence of the Core.
+                let written = started.elapsed();
+                last_received += written;
+                let next_probe = idle_timer.deadline() + written;
+                idle_timer.as_mut().reset(next_probe);
             }
             frame = reader.receive_frame() => {
                 let frame = match frame {

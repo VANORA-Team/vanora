@@ -12,11 +12,13 @@
 //! [libdatachannel]: https://github.com/paullouisageneau/libdatachannel
 
 use std::{
+    collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
 };
 
 use tokio::sync::{Notify, mpsc};
@@ -39,14 +41,14 @@ unsafe extern "C" {
         bind_address: *const c_char,
         max_message_size: c_int,
     ) -> c_int;
-    fn rtcSetUserPointer(id: c_int, pointer: *mut c_void);
     fn rtcDeletePeerConnection(peer: c_int) -> c_int;
     fn rtcSetStateChangeCallback(peer: c_int, callback: StateCallback) -> c_int;
     fn rtcSetGatheringStateChangeCallback(peer: c_int, callback: StateCallback) -> c_int;
-    fn rtcSetDataChannelCallback(peer: c_int, callback: StateCallback) -> c_int;
+    fn rtcSetDataChannelCallback(peer: c_int, callback: Option<StateCallback>) -> c_int;
     fn rtcSetRemoteDescription(peer: c_int, sdp: *const c_char, kind: *const c_char) -> c_int;
     fn rtcGetLocalDescription(peer: c_int, buffer: *mut c_char, size: c_int) -> c_int;
     fn rtcCreateDataChannel(peer: c_int, label: *const c_char) -> c_int;
+    fn rtcClose(channel: c_int) -> c_int;
     fn rtcDeleteDataChannel(channel: c_int) -> c_int;
     fn rtcGetDataChannelLabel(channel: c_int, buffer: *mut c_char, size: c_int) -> c_int;
     fn rtcSetOpenCallback(channel: c_int, callback: ChannelCallback) -> c_int;
@@ -81,6 +83,40 @@ fn check(code: c_int) -> Result<c_int> {
         Err(Error::Refused(code))
     } else {
         Ok(code)
+    }
+}
+
+/// What the callbacks of live connections or channels reach, by their ID.
+///
+/// A callback gets no pointer, because deleting a connection does not always
+/// wait for the callbacks that still run: when a path ends, the library reports
+/// that outside the locks that deleting takes. A late callback finds nothing
+/// here. The library never uses an ID twice.
+struct Registry<T>(Mutex<BTreeMap<c_int, T>>);
+
+static PEERS: Registry<mpsc::UnboundedSender<Event>> = Registry::new();
+static CHANNELS: Registry<Arc<Wake>> = Registry::new();
+
+impl<T: Clone> Registry<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+
+    fn live(&self) -> MutexGuard<'_, BTreeMap<c_int, T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn insert(&self, id: c_int, target: T) {
+        self.live().insert(id, target);
+    }
+
+    /// A copy, so that nothing happens to the target under the lock.
+    fn get(&self, id: c_int) -> Option<T> {
+        self.live().get(&id).cloned()
+    }
+
+    fn remove(&self, id: c_int) {
+        let _dropped_after_the_lock = self.live().remove(&id);
     }
 }
 
@@ -121,9 +157,6 @@ pub type Events = mpsc::UnboundedReceiver<Event>;
 #[derive(Debug)]
 pub struct PeerConnection {
     id: c_int,
-    // The callbacks' user pointer. Deleting the connection waits for running
-    // callbacks, so this has to outlive the call in `drop`.
-    _events: Box<mpsc::UnboundedSender<Event>>,
 }
 
 impl PeerConnection {
@@ -139,18 +172,14 @@ impl PeerConnection {
         let id = check(unsafe {
             vanora_rtc_create(pointer(&stun), pointer(&bind), MAX_MESSAGE as c_int)
         })?;
+        let peer = Self { id };
         let (sender, events) = mpsc::unbounded_channel();
-        let peer = Self {
-            id,
-            _events: Box::new(sender),
-        };
-        // SAFETY: the box keeps its address when `peer` moves, and outlives
-        // every callback (see `drop`).
+        PEERS.insert(id, sender);
+        // SAFETY: the callbacks may run at any time, as they use only the ID.
         unsafe {
-            rtcSetUserPointer(id, (&raw const *peer._events).cast_mut().cast());
             check(rtcSetStateChangeCallback(id, on_state))?;
             check(rtcSetGatheringStateChangeCallback(id, on_gathering))?;
-            check(rtcSetDataChannelCallback(id, on_channel))?;
+            check(rtcSetDataChannelCallback(id, Some(on_channel)))?;
         }
         Ok((peer, events))
     }
@@ -185,22 +214,37 @@ impl PeerConnection {
 
 impl Drop for PeerConnection {
     fn drop(&mut self) {
-        // SAFETY: `id` is live until here. The call returns after the last
-        // callback did, and only then is the user pointer freed.
-        unsafe { rtcDeletePeerConnection(self.id) };
+        let id = self.id;
+        let delete = move || {
+            // SAFETY: `id` is live until here, and nothing else uses it now.
+            unsafe {
+                // The library would keep a channel that the other side opens
+                // while the connection is being deleted, as nobody takes it.
+                rtcSetDataChannelCallback(id, None);
+                rtcDeletePeerConnection(id);
+            }
+            PEERS.remove(id);
+        };
+        // Deleting waits for the thread that delivers the messages of this
+        // path. That one may wait for room in a channel which is dropped later,
+        // perhaps by this very thread.
+        let spawned = thread::Builder::new()
+            .name("rtc delete".to_owned())
+            .spawn(delete);
+        if spawned.is_err() {
+            delete();
+        }
     }
 }
 
-/// # Safety
-/// `pointer` must be the user pointer of a live peer connection.
-unsafe fn emit(pointer: *mut c_void, event: Event) {
-    // SAFETY: the caller passes what `PeerConnection::new` stored.
-    let events = unsafe { &*pointer.cast::<mpsc::UnboundedSender<Event>>() };
-    // The receiver may be gone already, while the connection is dropped.
-    let _ = events.send(event);
+fn emit(peer: c_int, event: Event) {
+    if let Some(events) = PEERS.get(peer) {
+        // The receiver may be gone already, while the connection is dropped.
+        let _ = events.send(event);
+    }
 }
 
-extern "C" fn on_state(_: c_int, state: c_int, pointer: *mut c_void) {
+extern "C" fn on_state(peer: c_int, state: c_int, _: *mut c_void) {
     // rtcState: 2 connected, 3 disconnected, 4 failed, 5 closed. libjuice
     // reports a lost path only after consent expired, so it does not come back.
     let event = match state {
@@ -208,23 +252,18 @@ extern "C" fn on_state(_: c_int, state: c_int, pointer: *mut c_void) {
         3..=5 => Event::Ended,
         _ => return,
     };
-    // SAFETY: called for a live connection only.
-    unsafe { emit(pointer, event) }
+    emit(peer, event);
 }
 
-extern "C" fn on_gathering(_: c_int, state: c_int, pointer: *mut c_void) {
+extern "C" fn on_gathering(peer: c_int, state: c_int, _: *mut c_void) {
     if state == 2 {
-        // SAFETY: called for a live connection only.
-        unsafe { emit(pointer, Event::Gathered) }
+        emit(peer, Event::Gathered);
     }
 }
 
-extern "C" fn on_channel(_: c_int, channel: c_int, pointer: *mut c_void) {
-    // The channel inherited the connection's user pointer, which `new`
-    // replaces before the first callback of the channel.
+extern "C" fn on_channel(peer: c_int, channel: c_int, _: *mut c_void) {
     if let Ok(channel) = DataChannel::new(channel) {
-        // SAFETY: called for a live connection only.
-        unsafe { emit(pointer, Event::Channel(channel)) }
+        emit(peer, Event::Channel(channel));
     }
 }
 
@@ -251,7 +290,6 @@ struct Wake {
 pub struct DataChannel {
     id: c_int,
     label: String,
-    // The callbacks' user pointer, with the same rule as in `PeerConnection`.
     wake: Arc<Wake>,
 }
 
@@ -262,9 +300,9 @@ impl DataChannel {
             label: String::new(),
             wake: Arc::default(),
         };
-        // SAFETY: `wake` outlives every callback (see `drop`).
+        CHANNELS.insert(id, Arc::clone(&channel.wake));
+        // SAFETY: the callbacks may run at any time, as they use only the ID.
         unsafe {
-            rtcSetUserPointer(id, Arc::as_ptr(&channel.wake).cast_mut().cast());
             check(rtcSetOpenCallback(id, on_writable))?;
             check(rtcSetClosedCallback(id, on_closed))?;
             check(rtcSetAvailableCallback(id, on_readable))?;
@@ -337,35 +375,42 @@ impl DataChannel {
 
 impl Drop for DataChannel {
     fn drop(&mut self) {
-        // SAFETY: `id` is live until here. The call returns after the last
-        // callback did, and only then is the user pointer released.
-        unsafe { rtcDeleteDataChannel(self.id) };
+        // One byte more than a message, for the NUL that ends a text.
+        let mut message = vec![0u8; MAX_MESSAGE + 1];
+        let mut size = message.len() as c_int;
+        // SAFETY: `id` is live until the last call, and the buffer has the
+        // size that is passed with it.
+        unsafe {
+            rtcClose(self.id);
+            // The library's queue for unread messages holds 1024. When it is
+            // full, the thread that delivers the messages of this path waits
+            // for room, and nobody would make any after this. A closed channel
+            // takes no further message, so room for that one is enough.
+            rtcReceiveMessage(self.id, message.as_mut_ptr().cast(), &mut size);
+            rtcDeleteDataChannel(self.id);
+        }
+        CHANNELS.remove(self.id);
     }
 }
 
-/// # Safety
-/// `pointer` must be the user pointer of a live data channel.
-unsafe fn wake<'a>(pointer: *mut c_void) -> &'a Wake {
-    // SAFETY: the caller passes what `DataChannel::new` stored.
-    unsafe { &*pointer.cast::<Wake>() }
+extern "C" fn on_readable(channel: c_int, _: *mut c_void) {
+    if let Some(wake) = CHANNELS.get(channel) {
+        wake.readable.notify_one();
+    }
 }
 
-extern "C" fn on_readable(_: c_int, pointer: *mut c_void) {
-    // SAFETY: called for a live channel only.
-    unsafe { wake(pointer) }.readable.notify_one();
+extern "C" fn on_writable(channel: c_int, _: *mut c_void) {
+    if let Some(wake) = CHANNELS.get(channel) {
+        wake.writable.notify_one();
+    }
 }
 
-extern "C" fn on_writable(_: c_int, pointer: *mut c_void) {
-    // SAFETY: called for a live channel only.
-    unsafe { wake(pointer) }.writable.notify_one();
-}
-
-extern "C" fn on_closed(_: c_int, pointer: *mut c_void) {
-    // SAFETY: called for a live channel only.
-    let wake = unsafe { wake(pointer) };
-    wake.closed.store(true, Ordering::Release);
-    wake.readable.notify_one();
-    wake.writable.notify_one();
+extern "C" fn on_closed(channel: c_int, _: *mut c_void) {
+    if let Some(wake) = CHANNELS.get(channel) {
+        wake.closed.store(true, Ordering::Release);
+        wake.readable.notify_one();
+        wake.writable.notify_one();
+    }
 }
 
 #[cfg(test)]
@@ -399,22 +444,48 @@ mod tests {
         peer.local_description().expect("description")
     }
 
-    #[tokio::test]
-    async fn messages_arrive_whole_and_in_order_under_flow_control() -> Result<()> {
+    async fn opened(events: &mut Events) -> DataChannel {
+        match until(events, |event| matches!(event, Event::Channel(_))).await {
+            Event::Channel(channel) => channel,
+            _ => unreachable!(),
+        }
+    }
+
+    /// One end of a path with one channel.
+    struct End {
+        peer: PeerConnection,
+        events: Events,
+        channel: DataChannel,
+    }
+
+    /// The caller, which opened the channel `label`, and the callee.
+    async fn connected(label: &str) -> Result<(End, End)> {
         let (caller, mut caller_events) = PeerConnection::new(LOOPBACK)?;
-        let outgoing = caller.open_channel("data")?;
+        let outgoing = caller.open_channel(label)?;
         let offer = gathered(&caller, &mut caller_events).await;
         let (callee, mut callee_events) = PeerConnection::new(LOOPBACK)?;
         callee.set_remote_description(Kind::Offer, &offer)?;
         let answer = gathered(&callee, &mut callee_events).await;
         caller.set_remote_description(Kind::Answer, &answer)?;
-        let Event::Channel(incoming) = until(&mut callee_events, |event| {
-            matches!(event, Event::Channel(_))
-        })
-        .await
-        else {
-            unreachable!()
-        };
+        let incoming = opened(&mut callee_events).await;
+        Ok((
+            End {
+                peer: caller,
+                events: caller_events,
+                channel: outgoing,
+            },
+            End {
+                peer: callee,
+                events: callee_events,
+                channel: incoming,
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn messages_arrive_whole_and_in_order_under_flow_control() -> Result<()> {
+        let (caller, mut callee) = connected("data").await?;
+        let (outgoing, incoming) = (caller.channel, callee.channel);
         assert_eq!(incoming.label(), "data");
 
         // Several times what either side buffers, so both have to wait.
@@ -450,8 +521,49 @@ mod tests {
         assert_eq!(incoming.recv().await?, None);
         assert!(matches!(incoming.send(b"late").await, Err(Error::Closed)));
 
-        drop(caller);
-        until(&mut callee_events, |event| matches!(event, Event::Ended)).await;
+        drop(caller.peer);
+        until(&mut callee.events, |event| matches!(event, Event::Ended)).await;
+        Ok(())
+    }
+
+    /// Send more messages than the library queues for a channel, and wait until
+    /// that many arrived at `unread`.
+    async fn overfill(channel: &DataChannel, unread: &DataChannel) -> Result<()> {
+        unsafe extern "C" {
+            fn rtcGetAvailableAmount(channel: c_int) -> c_int;
+        }
+        const QUEUED: c_int = 1024;
+        for _ in 0..2 * QUEUED {
+            channel.send(b"x").await?;
+        }
+        timeout(Duration::from_secs(10), async {
+            // SAFETY: `unread` is live. No callback reports a full queue.
+            while unsafe { rtcGetAvailableAmount(unread.id) } < QUEUED {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a full queue");
+        Ok(())
+    }
+
+    // The library delivers the messages of all channels on one thread, and that
+    // thread waits while the queue of one channel is full.
+    #[tokio::test]
+    async fn an_unread_channel_holds_up_neither_the_others_nor_the_end() -> Result<()> {
+        let (mut caller, mut callee) = connected("unread").await?;
+        let outgoing = caller.peer.open_channel("other")?;
+        let incoming = opened(&mut callee.events).await;
+        overfill(&caller.channel, &callee.channel).await?;
+        drop(callee.channel);
+        outgoing.send(b"after").await?;
+        let received = timeout(Duration::from_secs(10), incoming.recv()).await;
+        assert_eq!(received.expect("a message")?, Some(b"after".to_vec()));
+
+        overfill(&outgoing, &incoming).await?;
+        drop(callee.peer);
+        drop(incoming);
+        until(&mut caller.events, |event| matches!(event, Event::Ended)).await;
         Ok(())
     }
 }

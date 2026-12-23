@@ -45,10 +45,11 @@ use tokio_tungstenite::{
 mod coordinator;
 mod device_route;
 pub mod devices;
-use device_route::{SessionSocket, SocketAccess};
+use device_route::{DeviceTarget, SessionSocket, SocketAccess};
 pub use devices::{HostTransport, PairingInvite};
 mod durable;
 pub mod events;
+pub(crate) mod fragments;
 mod history;
 mod host_capacity;
 mod host_task;
@@ -405,7 +406,7 @@ fn http_client_builder_for(base_url: &Url) -> reqwest::ClientBuilder {
 pub struct RemotePeer {
     base_url: Url,
     bearer_token: Option<String>,
-    device: Option<Arc<devices::Device>>,
+    device: Option<Arc<DeviceTarget>>,
     http: HttpClient,
     websocket_tls: Option<Arc<ClientConfig>>,
     unix_socket: Option<Arc<PathBuf>>,
@@ -458,7 +459,7 @@ impl RemotePeer {
     fn from_target(
         base_url: Url,
         bearer_token: Option<String>,
-        device: Option<Arc<devices::Device>>,
+        device: Option<Arc<DeviceTarget>>,
     ) -> Result<Self> {
         Ok(Self {
             http: http_client_builder_for(&base_url)
@@ -2032,7 +2033,10 @@ impl RemoteSessionWriter {
     async fn send_text(&mut self, record: String, operation: &'static str) -> Result<()> {
         match &mut self.stream {
             SessionWriter::Socket(socket) => {
-                websocket_write(socket.send(Message::Text(record.into())), operation).await
+                for message in fragments::text_messages(record) {
+                    websocket_write(socket.send(message), operation).await?;
+                }
+                Ok(())
             }
             SessionWriter::Shared(subscription) => {
                 subscription.send_text(&record).await.context(operation)

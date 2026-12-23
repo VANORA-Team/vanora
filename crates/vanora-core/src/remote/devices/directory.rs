@@ -5,7 +5,10 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,6 +18,7 @@ use crate::remote::{
     LanInvitation, RemotePeer,
     lan::endpoint_address,
     lan_discovery::LanPairingLink,
+    options::preferred_lan_ip,
     relay::{self, RelayPairingCode, RelaySettings},
 };
 use crate::runtime::account_device_key;
@@ -22,10 +26,13 @@ use crate::runtime::account_device_key;
 use super::{
     DeviceInfo, authenticate, config_dir, device_info, local_identity, relay_settings, resolve,
 };
+use discovery::recently_unreachable;
 use store::{Directory, account_tag};
 
 const LAN_TIMEOUT: Duration = Duration::from_secs(2);
 const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A known Relay route that needs longer than this for one answer is replaced.
+const RELAY_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const UNAUTHENTICATED: &str = "device-discovery";
 const MAX_SAVED_ADDRESSES: usize = 4;
 
@@ -138,10 +145,67 @@ impl Device {
         Directory::update(|saved| saved.forget(self))
     }
 
-    pub(crate) async fn connect(&self, prefer_relay: bool) -> Result<RemotePeer> {
+    /// Connect to this device, over the `last` route if that still works.
+    pub(crate) async fn connect(
+        &self,
+        last: Option<DeviceRoute>,
+        prefer_relay: bool,
+    ) -> Result<DeviceRoute> {
         let controller = Controller::load()?;
         let current = controller.selected(&self.host_id)?;
-        controller.connect(&current, prefer_relay).await
+        let grounds = Grounds {
+            account: controller.tag.clone(),
+            pairing: controller.saved.token(&self.host_id).map(str::to_owned),
+            relay: relay_settings().ok(),
+            network: preferred_lan_ip(),
+        };
+        let via_relay = prefer_relay || recently_unreachable(&self.host_id);
+        if let Some(last) = last
+            && last.grounds == grounds
+            && last.client.relay.is_some() == via_relay
+            && last.answers().await
+        {
+            return Ok(last);
+        }
+        Ok(DeviceRoute {
+            client: controller.connect(&current, prefer_relay).await?,
+            grounds,
+        })
+    }
+
+    /// Look for this device on the LAN again before Relay is used.
+    pub(crate) fn retry_lan(&self) {
+        discovery::retry_lan(&self.host_id);
+    }
+}
+
+/// What a route to a device rests on. A route ends when any of it changes, as
+/// after a sign-out or in another network.
+#[derive(Clone, Eq, PartialEq)]
+struct Grounds {
+    account: Option<String>,
+    pairing: Option<String>,
+    relay: Option<RelaySettings>,
+    network: Option<IpAddr>,
+}
+
+/// A verified way to a device, with the session that was opened over it.
+#[derive(Clone)]
+pub(crate) struct DeviceRoute {
+    pub(crate) client: RemotePeer,
+    grounds: Grounds,
+}
+
+impl DeviceRoute {
+    /// Whether the device still answers over this route and accepts its
+    /// session. This is one request, a new route takes several.
+    async fn answers(&self) -> bool {
+        let limit = if self.client.relay.is_some() {
+            RELAY_CHECK_TIMEOUT
+        } else {
+            LAN_TIMEOUT
+        };
+        matches!(timeout(limit, self.client.route_access()).await, Ok(Ok(_)))
     }
 }
 

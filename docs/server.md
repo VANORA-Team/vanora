@@ -1027,8 +1027,16 @@ without a cursor, and `?piHistory=true` encodes messages, session entries and
 `get_state` in Pi's form.
 
 - **Liveness:** server and `RemoteSessionCoordinator` send WebSocket `Ping`
-  after 15 s idle and drop the socket after 30 s silence. Rust transport timeouts:
-  20 s WebSocket upgrade, 30 s idle HTTP read (applies end-to-end through Relay).
+  after 15 s idle and drop the socket after 30 s silence. Both send a record
+  above 64 KiB in WebSocket fragments with a `Ping` and a `Pong` after each, so
+  a slow connection shows progress. The server also counts the bytes of a record
+  that is still arriving. Rust transport timeouts: 20 s WebSocket upgrade, 30 s
+  for each fragment, 30 s idle HTTP read (applies end-to-end through Relay).
+- **HTTPS connections:** Core closes an HTTP/1.1 connection that waits 2 minutes
+  for its next request, and any connection that sends nothing in its first
+  2 minutes. This does not cut requests, replies or WebSockets in progress. A
+  Core that other devices can pair with keeps at most 128 connections to other
+  computers, 64 of them to one address, and refuses further ones.
 - **Event journal & resync:** retains up to 256 records and 8 MiB in memory
   (256 KiB max per record). If a cursor is evicted, an event is oversized, the
   server restarts, or a subscriber lags (which may also drop cursorless

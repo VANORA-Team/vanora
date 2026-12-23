@@ -23,6 +23,7 @@ use super::{
 mod directory;
 pub(crate) mod proof;
 
+pub(crate) use directory::DeviceRoute;
 pub use directory::{Device, discover_devices, pair_device, saved_devices};
 use proof::{Authentication, Challenge, ChallengeRequest, DeviceInfo, Session};
 

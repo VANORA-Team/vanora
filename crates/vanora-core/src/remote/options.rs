@@ -133,7 +133,8 @@ pub fn default_lan_addresses() -> Result<Vec<SocketAddr>> {
         .collect())
 }
 
-fn preferred_lan_ip() -> Option<IpAddr> {
+/// The address this computer uses on its present network.
+pub(crate) fn preferred_lan_ip() -> Option<IpAddr> {
     // A UDP connect selects the route without sending any datagram.
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;

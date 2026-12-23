@@ -5,8 +5,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    extract::Path, extract::Query, extract::State, extract::ws::Message, extract::ws::WebSocket,
-    extract::ws::WebSocketUpgrade, http::HeaderMap, http::StatusCode, http::header,
+    extract::Path, extract::Query, extract::State, http::HeaderMap, http::StatusCode, http::header,
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
@@ -14,15 +13,18 @@ use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     time::Instant,
 };
+use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 use crate::protocol::connection::SubscriptionOptions;
 use crate::protocol::{MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES};
+use crate::remote::fragments::text_messages;
 use crate::runtime::SessionId;
 use crate::server::access::AuthenticatedPrincipal;
 use crate::server::host_tasks::HostTasks;
 use crate::server::http::attach_http_session;
 use crate::server::pairing::remote::{SocketAccess, revoked};
 use crate::server::participants::resolve_connection_author;
+use crate::server::websocket::{ServerSocket, SocketUpgrade};
 use crate::server::{ServerState, SessionHttpError, authenticate};
 use crate::service::connection::{
     Attachment, ConnectionQueueMetrics, InputFlow, TaskSessions, output_queue,
@@ -56,17 +58,18 @@ pub(crate) async fn session_websocket(
     Query(options): Query<SubscriptionOptions>,
     headers: HeaderMap,
     access: Option<axum::Extension<SocketAccess>>,
-    websocket: WebSocketUpgrade,
+    websocket: SocketUpgrade,
 ) -> Result<Response, SessionHttpError> {
     let principal = authenticate_upgrade(&headers, &state)?;
     let attachment = open_attachment(&state, principal, &raw_session_id, options).await?;
     let metrics = Arc::clone(&state.ws_queues);
-    Ok(websocket
-        .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
-        .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
-        .max_write_buffer_size(MAX_WEBSOCKET_WRITE_BUFFER_BYTES)
-        .protocols([WEBSOCKET_SUBPROTOCOL])
-        .on_upgrade(move |socket| websocket_connection(socket, attachment, access, metrics)))
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+        .max_write_buffer_size(MAX_WEBSOCKET_WRITE_BUFFER_BYTES);
+    Ok(websocket.on_upgrade(config, move |socket, last_arrival| {
+        websocket_connection(socket, last_arrival, attachment, access, metrics)
+    }))
 }
 
 /// Authenticate a native client that asks for a `vanora.v4` socket. Browsers
@@ -127,13 +130,23 @@ pub(super) async fn open_attachment(
     })
 }
 
+/// Resolves once nothing arrived from the client for [`WEBSOCKET_IDLE_TIMEOUT`],
+/// and sends pings before that. `activity` has the time of the last whole
+/// frame. While a long one arrives only `last_arrival` moves on. That keeps the
+/// socket open too, and the pings go on, because a client also gives up on a
+/// Core that stays silent.
 pub(crate) async fn wait_for_websocket_idle(
     mut activity: watch::Receiver<Instant>,
+    last_arrival: watch::Receiver<Instant>,
     control: &mpsc::Sender<SocketControl>,
 ) {
     let mut last_frame = *activity.borrow_and_update();
-    let mut ping_sent = false;
+    let mut next_ping = last_frame + WEBSOCKET_PING_AFTER;
     loop {
+        let last_heard = last_frame.max(*last_arrival.borrow());
+        if last_heard.elapsed() >= WEBSOCKET_IDLE_TIMEOUT {
+            return;
+        }
         tokio::select! {
             biased;
             changed = activity.changed() => {
@@ -141,24 +154,25 @@ pub(crate) async fn wait_for_websocket_idle(
                     return;
                 }
                 last_frame = *activity.borrow_and_update();
-                ping_sent = false;
+                next_ping = last_frame + WEBSOCKET_PING_AFTER;
             }
-            () = tokio::time::sleep_until(last_frame + WEBSOCKET_IDLE_TIMEOUT) => return,
+            () = tokio::time::sleep_until(last_heard + WEBSOCKET_IDLE_TIMEOUT) => {}
             sent = async {
-                tokio::time::sleep_until(last_frame + WEBSOCKET_PING_AFTER).await;
+                tokio::time::sleep_until(next_ping).await;
                 control.send(SocketControl::Ping).await
-            }, if !ping_sent => {
+            } => {
                 if sent.is_err() {
                     return;
                 }
-                ping_sent = true;
+                next_ping = Instant::now() + WEBSOCKET_PING_AFTER;
             }
         }
     }
 }
 
 async fn websocket_connection(
-    socket: WebSocket,
+    socket: ServerSocket,
+    last_arrival: watch::Receiver<Instant>,
     attachment: Attachment,
     access: Option<axum::Extension<SocketAccess>>,
     metrics: Arc<ConnectionQueueMetrics>,
@@ -170,6 +184,9 @@ async fn websocket_connection(
     let (control, mut controls) = mpsc::channel(SOCKET_CONTROL_CAPACITY);
     let (close, mut closing) = oneshot::channel::<()>();
     let mut writer = tokio::spawn(async move {
+        // What is left of the record on its way. A long one has many parts, and
+        // pings, pongs and a close pass between them.
+        let mut parts = Vec::new().into_iter();
         loop {
             let message = tokio::select! {
                 biased;
@@ -188,8 +205,13 @@ async fn websocket_connection(
                     }
                     None => return,
                 },
-                record = output.next() => match record {
-                    Some(record) => Message::Text(record.into()),
+                part = async {
+                    if parts.as_slice().is_empty() {
+                        parts = text_messages(output.next().await?).into_iter();
+                    }
+                    parts.next()
+                } => match part {
+                    Some(part) => part,
                     None => return,
                 },
             };
@@ -224,7 +246,7 @@ async fn websocket_connection(
                         }
                         InputFlow::Continue
                     }
-                    Message::Pong(_) => InputFlow::Continue,
+                    Message::Pong(_) | Message::Frame(_) => InputFlow::Continue,
                     Message::Close(_) => return false,
                 };
             match flow {
@@ -240,7 +262,7 @@ async fn websocket_connection(
         _ = guard.ended() => true,
         revoked = read_socket => revoked,
         // This deadline also cancels reads stalled on an output or command queue.
-        () = wait_for_websocket_idle(frame_activity, &control) => false,
+        () = wait_for_websocket_idle(frame_activity, last_arrival, &control) => false,
     };
 
     drop(guard);

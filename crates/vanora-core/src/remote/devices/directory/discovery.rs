@@ -2,9 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
-    sync::Mutex,
-    time::{Duration, Instant},
+    net::{IpAddr, SocketAddr},
+    sync::{Mutex, MutexGuard},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result};
@@ -15,24 +15,58 @@ use tokio::time::timeout;
 use super::{Controller, Device, Directory, RemotePeer, active_tag, relay_settings, resolve};
 use crate::{
     protocol::lan::is_direct_ip,
-    remote::relay::{RelayPeers, RelaySettings},
+    remote::{
+        options::preferred_lan_ip,
+        relay::{RelayPeers, RelaySettings},
+    },
 };
 
 const SERVICE: &str = "_vanora._tcp.local.";
 const BROWSE_TIME: Duration = Duration::from_millis(1200);
 const MAX_ADDRESSES: usize = 64;
 const CONCURRENCY: usize = 8;
+/// Requests that start together do not all browse for the same device.
+const BROWSE_PAUSE: Duration = Duration::from_secs(5);
+/// How long a device that only Relay reaches is not looked for on the LAN
+/// again, unless this computer changes to another network.
+const LAN_RETRY: Duration = Duration::from_secs(300);
 
-fn recently_unreachable(host_id: &str) -> bool {
-    static PROBES: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
-    let mut probes = PROBES.lock().unwrap_or_else(|error| error.into_inner());
-    probes.retain(|_, started| started.elapsed() < Duration::from_secs(5));
-    if probes.contains_key(host_id) {
-        return true;
-    }
-    probes.insert(host_id.to_owned(), Instant::now());
-    false
+/// Until when a device counts as unreachable on the LAN, and the address of
+/// this computer on that network. The wall clock goes on during sleep.
+type Unreachable = BTreeMap<String, (SystemTime, Option<IpAddr>)>;
+
+fn unreachable() -> MutexGuard<'static, Unreachable> {
+    static DEVICES: Mutex<Unreachable> = Mutex::new(BTreeMap::new());
+    DEVICES.lock().unwrap_or_else(|error| error.into_inner())
 }
+
+fn mark_unreachable(host_id: &str, time: Duration) {
+    let mark = (SystemTime::now() + time, preferred_lan_ip());
+    unreachable().insert(host_id.to_owned(), mark);
+}
+
+pub(super) fn retry_lan(host_id: &str) {
+    unreachable().remove(host_id);
+}
+
+pub(super) fn recently_unreachable(host_id: &str) -> bool {
+    let mut devices = unreachable();
+    // A mark further ahead than any that is set comes from a changed clock.
+    devices.retain(|_, (until, _)| {
+        until
+            .duration_since(SystemTime::now())
+            .is_ok_and(|left| left <= LAN_RETRY)
+    });
+    devices
+        .get(host_id)
+        .is_some_and(|(_, network)| *network == preferred_lan_ip())
+}
+
+/// The LAN was not searched, because another request does that now or did it a
+/// moment ago.
+#[derive(Debug, thiserror::Error)]
+#[error("no recent LAN response from {0}")]
+struct AlreadySearched(String);
 
 struct Browser(ServiceDaemon);
 
@@ -143,6 +177,7 @@ impl Controller {
         let settings = relay_settings().ok();
         let (mut online, peers) =
             tokio::join!(self.discover_lan(&known), self.peers(settings.as_ref()));
+        unreachable().retain(|id, _| !online.contains_key(id));
         if let Some(settings) = settings.as_ref()
             && relay_settings()
                 .as_ref()
@@ -187,6 +222,12 @@ impl Controller {
         })
     }
 
+    fn relay_can_route(&self, device: &Device) -> bool {
+        relay_settings().is_ok_and(|settings| {
+            device.can_route(&settings, self.saved.token(&device.host_id).is_some())
+        })
+    }
+
     async fn connect_lan(&self, device: &Device) -> Result<Connected> {
         let cached = stream::iter(device.addresses.clone())
             .map(|address| self.lan(&device.host_id, address))
@@ -196,11 +237,11 @@ impl Controller {
         if let Some(connected) = cached.next().await {
             return Ok(connected);
         }
-        if relay_settings().is_ok_and(|settings| {
-            device.can_route(&settings, self.saved.token(&device.host_id).is_some())
-        }) && recently_unreachable(&device.host_id)
-        {
-            anyhow::bail!("no recent LAN response from {}", device.name);
+        if self.relay_can_route(device) {
+            if recently_unreachable(&device.host_id) {
+                return Err(AlreadySearched(device.name.clone()).into());
+            }
+            mark_unreachable(&device.host_id, BROWSE_PAUSE);
         }
         let addresses = browse(|id| id == device.host_id)
             .await
@@ -244,8 +285,14 @@ impl Controller {
     }
 
     pub(super) async fn connect(&self, device: &Device, prefer_relay: bool) -> Result<RemotePeer> {
+        let id = &device.host_id;
+        // Away from its LAN every address of the device would have to time out
+        // before Relay gets its turn.
+        let away = recently_unreachable(id) && self.relay_can_route(device);
+        let relay_first = prefer_relay || away;
+        let mut not_on_lan = false;
         let mut failure = None;
-        for via_relay in [prefer_relay, !prefer_relay] {
+        for via_relay in [relay_first, !relay_first] {
             if via_relay && device.relay_url.is_none() && device.account_tag.is_none() {
                 continue;
             }
@@ -254,6 +301,14 @@ impl Controller {
             } else {
                 self.connect_lan(device).await
             };
+            match &result {
+                Ok(_) if !via_relay => retry_lan(id),
+                Ok(_) if not_on_lan => mark_unreachable(id, LAN_RETRY),
+                Ok(_) => {}
+                // Without Relay only the LAN is left, so look there again.
+                Err(_) if via_relay => retry_lan(id),
+                Err(error) => not_on_lan = !error.is::<AlreadySearched>(),
+            }
             match result {
                 Ok((mut current, client)) => {
                     current.retain_addresses(device);

@@ -134,6 +134,8 @@ Missing peers go offline. Explicitly disabled IDs lose account discovery
 records while independent manual grants remain. Prefer a verified direct
 path. Fall back to an enabled matching Relay route. Reopen the original
 session with its cursor. Retry only safe reads and connection establishment.
+When a device answers through Relay but not on the LAN, the TUI tries Relay
+first for the next 5 minutes, or until its computer changes networks.
 
 `POST /v2/remote/disable` with an owner, account or paired Core bearer
 returns 204. This closes the LAN listeners and stops remote access and
@@ -195,7 +197,8 @@ controller. Core uses [libdatachannel](https://github.com/paullouisageneau/libda
    TCP half-close, and the channel closes once both directions finished. A
    channel that closes earlier means the connection was reset. Channels beyond
    the limit wait for a free place, and the Core closes them once another 32
-   already wait.
+   already wait. It also closes a waiting channel that sends more than 16
+   messages. The TLS greeting takes one or two.
 6. Authenticate again inside the path and reopen the session with its last
    cursor. Close the old route after the new stream is ready.
 
@@ -363,4 +366,6 @@ and FCM never see them.
 3. Send `sealed = base64url(nonce || ciphertext || tag)` without padding.
 
 Core keeps up to 32 unacknowledged reports for up to 10 minutes. It sends
-them again after a reconnect until Relay accepts them.
+them again after a reconnect, and 2 seconds after Relay refused one as
+`rate_limited`, until Relay accepts them. A report that Relay refuses for
+another reason is dropped.

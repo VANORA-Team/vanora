@@ -30,6 +30,7 @@ mod session_requests;
 mod session_search;
 mod settings;
 mod subagents;
+mod websocket;
 mod workspace;
 
 pub use crate::service::{
@@ -140,8 +141,9 @@ mod tests {
         let started = tokio::time::Instant::now();
         let (received, activity) = watch::channel(started);
         let (outbound, mut messages) = mpsc::channel(1);
-        let watchdog =
-            tokio::spawn(async move { wait_for_websocket_idle(activity, &outbound).await });
+        let watchdog = tokio::spawn(async move {
+            wait_for_websocket_idle(activity.clone(), activity, &outbound).await
+        });
         let ping_timeout = WEBSOCKET_PING_AFTER + Duration::from_secs(1);
 
         let first = tokio::time::timeout(ping_timeout, messages.recv())
@@ -173,6 +175,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_websocket_stays_open_while_a_long_record_arrives() {
+        let started = tokio::time::Instant::now();
+        let (_received, activity) = watch::channel(started);
+        let (arrived, last_arrival) = watch::channel(started);
+        let (outbound, mut messages) = mpsc::channel(1);
+        let watchdog = tokio::spawn(async move {
+            wait_for_websocket_idle(activity, last_arrival, &outbound).await
+        });
+        // The client gives up on a silent Core too, so the probes go on.
+        for _ in 0..4 {
+            assert!(matches!(messages.recv().await, Some(SocketControl::Ping)));
+            arrived.send_replace(tokio::time::Instant::now());
+        }
+        let last = tokio::time::Instant::now();
+        assert!(last - started > WEBSOCKET_IDLE_TIMEOUT);
+        watchdog.await.expect("watchdog task");
+        assert!(last.elapsed() >= WEBSOCKET_IDLE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn websocket_idle_deadline_does_not_wait_for_outbound_capacity() {
         let started = tokio::time::Instant::now();
         let (_received, activity) = watch::channel(started);
@@ -181,7 +203,7 @@ mod tests {
 
         tokio::time::timeout(
             WEBSOCKET_IDLE_TIMEOUT + Duration::from_secs(1),
-            wait_for_websocket_idle(activity, &outbound),
+            wait_for_websocket_idle(activity.clone(), activity, &outbound),
         )
         .await
         .expect("idle close with a full writer queue");

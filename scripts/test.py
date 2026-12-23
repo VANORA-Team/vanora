@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 ALL_PACKAGES = (
     "vanora-plugin-sdk",
+    "vanora-datachannel",
     "vanora-core",
     "vanora-tui",
     "vanora",
@@ -24,6 +25,7 @@ ALL_PACKAGES = (
 # Direct package ownership by workspace or submodule directory prefix.
 PATH_TO_DIRECT_PACKAGE = (
     ("crates/vanora-plugin-sdk/", "vanora-plugin-sdk"),
+    ("crates/vanora-datachannel/", "vanora-datachannel"),
     ("crates/vanora-sandbox/", "vanora-core"),
     ("crates/tenon/", "vanora-core"),
     ("crates/teahouse/", "vanora-tui"),
@@ -35,6 +37,7 @@ PATH_TO_DIRECT_PACKAGE = (
 # Reverse workspace dependency closure for each package.
 REVERSE_DEPENDENTS = {
     "vanora-plugin-sdk": ("vanora-plugin-sdk", "vanora-core", "vanora-tui", "vanora"),
+    "vanora-datachannel": ("vanora-datachannel", "vanora-core", "vanora-tui", "vanora"),
     "vanora-core": ("vanora-core", "vanora-tui", "vanora"),
     "vanora-tui": ("vanora-tui", "vanora"),
     "vanora": ("vanora",),
@@ -101,7 +104,8 @@ def resolve_packages(paths: list[str], *, transitive: bool) -> list[str]:
         if path in ROOT_BUILD_EXACT or any(path.startswith(prefix) for prefix in ROOT_BUILD_PREFIXES):
             return list(ALL_PACKAGES)
         for prefix, pkg in PATH_TO_DIRECT_PACKAGE:
-            if path.startswith(prefix):
+            # Git reports a changed submodule as its directory without a slash.
+            if f"{path}/".startswith(prefix):
                 if transitive:
                     selected.update(REVERSE_DEPENDENTS[pkg])
                 else:

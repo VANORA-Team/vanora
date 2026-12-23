@@ -17,7 +17,6 @@ use std::{
 
 use axum::{
     extract::State,
-    extract::ws::{Message, WebSocket, WebSocketUpgrade},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -27,19 +26,22 @@ use tokio::{
     task::{AbortHandle, JoinSet},
     time::{Instant, MissedTickBehavior, interval_at},
 };
+use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 use crate::protocol::connection::{
     ClientFrame, MAX_CONNECTION_MESSAGE_BYTES, SUBSCRIPTION_WINDOW_BYTES, ServerFrame,
     SubscriptionError, SubscriptionOptions,
 };
+use crate::remote::fragments::text_messages;
 use crate::server::access::{AuthenticatedPrincipal, host_access_active};
 use crate::server::http::SESSION_ERROR_CODE_HEADER;
 use crate::server::pairing::remote::{SocketAccess, revoked};
 use crate::server::remote::{
-    CLOSE_GRACE, SOCKET_CONTROL_CAPACITY, SocketControl, WEBSOCKET_SUBPROTOCOL,
-    authenticate_upgrade, open_attachment, wait_for_websocket_idle,
+    CLOSE_GRACE, SOCKET_CONTROL_CAPACITY, SocketControl, authenticate_upgrade, open_attachment,
+    wait_for_websocket_idle,
 };
 use crate::server::sync::mutex_lock;
+use crate::server::websocket::{ServerSocket, SocketUpgrade};
 use crate::server::{ServerState, SessionHttpError};
 use crate::service::connection::{
     ConnectionEnd, ConnectionOutbound, ConnectionOutput, INBOUND_CAPACITY, InputFlow, NextOutput,
@@ -59,15 +61,16 @@ pub(crate) async fn connection_websocket(
     State(state): State<ServerState>,
     headers: HeaderMap,
     access: Option<axum::Extension<SocketAccess>>,
-    websocket: WebSocketUpgrade,
+    websocket: SocketUpgrade,
 ) -> Result<Response, StatusCode> {
     let principal = authenticate_upgrade(&headers, &state)?;
-    Ok(websocket
-        .max_message_size(MAX_CONNECTION_MESSAGE_BYTES)
-        .max_frame_size(MAX_CONNECTION_MESSAGE_BYTES)
-        .max_write_buffer_size(MAX_WRITE_BUFFER_BYTES)
-        .protocols([WEBSOCKET_SUBPROTOCOL])
-        .on_upgrade(move |socket| connection(socket, state, principal, access)))
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_CONNECTION_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_CONNECTION_MESSAGE_BYTES))
+        .max_write_buffer_size(MAX_WRITE_BUFFER_BYTES);
+    Ok(websocket.on_upgrade(config, move |socket, last_arrival| {
+        connection(socket, last_arrival, state, principal, access)
+    }))
 }
 
 /// One session attached to the connection.
@@ -227,7 +230,8 @@ impl Multiplexer {
 }
 
 async fn connection(
-    socket: WebSocket,
+    socket: ServerSocket,
+    last_arrival: watch::Receiver<Instant>,
     state: ServerState,
     principal: Arc<AuthenticatedPrincipal>,
     access: Option<axum::Extension<SocketAccess>>,
@@ -272,7 +276,7 @@ async fn connection(
                         return;
                     }
                 }
-                Message::Pong(_) => {}
+                Message::Pong(_) | Message::Frame(_) => {}
                 Message::Close(_) => return,
             }
             if mux.is_backlogged() {
@@ -287,7 +291,7 @@ async fn connection(
         () = state.sessions.supervisor.stopped() => true,
         () = read_socket => false,
         // This deadline also cancels reads stalled behind the socket writer.
-        () = wait_for_websocket_idle(frame_activity, &control) => false,
+        () = wait_for_websocket_idle(frame_activity, last_arrival, &control) => false,
     };
 
     drop(tasks);
@@ -517,7 +521,7 @@ async fn rejection(error: SessionHttpError) -> SubscriptionError {
 
 struct Writer {
     mux: Arc<Multiplexer>,
-    sender: SplitSink<WebSocket, Message>,
+    sender: SplitSink<ServerSocket, Message>,
     controls: mpsc::Receiver<SocketControl>,
     closing: oneshot::Receiver<()>,
 }
@@ -548,7 +552,7 @@ impl Writer {
                 let (notices, open) = self.mux.take_notices(&subscription);
                 self.send_all(notices).await?;
                 if open {
-                    self.send(Message::Text(record.into())).await?;
+                    self.send_text(record).await?;
                 }
             }
             let notices = std::mem::take(&mut mutex_lock(&self.mux.routes).notices);
@@ -569,7 +573,16 @@ impl Writer {
 
     async fn send_all(&mut self, frames: VecDeque<String>) -> Result<(), SocketClosed> {
         for frame in frames {
-            self.send(Message::Text(frame.into())).await?;
+            self.send_text(frame).await?;
+        }
+        Ok(())
+    }
+
+    /// Send one frame of the protocol. Pings, pongs and a close pass between
+    /// the parts of a long one.
+    async fn send_text(&mut self, frame: String) -> Result<(), SocketClosed> {
+        for message in text_messages(frame) {
+            self.send(message).await?;
         }
         Ok(())
     }

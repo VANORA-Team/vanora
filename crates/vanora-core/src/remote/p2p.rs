@@ -4,8 +4,8 @@
 //! their own; nothing here is shared with them.
 
 use std::{
-    collections::VecDeque,
     net::SocketAddr,
+    pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::timeout,
 };
@@ -23,6 +24,9 @@ use vanora_datachannel::{Config, DataChannel, Event, Events, Kind, MAX_MESSAGE, 
 use crate::protocol::remote::{P2P_CONTROL_CHANNEL, P2P_READY};
 
 pub(crate) const MAX_STREAMS: usize = 32;
+/// Messages a stream may send while it waits for a place. A client sends its
+/// TLS greeting, which takes one or two, and then waits for the Core's.
+const MAX_EARLY_MESSAGES: usize = 16;
 /// Larger than an offer with the most candidates ICE gathers.
 const MAX_SDP: usize = 64 * 1024;
 /// How long to wait for the STUN server's answer, after which the candidates
@@ -242,11 +246,36 @@ impl Connection {
     }
 }
 
-/// Carry one TCP connection over one channel until both directions finished.
-/// An empty message ends its direction only, like a TCP half-close. The bytes
-/// are still protected by the inner certificate-pinned Core TLS session,
-/// exactly as with the remote Relay.
-async fn bridge(tcp: TcpStream, channel: DataChannel) -> Result<()> {
+/// Wait for one of the `places` and return it with the messages that `channel`
+/// received meanwhile. All messages of a path arrive on one thread, which would
+/// stop for every stream once the queue of an unread one is full.
+async fn wait_for_place(
+    channel: &DataChannel,
+    places: Arc<Semaphore>,
+) -> Result<(OwnedSemaphorePermit, Vec<Vec<u8>>)> {
+    let mut early = Vec::new();
+    let mut place = pin!(places.acquire_owned());
+    loop {
+        tokio::select! {
+            biased;
+            place = &mut place => return Ok((place?, early)),
+            message = channel.recv() => {
+                ensure!(
+                    early.len() < MAX_EARLY_MESSAGES,
+                    "the stream did not wait for its place"
+                );
+                early.push(message?.context("the stream closed before it had a place")?);
+            }
+        }
+    }
+}
+
+/// Carry one TCP connection over one channel until both directions finished,
+/// beginning with the messages that were already received. An empty message
+/// ends its direction only, like a TCP half-close. The bytes are still
+/// protected by the inner certificate-pinned Core TLS session, exactly as with
+/// the remote Relay.
+async fn bridge(tcp: TcpStream, channel: DataChannel, early: Vec<Vec<u8>>) -> Result<()> {
     tcp.set_nodelay(true)?;
     let (mut reader, mut writer) = tcp.into_split();
     tokio::try_join!(
@@ -261,11 +290,15 @@ async fn bridge(tcp: TcpStream, channel: DataChannel) -> Result<()> {
             }
         },
         async {
+            let mut early = early.into_iter();
             loop {
-                let message = channel
-                    .recv()
-                    .await?
-                    .context("the stream closed before its end")?;
+                let message = match early.next() {
+                    Some(message) => message,
+                    None => channel
+                        .recv()
+                        .await?
+                        .context("the stream closed before its end")?,
+                };
                 if message.is_empty() {
                     writer.shutdown().await?;
                     return Ok::<_, anyhow::Error>(());
@@ -284,29 +317,22 @@ pub(crate) async fn serve<G: Send + 'static>(
     target: SocketAddr,
     register: fn(&TcpStream) -> Result<G>,
 ) {
+    let places = Arc::new(Semaphore::new(MAX_STREAMS));
     let mut streams = JoinSet::new();
-    // A controller opens its next stream as soon as it sees one finish, which
-    // can be just before this side does.
-    let mut waiting = VecDeque::new();
-    loop {
-        tokio::select! {
-            _ = streams.join_next(), if !streams.is_empty() => {}
-            channel = connection.accept_stream() => {
-                let Some(channel) = channel else { return };
-                if waiting.len() < MAX_STREAMS {
-                    waiting.push_back(channel);
-                }
-            }
+    while let Some(channel) = connection.accept_stream().await {
+        while streams.try_join_next().is_some() {}
+        // A controller opens its next stream as soon as it sees one finish,
+        // which can be just before this side does. So as many again may wait.
+        if streams.len() >= 2 * MAX_STREAMS {
+            continue;
         }
-        while streams.len() < MAX_STREAMS
-            && let Some(channel) = waiting.pop_front()
-        {
-            streams.spawn(async move {
-                let tcp = timeout(Duration::from_secs(5), TcpStream::connect(target)).await??;
-                let _registration = register(&tcp)?;
-                bridge(tcp, channel).await
-            });
-        }
+        let places = Arc::clone(&places);
+        streams.spawn(async move {
+            let (_place, early) = wait_for_place(&channel, places).await?;
+            let tcp = timeout(Duration::from_secs(5), TcpStream::connect(target)).await??;
+            let _registration = register(&tcp)?;
+            bridge(tcp, channel, early).await
+        });
     }
 }
 
@@ -419,7 +445,7 @@ pub(crate) mod controller {
                     let (tcp, _) = incoming?;
                     let channel = connection._peer.open_channel(&format!("s-{opened}"))?;
                     opened += 1;
-                    streams.spawn(bridge(tcp, channel));
+                    streams.spawn(bridge(tcp, channel, Vec::new()));
                 }
             }
         }
@@ -481,6 +507,52 @@ mod tests {
         // Revoked: the controller notices without waiting for a timeout.
         server_task.abort();
         timeout(Duration::from_secs(5), client_task).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_waiting_stream_keeps_its_first_message_and_cannot_stop_the_others() -> Result<()> {
+        let phone = Offered::new(None).await?;
+        let mut pc = Prepared::answer(phone.description(), None)?;
+        let answer = pc.description().await?;
+        let (server, client) = tokio::try_join!(pc.accept(), phone.connect(&answer))?;
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let server_task = tokio::spawn(serve(server, target.local_addr()?, |_| Ok(())));
+        timeout(Duration::from_secs(20), async {
+            let mut running = Vec::new();
+            for number in 0..MAX_STREAMS as u8 {
+                let channel = client._peer.open_channel("running")?;
+                channel.send(&[number]).await?;
+                let (mut stream, _) = target.accept().await?;
+                assert_eq!(stream.read_u8().await?, number);
+                running.push((channel, stream));
+            }
+            let patient = client._peer.open_channel("patient")?;
+            patient.send(b"hello").await?;
+
+            // More than the queue of an unread channel holds.
+            let hasty = client._peer.open_channel("hasty")?;
+            for _ in 0..2048 {
+                if hasty.send(b"x").await.is_err() {
+                    break;
+                }
+            }
+            assert_eq!(hasty.recv().await?, None);
+            let (channel, mut stream) = running.pop().context("a running stream")?;
+            channel.send(b"more").await?;
+            let mut received = [0; 4];
+            stream.read_exact(&mut received).await?;
+            assert_eq!(&received, b"more");
+
+            drop((channel, stream));
+            let (mut stream, _) = target.accept().await?;
+            let mut received = [0; 5];
+            stream.read_exact(&mut received).await?;
+            assert_eq!(&received, b"hello");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        server_task.abort();
         Ok(())
     }
 

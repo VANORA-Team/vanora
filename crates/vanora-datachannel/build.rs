@@ -93,6 +93,9 @@ fn main() {
         .define("USE_NETTLE", "0")
         .compile("vanora_juice");
 
+    // Without INET and INET6 it takes packets from libdatachannel only. With
+    // them it would also open raw SCTP sockets on every network interface of a
+    // process that runs as root.
     let mut usrsctp = build();
     usrsctp
         .files(sources(&sctp, "c"))
@@ -101,9 +104,7 @@ fn main() {
         .include(&sctp)
         .define("__Userspace__", None)
         .define("SCTP_SIMPLE_ALLOCATOR", None)
-        .define("SCTP_PROCESS_LEVEL_LOCKS", None)
-        .define("INET", None)
-        .define("INET6", None);
+        .define("SCTP_PROCESS_LEVEL_LOCKS", None);
     // What its CMake file detects by compiling probes.
     let detected: &[&str] = match os.as_str() {
         "linux" | "android" => &[

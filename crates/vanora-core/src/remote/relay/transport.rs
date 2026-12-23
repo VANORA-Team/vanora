@@ -365,11 +365,22 @@ pub(super) async fn pairing_listener(
         .connect(Role::PairingPeer(invite_key), host_id, "")
         .await?;
     let task = tokio::spawn(async move {
-        if let Ok(Ok((stream, _))) = timeout(CONNECT_TIMEOUT, listener.accept()).await {
+        if let Ok(stream) = timeout(CONNECT_TIMEOUT, accept(&listener)).await {
             let _ = bridge(stream, remote).await;
         }
     });
     Ok((address, Task(task.abort_handle())))
+}
+
+/// The next connection to `listener`. An accept can fail while the process has
+/// no free file descriptor, which passes, so the listener goes on after it.
+async fn accept(listener: &TcpListener) -> TcpStream {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return stream,
+            Err(_) => sleep(Duration::from_millis(100)).await,
+        }
+    }
 }
 
 pub(super) fn peer_listener(
@@ -395,8 +406,7 @@ pub(super) fn peer_listener(
         loop {
             tokio::select! {
                 _ = tunnels.join_next(), if !tunnels.is_empty() => {}
-                incoming = listener.accept(), if tunnels.len() < MAX_CONNECTIONS => {
-                    let Ok((local, _)) = incoming else { break };
+                local = accept(&listener), if tunnels.len() < MAX_CONNECTIONS => {
                     let endpoint = Arc::clone(&endpoint);
                     let host_id = host_id.clone();
                     tunnels.spawn(async move {
@@ -740,6 +750,8 @@ enum Control {
     TaskRejected {
         #[serde(default)]
         id: Option<String>,
+        #[serde(default)]
+        code: String,
     },
     /// Sent on a standby socket, never on Control, once it serves a client.
     Bound {
@@ -1040,8 +1052,15 @@ async fn serve_control(
                     }
                     continue;
                 }
-                // A refused report would be refused again, so it is dropped too.
-                Ok(Control::TaskAccepted { id } | Control::TaskRejected { id: Some(id) }) => {
+                Ok(Control::TaskRejected { id: Some(id), code }) if code == "rate_limited" => {
+                    if let Some(reports) = reports {
+                        reports.postponed(&id);
+                    }
+                    continue;
+                }
+                // Any other refusal would come again, so that report is
+                // dropped too.
+                Ok(Control::TaskAccepted { id } | Control::TaskRejected { id: Some(id), .. }) => {
                     if let Some(reports) = reports {
                         reports.settled(&id);
                     }
@@ -1327,9 +1346,10 @@ mod tests {
         Ok((host, task))
     }
 
-    // A report stays queued until Relay answers. One sent just before the
+    // A report stays queued until Relay accepts it. One sent just before the
     // connection dropped goes out again on the next one, sealed for the
-    // account's devices, and an accepted report is not sent again.
+    // account's devices, and so does one that the rate limit refused, on the
+    // same connection. An accepted report is not sent again.
     #[tokio::test]
     async fn account_control_resends_task_reports_until_relay_accepts_them() -> Result<()> {
         use crate::remote::relay::{InputRequestKind, InputRequestReport, TaskCompletionReport};
@@ -1370,22 +1390,32 @@ mod tests {
                             let connection = connections.fetch_add(1, Ordering::SeqCst);
                             let sync = r#"{"type":"sync","connectionIds":[]}"#;
                             let _ = socket.send(ServerMessage::Text(sync.into())).await;
+                            let mut answered = 0;
                             while let Some(Ok(message)) = socket.recv().await {
                                 let ServerMessage::Text(text) = message else {
                                     continue;
                                 };
                                 let command: serde_json::Value =
                                     serde_json::from_str(&text).expect("Control commands are JSON");
-                                let accepted = serde_json::json!({
-                                    "type": "report_accepted", "id": command["id"],
-                                });
+                                // The rate limit refuses the second report once.
+                                let answer = if answered == 1 {
+                                    serde_json::json!({
+                                        "type": "report_rejected", "id": command["id"],
+                                        "code": "rate_limited", "message": "Too many task reports",
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "type": "report_accepted", "id": command["id"],
+                                    })
+                                };
                                 let _ = commands_tx.send((connection, command));
                                 // The first connection drops before it answers.
                                 if connection == 0 {
                                     return;
                                 }
+                                answered += 1;
                                 let _ = socket
-                                    .send(ServerMessage::Text(accepted.to_string().into()))
+                                    .send(ServerMessage::Text(answer.to_string().into()))
                                     .await;
                             }
                         })
@@ -1447,6 +1477,10 @@ mod tests {
         let (connection, next) = commands.recv().await.context("second report")?;
         assert_eq!(connection, 1);
         assert_ne!(next["id"], sent["id"]);
+        let (connection, repeated) = timeout(Duration::from_secs(20), commands.recv())
+            .await?
+            .context("postponed report")?;
+        assert_eq!((connection, &repeated["id"]), (1, &next["id"]));
 
         // A waiting question goes out on the same queue with its own type.
         reports.submit(InputRequestReport {
