@@ -278,48 +278,46 @@ fn open_owned_directory(path: &Path, access: u32) -> Result<File> {
     Ok(directory)
 }
 
-/// The SID of every entry in the access control list of `path`.
+/// The SID of every entry in the access control list of `path`. The text form of
+/// a descriptor would not do: it shortens well-known accounts, such as the
+/// built-in administrator to `LA`.
 #[cfg(test)]
 pub(crate) fn allowed_sids(path: &Path) -> Result<Vec<String>> {
-    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, GetAce};
 
     let file = open_no_follow(path, READ_CONTROL)?;
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    let mut text = ptr::null_mut();
-    let mut length = 0;
-    // SAFETY: the handle is open with READ_CONTROL, the out pointers are valid,
-    // and LocalAllocation frees both results after the text is copied.
-    let sddl = unsafe {
-        let status = GetSecurityInfo(
+    let mut dacl = ptr::null_mut();
+    // SAFETY: the handle is open with READ_CONTROL and the out pointers are valid.
+    let status = unsafe {
+        GetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
-            ptr::null_mut(),
+            &mut dacl,
             ptr::null_mut(),
             &mut descriptor,
-        );
-        let _descriptor = LocalAllocation(descriptor);
-        anyhow::ensure!(status == 0, "GetSecurityInfo failed with {status}");
-        let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
-            SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
-            &mut text,
-            &mut length,
-        );
-        let _text = LocalAllocation(text.cast());
-        anyhow::ensure!(converted != 0, "{}", io::Error::last_os_error());
-        String::from_utf16_lossy(std::slice::from_raw_parts(text, length as usize))
+        )
     };
-    // Each entry reads (type;flags;rights;object;inherited object;SID).
-    Ok(sddl
-        .split('(')
-        .skip(1)
-        .filter_map(|entry| entry.split(')').next()?.rsplit(';').next())
-        .map(str::to_owned)
-        .collect())
+    let _descriptor = LocalAllocation(descriptor);
+    anyhow::ensure!(status == 0, "GetSecurityInfo failed with {status}");
+    anyhow::ensure!(!dacl.is_null(), "{} lets everybody in", path.display());
+    // SAFETY: the list belongs to the descriptor, which lives until the end.
+    let entries = unsafe { (*dacl).AceCount };
+    (0..u32::from(entries))
+        .map(|index| {
+            let mut entry = ptr::null_mut();
+            // SAFETY: the list is live, and GetAce checks the index.
+            let found = unsafe { GetAce(dacl, index, &mut entry) };
+            anyhow::ensure!(found != 0, "{}", io::Error::last_os_error());
+            let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
+            // SAFETY: entries that allow or deny access share this layout, in
+            // which the SID begins at SidStart.
+            sid_text(unsafe { &raw mut (*entry).SidStart }.cast())
+        })
+        .collect()
 }
 
 /// Check that `path` is a real folder the current user owns. Only that user

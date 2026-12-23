@@ -121,14 +121,10 @@ impl Terminal {
     /// Makes the TUI write its whole screen again, as a resized terminal does, so text it
     /// already showed can be read even where its frame diff left those cells alone.
     fn repaint(&self) {
-        self.master
-            .resize(PtySize {
-                rows: 40,
-                cols: 121,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .expect("resize the PTY");
+        let mut size = self.master.get_size().expect("read the PTY size");
+        // Only a size the terminal does not have yet has an effect.
+        size.cols = if size.cols == 120 { 121 } else { 120 };
+        self.master.resize(size).expect("resize the PTY");
     }
 
     /// Waits for `text` in what the TUI writes from now on.
@@ -492,6 +488,10 @@ async fn tabs_on_the_shared_core_use_one_connection() -> anyhow::Result<()> {
         terminal.submit("/new", "/new");
         terminal.wait_for(&format!("Session {tab}"));
         attached(tab).await?;
+        // A tab moves its rows when it has loaded. A prompt drawn in the same frame reaches the
+        // screen in pieces, because the frame diff skips the letters that were there before.
+        terminal.repaint();
+        terminal.wait_for("draft-fixture");
         let prompt = format!("Send from the {word} tab.");
         terminal.submit(&prompt, word);
         let sent = tokio::time::timeout(SEND_TIMEOUT, prompts.recv())
