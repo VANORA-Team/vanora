@@ -1432,6 +1432,19 @@ fn read_auth_data(path: &Path) -> Result<Option<Value>> {
     Ok(Some(data))
 }
 
+/// Held by each refresh from its request until the answer is saved.
+static REFRESHES_UNDER_WAY: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Wait until every refresh that is under way has saved its answer, and hold off new ones for as
+/// long as the returned guard lives.
+///
+/// A provider that rotates refresh tokens has invalidated the stored one by the time it answers.
+/// A process that ends in between signs the user out, so it calls this first and keeps the guard
+/// until its runtime is gone.
+pub async fn finish_credential_refreshes() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    REFRESHES_UNDER_WAY.write().await
+}
+
 /// Refresh a stored OAuth credential in a task of its own and return the new access token.
 ///
 /// A provider that rotates refresh tokens has already invalidated the stored one when it answers.
@@ -1569,6 +1582,7 @@ async fn refresh_and_save_credential(
         return Ok(current_access.to_owned());
     }
 
+    let _under_way = REFRESHES_UNDER_WAY.read().await;
     let refreshed = tokio::time::timeout(
         TOKEN_REQUEST_TIMEOUT,
         request_provider_refresh(provider_id, current_refresh, &credential, radius_gateway),
@@ -2599,8 +2613,9 @@ mod tests {
         Ok(())
     }
 
-    // Cancelling a turn drops its request. The provider may have replaced the refresh token by
-    // then, so its answer has to reach the file, and the next caller must not refresh again.
+    // Cancelling a turn drops its request, and the process can end at any time. The provider may
+    // have replaced the refresh token by then, so its answer has to reach the file, and the next
+    // caller must not refresh again.
     #[tokio::test]
     async fn a_refresh_is_saved_after_its_caller_stopped_waiting() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -2628,17 +2643,21 @@ mod tests {
             assert!(count > 0, "the refresh ended together with its caller");
             request.extend_from_slice(&chunk[..count]);
         }
+        // A process that ends now waits for the answer.
+        let mut finished = std::pin::pin!(finish_credential_refreshes());
+        assert!(futures_util::poll!(&mut finished).is_pending());
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{REFRESH_SUCCESS}",
             REFRESH_SUCCESS.len()
         );
         stream.write_all(response.as_bytes()).await?;
         stream.shutdown().await?;
+        drop(finished.await);
+        let stored = read_auth_data(&path)?.unwrap();
+        assert_eq!(stored["radius"]["refresh"], "rotated-refresh");
 
         // Nobody answers a second request.
         assert_eq!(refresh().await?, "refreshed-access");
-        let stored = read_auth_data(&path)?.unwrap();
-        assert_eq!(stored["radius"]["refresh"], "rotated-refresh");
         Ok(())
     }
 

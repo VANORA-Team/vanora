@@ -528,12 +528,17 @@ pub fn main() -> ExitCode {
             // What `#[tokio::main]` builds, but on this thread instead of
             // the main one. The runtime drops once the CLI returns, before
             // the process exits, as it did there.
-            tokio::runtime::Builder::new_multi_thread()
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(CLI_THREAD_STACK_BYTES)
                 .build()
-                .context("start the async runtime")?
-                .block_on(run_cli(argv))
+                .context("start the async runtime")?;
+            let (result, _no_refresh) = runtime.block_on(async {
+                let result = run_cli(argv).await;
+                (result, crate::runtime::finish_credential_refreshes().await)
+            });
+            drop(runtime);
+            result
         });
     let result = match cli {
         // A panic was already reported by the hook on the CLI thread;
