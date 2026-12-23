@@ -371,6 +371,31 @@ fn a_plan_quota_belongs_to_the_provider_account_that_reported_it() {
 }
 
 #[test]
+fn an_uncertain_turn_can_be_aborted_and_goes_on_once_the_core_reports_it() {
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
+    app.set_prompt("also check the lexer".to_owned());
+    app.handle_worker_event(UiEvent::RemoteReconnected {
+        status: "Turn state uncertain · Ctrl+C to abort/recover".to_owned(),
+        active_prompt: true,
+    });
+    assert_eq!(app.state, RunState::Uncertain);
+    for key in [
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    ] {
+        assert!(matches!(handle_key(&mut app, key, 80), Action::Cancel));
+    }
+    assert_eq!(app.prompt, "also check the lexer");
+
+    app.handle_worker_event(UiEvent::RemoteTurnResumed);
+    assert_eq!(app.state, RunState::Running);
+    // The events that the Core sends again belong to the same run.
+    app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
+    assert_eq!(app.state, RunState::Running);
+}
+
+#[test]
 fn idle_background_approval_survives_turn_end_and_returns_to_editing() {
     let mut app = test_app();
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));

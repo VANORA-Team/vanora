@@ -359,8 +359,30 @@ fn latex_renderer_falls_back_quickly_instead_of_recursing_without_bound() {
         "\\end{cases}"
     );
     assert_eq!(render_latex(&environments, true), None);
+    // The characters the renderer marks its layout with name no layout when the source holds them.
+    // Here they would name the fraction they stand in.
+    assert_eq!(
+        render_latex("\\frac{\u{f0000}0\u{f0001}}{2}", true).as_deref(),
+        Some("0\n─\n2")
+    );
     // Nesting within the supported bound keeps rendering.
     assert!(render_latex("\\frac{\\frac{1}{2}}{\\sqrt{x^2}}", true).is_some());
+}
+
+#[test]
+fn latex_operators_lay_out_the_scripts_inside_their_limits() {
+    // A script without a Unicode form is a layout of its own inside the limit.
+    for (source, expected) in [
+        ("\\sum_{i \\in I^*} x_i", " ∑   xᵢ\n   *\ni∈I"),
+        ("\\max_{x \\in X_N}", "max\nx∈X\n   N"),
+        ("\\int_{\\mathbb{R}^N} f", "∫  f\n N\nℝ"),
+    ] {
+        assert_eq!(
+            render_latex(source, true).as_deref(),
+            Some(expected),
+            "{source}"
+        );
+    }
 }
 
 /// The rows the transcript paints for a segment, as plain text.
@@ -427,21 +449,23 @@ fn markdown_mermaid_lr_falls_back_to_vertical_when_too_wide() {
 #[test]
 fn markdown_unsupported_mermaid_keeps_the_code_block() {
     init_test_theme();
-    // `journey` is outside both lovely-mermaid's grammars and the Rust fallback's subset.
-    let lines = painted_lines(
-        "```mermaid\njourney\n  title My day\n  Make tea: 5\n```\n",
-        80,
-    );
-    assert_eq!(
-        lines,
-        [
-            "╭─ mermaid",
-            "│ journey",
-            "│   title My day",
-            "│   Make tea: 5",
-            "╰─",
-        ]
-    );
+    // `journey` is outside both lovely-mermaid's grammars and the Rust fallback's subset. The
+    // branching chart is wider than the row, and the fallback could only draw it as one chain.
+    for (source, width) in [
+        ("journey\n  title My day\n  Make tea: 5", 80),
+        (
+            "graph TD\nA[Route] --> B[One]\nA --> C[Two]\nA --> D[Something else]",
+            30,
+        ),
+    ] {
+        let mut expected = vec!["╭─ mermaid".to_owned()];
+        expected.extend(source.lines().map(|line| format!("│ {line}")));
+        expected.push("╰─".to_owned());
+        assert_eq!(
+            painted_lines(&format!("```mermaid\n{source}\n```\n"), width),
+            expected
+        );
+    }
 }
 
 /// The rows the embedded renderer paints for a fence, without the transcript's two-space indent.

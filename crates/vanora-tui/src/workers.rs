@@ -777,16 +777,38 @@ fn remote_runtime_command(id: String, request: &SessionSettingRequest) -> Option
     })
 }
 
+/// Whether `command` names the reply to a request that [`remote_runtime_command`] builds.
+fn is_runtime_reply(command: &str) -> bool {
+    use vanora_core::protocol::*;
+    matches!(
+        command,
+        COMMAND_GET_TEAM
+            | COMMAND_JOIN_TEAM
+            | COMMAND_LEAVE_TEAM
+            | COMMAND_GET_WORKFLOWS
+            | COMMAND_STOP_WORKFLOW
+            | COMMAND_GET_PROCESSES
+            | COMMAND_STOP_PROCESS
+            | COMMAND_SEND_TEAM_MESSAGE
+            | COMMAND_SEND_SUBAGENT_MESSAGE
+            | COMMAND_STOP_SUBAGENT
+            | COMMAND_GET_SUBAGENT_HISTORY
+            | COMMAND_GET_TEAM_SESSION
+    )
+}
+
 fn remote_runtime_event(
     request: SessionSettingRequest,
     response: vanora_core::protocol::RpcResponse,
 ) -> UiEvent {
     let result = match request {
-        SessionSettingRequest::Team
-        | SessionSettingRequest::TeamJoin { .. }
-        | SessionSettingRequest::TeamLeave => {
+        SessionSettingRequest::Team => {
             remote_response_data::<vanora_core::runtime::TeamSnapshot>(response)
                 .map(UiEvent::TeamSnapshot)
+        }
+        SessionSettingRequest::TeamJoin { .. } | SessionSettingRequest::TeamLeave => {
+            remote_response_data::<vanora_core::runtime::TeamSnapshot>(response)
+                .map(UiEvent::TeamChanged)
         }
         SessionSettingRequest::Workflows => {
             remote_response_data::<Vec<WorkflowRunSnapshot>>(response).map(UiEvent::WorkflowRuns)
@@ -2405,19 +2427,29 @@ pub(crate) async fn run_remote_session_connection(
                                 && recovery_history_id.is_none()
                                 && pending_abort_id.is_none()
                                 && !*abort_pending
-                                && data.get("isBusy").and_then(serde_json::Value::as_bool)
-                                    == Some(false)
                             {
-                                let id = format!("t{tab_id}-recovery-history-{}", *next_command_id);
-                                *next_command_id += 1;
-                                recovery_history_id = Some(id.clone());
-                                recovery_prompt_id = reconnect_prompt_id.clone();
-                                writer
-                                    .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
-                                        id: Some(id),
-                                        limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
-                                    }))
-                                    .await?;
+                                match data.get("isBusy").and_then(serde_json::Value::as_bool) {
+                                    Some(false) => {
+                                        let id = format!("t{tab_id}-recovery-history-{}", *next_command_id);
+                                        *next_command_id += 1;
+                                        recovery_history_id = Some(id.clone());
+                                        recovery_prompt_id = reconnect_prompt_id.clone();
+                                        writer
+                                            .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
+                                                id: Some(id),
+                                                limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
+                                            }))
+                                            .await?;
+                                    }
+                                    // A prompt that may never have arrived stays uncertain: the
+                                    // run can be another client's.
+                                    Some(true) if active_prompt.delivered() => {
+                                        event_tx
+                                            .send((tab_id, UiEvent::RemoteTurnResumed))
+                                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                                    }
+                                    _ => {}
+                                }
                             }
                         } else {
                             let error = response
@@ -3068,17 +3100,7 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if matches!(response.command.as_str(),
-                            vanora_core::protocol::COMMAND_GET_TEAM
-                            | vanora_core::protocol::COMMAND_GET_WORKFLOWS
-                            | vanora_core::protocol::COMMAND_STOP_WORKFLOW
-                            | vanora_core::protocol::COMMAND_GET_PROCESSES
-                            | vanora_core::protocol::COMMAND_STOP_PROCESS
-                            | vanora_core::protocol::COMMAND_SEND_TEAM_MESSAGE
-                            | vanora_core::protocol::COMMAND_SEND_SUBAGENT_MESSAGE
-                            | vanora_core::protocol::COMMAND_STOP_SUBAGENT
-                            | vanora_core::protocol::COMMAND_GET_SUBAGENT_HISTORY
-                            | vanora_core::protocol::COMMAND_GET_TEAM_SESSION) =>
+                        if is_runtime_reply(&response.command) =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(request) = pending_settings.remove(id)
@@ -4208,5 +4230,54 @@ pub(crate) fn restore_queue_draft(
         image_source_bytes,
         unmatched_messages,
         reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_runtime_request_recognizes_its_reply() {
+        let task_id = "task".to_owned();
+        let session = "member".to_owned();
+        let message = "go on".to_owned();
+        for request in [
+            SessionSettingRequest::Team,
+            SessionSettingRequest::TeamJoin { team: None },
+            SessionSettingRequest::TeamLeave,
+            SessionSettingRequest::TeamMessage {
+                session: session.clone(),
+                message: message.clone(),
+                mode: "steer".to_owned(),
+            },
+            SessionSettingRequest::TeamHistory {
+                session,
+                known: None,
+            },
+            SessionSettingRequest::Workflows,
+            SessionSettingRequest::StopWorkflow {
+                run_id: "run".to_owned(),
+            },
+            SessionSettingRequest::Processes,
+            SessionSettingRequest::SubagentMessage {
+                task_id: task_id.clone(),
+                message,
+                follow_up: false,
+            },
+            SessionSettingRequest::StopSubagent {
+                task_id: task_id.clone(),
+            },
+            SessionSettingRequest::SubagentHistory {
+                task_id,
+                step: 0,
+                after: None,
+            },
+        ] {
+            let command = remote_runtime_command("1".to_owned(), &request)
+                .expect("the request has a command")
+                .command_name();
+            assert!(is_runtime_reply(command), "{command}");
+        }
     }
 }

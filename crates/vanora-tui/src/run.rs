@@ -1001,6 +1001,7 @@ async fn run_with_args(
     let mut clock = FrameClock::new();
     let mut dirty = true;
     let mut last_rows = DrawnRows::default();
+    let mut request_guard = input::RequestGuard::default();
     // The scroll offsets of the last iteration, so a scroll from any source keeps the `Auto`
     // scrollbar on screen for a moment.
     let mut painted_scroll = conversation::PaintedScroll::capture(&tabs[active_tab].app);
@@ -1400,6 +1401,9 @@ async fn run_with_args(
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
                     let tab = &mut tabs[active_tab];
+                    if request_guard.holds_back(tab.id, &mut tab.app, &key, Instant::now()) {
+                        continue;
+                    }
                     if history_search::available(tab)
                         && prompt_editor_active(&tab.app)
                         && tab
@@ -3541,6 +3545,8 @@ async fn run_with_args(
                 },
             )? {
                 last_rows = frame_rows;
+                let tab_id = tabs[active_tab].id;
+                request_guard.painted(last_rows.request.map(|id| (tab_id, id)), Instant::now());
                 // The sidebar starts the next frame from the row this one scrolled to.
                 tabs[active_tab].app.sidebar_scroll = last_rows.sidebar.scroll;
                 // The agent page keeps the scroll the frame settled on and where it put each
@@ -3818,6 +3824,10 @@ fn resume_argv_for_tab(args: &Args, tab: &Tab) -> Option<Vec<String>> {
     }
     if args.auto_review {
         argv.push("--auto-review".to_owned());
+    }
+    if let Some(action_review) = args.action_review.as_deref() {
+        argv.push("--action-review".to_owned());
+        argv.push(action_review.to_owned());
     }
     for models in &args.models {
         argv.push("--models".to_owned());

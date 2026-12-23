@@ -1250,7 +1250,7 @@ fn reopened_markdown_previews_resolve_relative_paths_and_keep_literal_examples()
         data: json!({"type": "assistant", "payload": {"text": source}}),
     };
     let (history, _) = transcript_from_entries([&entry], None);
-    app.transcript.merge_history_after_header(history);
+    app.transcript.prepend_history(history);
 
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 56)).unwrap();
     let mut frame = terminal.get_frame();
@@ -1354,10 +1354,9 @@ fn an_inline_message_preview_keeps_its_image_when_history_is_merged() {
     let mut app = test_app();
     let mut history = Transcript::default();
     history.record_inline_image_blocks(std::iter::once(&preview_block()));
-    app.transcript.push_str("header\n\n");
     app.transcript
         .record_inline_image_blocks(std::iter::once(&preview_block()));
-    app.transcript.merge_history_after_header(history);
+    app.transcript.prepend_history(history);
 
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 40)).unwrap();
     let mut frame = terminal.get_frame();

@@ -962,7 +962,9 @@ fn paint_agents_sidebar(
         body_height,
         widgets::agents::selected_row(&rows, selected.as_ref()),
     );
-    for (offset, row) in rows.iter().skip(scroll).take(body_height).enumerate() {
+    let more = body_height > 1 && rows.len() > scroll + body_height;
+    let shown = body_height - usize::from(more);
+    for (offset, row) in rows.iter().skip(scroll).take(shown).enumerate() {
         let y = inner.y + offset as u16;
         frame.render_widget(
             ratatui::widgets::Paragraph::new(row.line.clone()),
@@ -975,8 +977,8 @@ fn paint_agents_sidebar(
             }
         }
     }
-    if rows.len() > scroll + body_height && body_height > 0 {
-        let hidden = rows.len() - scroll - body_height;
+    if more {
+        let hidden = rows.len() - scroll - shown;
         let note = text::line(vec![text::span(
             theme::fg("dim"),
             format!(
@@ -987,12 +989,8 @@ fn paint_agents_sidebar(
         )]);
         frame.render_widget(
             ratatui::widgets::Paragraph::new(note),
-            Rect::new(inner.x, inner.y + body_height as u16 - 1, inner.width, 1),
+            Rect::new(inner.x, inner.y + shown as u16, inner.width, 1),
         );
-        hits.rows
-            .retain(|(row, _)| *row != inner.y + body_height as u16 - 1);
-        hits.toggles
-            .retain(|(row, ..)| *row != inner.y + body_height as u16 - 1);
     }
     if let Some(footer) = footer {
         frame.render_widget(
@@ -1784,6 +1782,10 @@ fn draw_inner(
             .filter(|range| range.end <= dock_overlay_rows && content_width >= 24)
             .and_then(|_| app.host_tasks.confirmation_id())
             .map(str::to_owned),
+        request: app
+            .current_interaction()
+            .filter(|_| interaction_hint_rows > 0)
+            .map(UiInteractionRequest::id),
         editor_input: prompt_input,
         caret,
         autocomplete: autocomplete_hits,

@@ -168,6 +168,7 @@ pub(crate) fn whole_core_option(args: &Args) -> Option<&'static str> {
         ),
         (!args.models.is_empty(), "--models"),
         (args.permission_mode.is_some(), "--permission-mode"),
+        (args.action_review.is_some(), "--action-review"),
         (!args.plugins.is_empty(), "--plugin"),
         (args.no_plugins, "--no-plugins"),
         (args.trust_project, "--trust-project"),
@@ -203,6 +204,7 @@ pub(crate) fn embedded_core_argv(args: &Args, tool_dir: &Path) -> Vec<OsString> 
         ("--api-key", api_key.as_deref()),
         ("--permissions", args.permission_preset.as_deref()),
         ("--sandbox-mode", args.sandbox_mode.as_deref()),
+        ("--action-review", args.action_review.as_deref()),
     ] {
         if let Some(value) = value {
             push(flag, value.into());

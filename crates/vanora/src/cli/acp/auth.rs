@@ -19,6 +19,13 @@ use crossterm::{
     terminal,
 };
 
+// The reader of the terminal interface delivers a character typed with AltGr
+// as text on Windows. A build without that interface has to read it plainly.
+#[cfg(feature = "tui")]
+use crate::tui::read_event;
+#[cfg(not(feature = "tui"))]
+use crossterm::event::read as read_event;
+
 pub(super) async fn login(provider: Option<&str>) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stderr().is_terminal(),
@@ -127,7 +134,7 @@ fn read_prompt(prompt: LoginPrompt, abandoned: &AtomicBool) -> Result<String> {
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        match event::read()? {
+        match read_event()? {
             Event::Paste(text) => {
                 for character in text.chars().filter(|character| !character.is_control()) {
                     value.push(character);

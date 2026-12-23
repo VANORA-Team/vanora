@@ -61,11 +61,11 @@ other local programs may use it as the public API.
 Every launch uses the shared Core. Options that would configure a whole Core
 (`--api`, `--api-key`, `--base-url`, `--google-cloud-project`,
 `--google-cloud-location`, `--provider` without `--model`, `--model` without
-`--provider`, `--models`, `--permission-mode`, `--plugin`, `--no-plugins` and
-`--trust-project`, and the terminal's `VANORA_PROVIDER` and `VANORA_API_KEY`)
-travel with each conversation the terminal opens, and the shared Core
-configures that conversation from them the way a private Core would configure
-itself. Options a Core can change in a running conversation (`--provider` with
+`--provider`, `--models`, `--permission-mode`, `--action-review`, `--plugin`,
+`--no-plugins` and `--trust-project`, and the terminal's `VANORA_PROVIDER` and
+`VANORA_API_KEY`) travel with each conversation the terminal opens, and the
+shared Core configures that conversation from them the way a private Core would
+configure itself. Options a Core can change in a running conversation (`--provider` with
 `--model`, `--thinking`, `--permissions`, `--sandbox-mode`,
 `--approval-policy`, `--auto-review`) are applied to it after it opens.
 Neither kind applies to conversations the terminal resumes, except that

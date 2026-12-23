@@ -10,8 +10,14 @@ use crate::*;
 
 /// A view-only guest or an overlay that owns its keys keeps the prompt editor out of play.
 fn prompt_overlay_open(app: &App) -> bool {
+    app.search.is_some() || app.goal_confirmation.is_some() || request_covered(app)
+}
+
+/// Whether the keys pass by a request that waits for an answer: a view-only guest gives none, and
+/// these panels take the keys before it. The transcript search and the question about a goal step
+/// aside for a request instead.
+fn request_covered(app: &App) -> bool {
     app.is_view_only()
-        || app.search.is_some()
         || app.access_panel.is_some()
         || app.tool_detail_focus.is_some()
         || app.login.is_some()
@@ -32,7 +38,6 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.local_workspace_trust.is_some()
         || app.side_question_picker.is_some()
         || app.goal_input_owned()
-        || app.goal_confirmation.is_some()
         || app.compact_confirm.is_some()
         || app.bug_report_prompt.is_some()
         || app.branch_picker.is_some()
@@ -2551,6 +2556,156 @@ pub(crate) fn search_owns_input(app: &App) -> bool {
         && !tui_plugins::is_open(app)
 }
 
+/// How long the keys have to rest before one of them answers a request.
+const TYPING_REST: Duration = Duration::from_secs(1);
+/// How long a request has to be on screen before a key can be meant for it. Nobody reads and
+/// reacts faster, so an earlier key was already on its way.
+const REACTION_TIME: Duration = Duration::from_millis(250);
+
+/// A request that waits for an answer, by its tab and its ID there.
+type RequestKey = (usize, u64);
+
+/// What a key was for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyTarget {
+    /// The prompt, or a panel that covered the request.
+    Prompt,
+    /// The words of an answer to this question.
+    Words(RequestKey),
+    /// A choice in a request.
+    Choice,
+}
+
+/// Tells a key that answers a request from one that was typed for something else.
+///
+/// A single letter or Enter gives an approval, and a request takes the keys the moment it arrives,
+/// which can be in the middle of a word. So a key counts as an answer only while the request is on
+/// screen and the typing has rested. Until then text goes on in the draft.
+#[derive(Default)]
+pub(crate) struct RequestGuard {
+    last_key: Option<(KeyTarget, Instant)>,
+    /// The request on screen, and when a frame first showed it.
+    shown: Option<(RequestKey, Instant)>,
+}
+
+impl RequestGuard {
+    /// Takes in the request that a frame painted at `now` shows.
+    pub(crate) fn painted(&mut self, request: Option<RequestKey>, now: Instant) {
+        if self.shown.map(|(shown, _)| shown) != request {
+            self.shown = request.map(|request| (request, now));
+        }
+    }
+
+    /// Whether `key` stays away from the request that tab `tab_id` waits on. Text that was typed
+    /// for the prompt is in the draft then.
+    pub(crate) fn holds_back(
+        &mut self,
+        tab_id: usize,
+        app: &mut App,
+        key: &KeyEvent,
+        now: Instant,
+    ) -> bool {
+        let writes = match key.code {
+            KeyCode::Char(_)
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return false;
+            }
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Enter => true,
+            KeyCode::Delete
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End => false,
+            // Esc, the page keys and the shortcuts answer nothing.
+            _ => return false,
+        };
+        let request = app.current_interaction().filter(|request| {
+            app.state == RunState::AwaitingInteraction
+                && !request_covered(app)
+                && app.can_answer_interaction(request.kind())
+        });
+        let Some(request) = request else {
+            self.last_key = Some((KeyTarget::Prompt, now));
+            return false;
+        };
+        let question = matches!(request.kind(), InteractionKind::Question { .. });
+        let request = (tab_id, request.id());
+        let last = self
+            .last_key
+            .filter(|(_, at)| now.saturating_duration_since(*at) < TYPING_REST)
+            .map(|(target, _)| target);
+        let typing = match last {
+            Some(KeyTarget::Prompt) => true,
+            Some(KeyTarget::Words(answered)) => answered != request,
+            Some(KeyTarget::Choice) | None => false,
+        };
+        // With an unsent draft, the request may have appeared in the pause between two words.
+        let pause = if last.is_none() && !app.prompt.is_empty() {
+            TYPING_REST
+        } else {
+            REACTION_TIME
+        };
+        let on_screen = self.shown.is_some_and(|(shown, since)| {
+            shown == request && now.saturating_duration_since(since) >= pause
+        });
+        if on_screen && !typing {
+            let words = question
+                && writes
+                && (key.code != KeyCode::Enter || !app.interaction_input.is_empty());
+            let target = if words {
+                KeyTarget::Words(request)
+            } else {
+                KeyTarget::Choice
+            };
+            self.last_key = Some((target, now));
+            // Holding a key down must not answer the next request too.
+            return key.kind == KeyEventKind::Repeat
+                && writes
+                && (!question || key.code == KeyCode::Enter);
+        }
+
+        // A key that follows an answer was still meant for the request before this one.
+        if last == Some(KeyTarget::Choice) {
+            return true;
+        }
+        let target = last.unwrap_or(KeyTarget::Prompt);
+        if writes {
+            self.last_key = Some((target, now));
+        }
+        let drafting = target == KeyTarget::Prompt
+            && !prompt_overlay_open(app)
+            && !app.sidebar_focused
+            && !app.show_team
+            && !app.show_todos
+            && !app.show_info_page
+            && !app.has_prompt_blocking_session_operation();
+        if !drafting {
+            app.status = "Pause a moment to answer the request".to_owned();
+            return true;
+        }
+        let new_line = app.keymap.current().matches(key, keymap::INPUT_NEW_LINE)
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && keymap::ctrl_enter_inserts_newline());
+        app.cancel_prompt_autocomplete();
+        match key.code {
+            KeyCode::Char(character) => app.insert_char(character),
+            KeyCode::Backspace => app.delete_before_cursor(),
+            KeyCode::Enter if new_line => app.insert_char('\n'),
+            _ => {}
+        }
+        app.status =
+            "Typing goes on in your draft · pause a moment to answer the request".to_owned();
+        true
+    }
+}
+
 fn tab_shortcut(keymap: &keymap::Keymap, key: &KeyEvent) -> Option<Action> {
     if keymap.matches(key, keymap::TAB_NEXT) {
         Some(Action::NextTab)
@@ -4758,6 +4913,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     }
 
     if keymap.matches(&key, keymap::APP_CLEAR) {
+        // While the state of the turn is unknown the status row names this key as the way out.
+        if app.state == RunState::Uncertain {
+            return Action::Cancel;
+        }
         // Pi's Ctrl+C is the exit gesture, not an interrupt: the first press only clears the
         // draft, whatever the session is doing, and Esc (APP_INTERRUPT) is what cancels. Nothing
         // is written to the status row, so the run or the open interaction keeps its own message;
@@ -5017,7 +5176,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
         }
         RunState::Uncertain => match key.code {
-            KeyCode::Esc => Action::CloseTab,
+            _ if keymap.matches(&key, keymap::APP_INTERRUPT) => Action::Cancel,
             KeyCode::PageUp => {
                 app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
                 app.freeze_transcript_scroll();
@@ -5081,6 +5240,13 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 return Action::None;
             }
             let kind = app.current_interaction().map(UiInteractionRequest::kind);
+            // The card of the call holds what a permission request only names, such as the new
+            // text of a file.
+            if matches!(kind, Some(InteractionKind::Permission { .. }))
+                && keymap.matches(&key, keymap::TOOLS_EXPAND)
+            {
+                return Action::ToggleToolDetails;
+            }
             match kind {
                 Some(InteractionKind::Question { .. }) => {
                     handle_question_key(app, key, &keymap, input_width)

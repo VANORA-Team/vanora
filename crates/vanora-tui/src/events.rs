@@ -115,6 +115,8 @@ pub(crate) enum UiEvent {
     },
     /// The team the session joined, its other members and its board.
     TeamSnapshot(vanora_core::runtime::TeamSnapshot),
+    /// The same after `/team join` or `/team leave` changed it.
+    TeamChanged(vanora_core::runtime::TeamSnapshot),
     AgentState {
         goal_and_todos: Option<(GoalState, TodoState)>,
         plan_active: bool,
@@ -379,6 +381,9 @@ pub(crate) enum UiEvent {
     },
     RemotePromptSucceeded,
     RemotePromptRecovered,
+    /// After a reconnect or lost events, the Core says that the run of this
+    /// tab's prompt still goes on.
+    RemoteTurnResumed,
     RemoteTurnInterrupted,
     RemotePromptFailed(String),
     RemoteProtocolError(String),
@@ -461,6 +466,11 @@ impl ActiveRemotePrompt {
 
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether the Core is known to have received the prompt.
+    pub(crate) fn delivered(&self) -> bool {
+        self.acknowledged || self.agent_started || self.run_id.is_some()
     }
 }
 

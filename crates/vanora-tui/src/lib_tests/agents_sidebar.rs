@@ -1353,6 +1353,14 @@ fn a_session_in_no_team_shows_no_team() {
             .any(|row| row.contains("No other session joined yet")),
         "{alone:#?}"
     );
+
+    // The Core's answer to `/team leave` replaces the note that it is under way.
+    app.status = "Leaving the team…".to_owned();
+    app.handle_worker_event(UiEvent::TeamChanged(
+        vanora_core::runtime::TeamSnapshot::default(),
+    ));
+    assert_eq!(app.status, "Left the team");
+    assert_eq!(app.team_name, None);
 }
 
 #[test]
@@ -1607,9 +1615,35 @@ fn a_finished_run_is_marked_new_unless_its_page_is_open() {
 fn the_sidebar_keeps_the_selected_entry_in_view() {
     use crate::widgets::agents::sidebar_scroll;
     assert_eq!(sidebar_scroll(0, 30, 10, Some(4)), 0);
-    assert_eq!(sidebar_scroll(0, 30, 10, Some(14)), 5);
+    assert_eq!(sidebar_scroll(0, 30, 10, Some(14)), 6);
     assert_eq!(sidebar_scroll(12, 30, 10, Some(3)), 3);
     assert_eq!(sidebar_scroll(25, 30, 10, None), 20);
+
+    // Every entry a reader steps to is painted, also where the note on the rows below begins.
+    let mut app = agents_app();
+    app.workflow_runs.clear();
+    app.subagent_runs = (0..30)
+        .map(|age| {
+            run(
+                &format!("run-{age}"),
+                BackgroundSubagentKind::Single,
+                BackgroundSubagentStatus::Completed,
+                vec![step("docs", SubagentStepStatus::Completed, None)],
+                NOW - age * 1_000,
+            )
+        })
+        .collect();
+    app.focus_agents();
+    for entry in crate::agent_keys(&app) {
+        app.select_agent(entry.clone());
+        let (_, drawn) = draw_rows(&app, &[], 140, 20);
+        assert!(
+            drawn.sidebar.rows.iter().any(|(_, key)| *key == entry),
+            "{entry:?} in {:?}",
+            drawn.sidebar.rows
+        );
+        app.sidebar_scroll = drawn.sidebar.scroll;
+    }
 }
 
 #[test]
@@ -1780,6 +1814,8 @@ fn background_processes_stay_out_of_the_sidebar_and_respect_dismissal() {
     assert_eq!(crate::agent_keys(&app), std::slice::from_ref(&wf_key));
     assert!(app.request_subagent_stop(&wf_key).is_none());
     assert!(app.status.contains("Press x again"), "{}", app.status);
+    // An agent that reports its progress in between does not take the first press back.
+    app.handle_worker_event(UiEvent::SubagentRuns(Vec::new()));
     assert!(matches!(
         app.request_subagent_stop(&wf_key),
         Some(Action::Subagent(SessionSettingRequest::StopWorkflow { ref run_id })) if run_id == "wf-1"

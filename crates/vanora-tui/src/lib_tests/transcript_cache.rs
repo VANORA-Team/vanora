@@ -1914,7 +1914,6 @@ fn tool_card_cache_reuses_the_cards_a_rebuild_does_not_change() {
 fn merging_history_renames_each_marker_once_when_the_id_ranges_overlap() {
     init_test_theme();
     let mut transcript = Transcript::default();
-    transcript.push_str("session header\n\n");
     push_tool_call(&mut transcript, "live-1", "live one", "live output\n");
     push_tool_call(&mut transcript, "live-2", "live two", "live output\n");
     let mut history = Transcript::default();
@@ -1926,7 +1925,7 @@ fn merging_history_renames_each_marker_once_when_the_id_ranges_overlap() {
             "old output\n",
         );
     }
-    transcript.merge_history_after_header(history);
+    transcript.prepend_history(history);
     // The history's ids 1..=4 move to 3..=6, a range that overlaps the old one: renaming one id at
     // a time turned old 1 into 3 and then both 3s into 5.
     assert_eq!(transcript.tool_detail_ids_in_order(), [3, 4, 5, 6, 1, 2]);
@@ -1969,7 +1968,7 @@ fn merging_history_keeps_one_card_for_a_call_the_run_replay_already_started() {
     let mut history = Transcript::default();
     history.push_str("the saved prompt\n\n");
     history.record_tool_start("call-1".to_owned(), "bash".to_owned(), input);
-    transcript.merge_history_after_header(history);
+    transcript.prepend_history(history);
     transcript.record_tool_end(
         "call-1",
         "finished output\n".to_owned(),
@@ -2005,7 +2004,58 @@ fn merging_history_keeps_one_card_for_a_call_the_run_replay_already_started() {
 }
 
 #[test]
-fn merge_history_after_header_preserves_and_renumbers_bash_blocks() {
+fn history_comes_before_an_answer_that_already_streams_and_a_reload_replaces_both() {
+    init_test_theme();
+    let mut app = test_app();
+    let stream = |app: &mut App, text: &str| {
+        app.handle_agent_event(AgentEvent::TextDelta {
+            text: text.to_owned(),
+        });
+    };
+    let history = || {
+        let mut history = Transcript::default();
+        append_user_transcript_message(&mut history, "The saved prompt", "");
+        history
+    };
+    let rows = |app: &App| {
+        cached_rows(&app.transcript, 60)
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+    };
+    let position = |rows: &[String], needle: &str| {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} is rendered: {rows:?}"))
+    };
+
+    stream(&mut app, "First paragraph.\n\nSecond ");
+    app.handle_worker_event(UiEvent::RemoteHistoryLoaded {
+        history: history(),
+        anchor_at: None,
+        prompts: Vec::new(),
+    });
+    stream(&mut app, "paragraph.");
+    let loaded = rows(&app);
+    let first = position(&loaded, "First paragraph.");
+    assert!(position(&loaded, "The saved prompt") < first, "{loaded:?}");
+    assert!(first < position(&loaded, "Second paragraph."), "{loaded:?}");
+
+    app.handle_worker_event(UiEvent::RemoteHistoryReloaded(history()));
+    let reloaded = rows(&app);
+    let prompts = reloaded
+        .iter()
+        .filter(|row| row.contains("The saved prompt"))
+        .count();
+    assert_eq!(prompts, 1, "{reloaded:?}");
+    assert!(
+        !reloaded.iter().any(|row| row.contains("paragraph.")),
+        "{reloaded:?}"
+    );
+}
+
+#[test]
+fn prepending_history_preserves_and_renumbers_bash_blocks() {
     init_test_theme();
     let mut live = Transcript::default();
     live.record_bash_block(BashBlock {
@@ -2033,7 +2083,7 @@ fn merge_history_after_header_preserves_and_renumbers_bash_blocks() {
         truncated: false,
     });
 
-    live.merge_history_after_header(history);
+    live.prepend_history(history);
 
     let texts = cached_rows(&live, 60)
         .iter()

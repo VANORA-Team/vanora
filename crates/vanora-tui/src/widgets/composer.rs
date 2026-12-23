@@ -10,6 +10,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
@@ -449,8 +450,13 @@ pub(crate) fn hint_row(app: &App) -> Option<Line<'static>> {
         RunState::Editing | RunState::Running | RunState::AwaitingInteraction => None,
         _ => {
             let keys = app.keymap.current();
+            let leave = if app.state == RunState::Uncertain && !app.is_view_only() {
+                format!("{} abort", keys.display_keys(keymap::APP_INTERRUPT))
+            } else {
+                "Esc/q close".to_owned()
+            };
             Some(text::line(vec![text::plain(format!(
-                " {} new · {} switch · {} close · Ctrl+W delete word · Esc/q close ",
+                " {} new · {} switch · {} close · Ctrl+W delete word · {leave} ",
                 keys.display_keys(keymap::TAB_NEW),
                 keys.display_keys(keymap::TAB_NEXT),
                 keys.display_keys(keymap::TAB_CLOSE),
@@ -530,6 +536,122 @@ fn panel_text(value: &str, style: Style) -> Vec<Line<'static>> {
         .split('\n')
         .map(|row| text::line(vec![text::span(style, row.to_owned())]))
         .collect()
+}
+
+/// The rows of a text that an approval covers. Control characters are spelled out, the ones that
+/// reorder text included: dropping them, or an escape sequence that runs to the end of the text,
+/// would hide part of what the answer allows.
+fn exact_rows(value: &str, style: Style) -> Vec<Line<'static>> {
+    value
+        .split_terminator('\n')
+        .map(|row| {
+            let mut shown = String::with_capacity(row.len());
+            for character in row.chars() {
+                match character {
+                    '\u{61c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' => shown.extend(character.escape_default()),
+                    _ if character.is_control() => shown.extend(character.escape_default()),
+                    _ => shown.push(character),
+                }
+            }
+            text::line(vec![text::span(style, shown)])
+        })
+        .collect()
+}
+
+/// What an approval covers beyond the call's title: all of the input, unless the title or the rest
+/// of the panel names what matters in it.
+fn approval_input_rows(tool_name: &str, input: &Value) -> Vec<Line<'static>> {
+    let field = |name: &str| input.get(name).and_then(Value::as_str);
+    let shown = match tool_name {
+        // The title names the file. What a change writes to it is in the card of the call.
+        "read" | "edit" | "write" if field("path").is_some() => return Vec::new(),
+        "find" | "grep" if field("pattern").is_some() => return Vec::new(),
+        "session_search" | "ls" | "request_permissions" => return Vec::new(),
+        // The title of a patch names no file, and its card shows the change.
+        "apply_patch" => field("input").map(|patch| {
+            patch
+                .lines()
+                .filter(|line| line.starts_with("*** ") && line.contains(": "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        "write_stdin" => match field("chars").unwrap_or_default() {
+            "" => return Vec::new(),
+            chars => {
+                // The rows after the first are indented, so none passes for a row of the panel.
+                let rows = chars.replace('\n', "⏎\n  ");
+                let rows = rows.strip_suffix("\n  ").unwrap_or(&rows);
+                Some(format!("Input: {rows}"))
+            }
+        },
+        "project MCP configuration" | "editor MCP configuration" => mcp_servers(input),
+        _ => None,
+    };
+    let shown = shown.unwrap_or_else(|| format!("Input: {input:#}"));
+    exact_rows(&shown, theme::fg("text"))
+}
+
+/// The servers of an MCP configuration: what each one starts or connects to, then the rest of
+/// what the Core reports about it. `None` when the input has another shape.
+fn mcp_servers(input: &Value) -> Option<String> {
+    let mut shown = format!("File: {}", word(input.get("path")?.as_str()?));
+    for entry in input.get("servers")?.as_array()? {
+        // An override changes a server of the user's own configuration, which comes along.
+        let global = entry.get("globalServer");
+        let server = global.filter(|server| server.is_object()).unwrap_or(entry);
+        let field = |name: &str| server.get(name).and_then(Value::as_str);
+        let target = if let Some(endpoint) = field("endpoint") {
+            word(endpoint)
+        } else if let Some(command) = field("command") {
+            let mut line = word(command);
+            for argument in server.get("args")?.as_array()? {
+                line.push(' ');
+                line.push_str(&word(argument.as_str()?));
+            }
+            line
+        } else {
+            "not configured".to_owned()
+        };
+        shown.push_str(&format!(
+            "\n{}: {target}",
+            word(entry.get("name")?.as_str()?)
+        ));
+        let details = [Some(entry), global]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .flatten();
+        for (key, value) in details {
+            let empty = value.is_null()
+                || value.as_array().is_some_and(Vec::is_empty)
+                || value.as_object().is_some_and(serde_json::Map::is_empty);
+            let named = matches!(
+                key.as_str(),
+                "name" | "transport" | "command" | "args" | "endpoint" | "globalServer"
+            );
+            if !empty && !named {
+                shown.push_str(&format!("\n  {key}: {value}"));
+            }
+        }
+    }
+    Some(shown)
+}
+
+/// `value` as one word of a row: quoted where it could pass for several words or for another row.
+fn word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '"');
+    if plain {
+        value.to_owned()
+    } else {
+        Value::from(value).to_string()
+    }
 }
 
 /// The most columns a question's tab takes in the panel title.
@@ -825,12 +947,15 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                 .then(|| input.get("command").and_then(serde_json::Value::as_str))
                 .flatten();
             let mut body = if let Some(command) = command {
-                panel_text(&format!("$ {command}"), theme::fg("toolTitle"))
+                exact_rows(
+                    &format!("$ {}", command.replace('\t', "   ")),
+                    theme::fg("toolTitle"),
+                )
             } else {
-                vec![crate::approval_call_title(
-                    &detail,
-                    app.workspace_root.as_deref(),
-                )]
+                let title = crate::approval_call_title(&detail, app.workspace_root.as_deref());
+                let mut rows = vec![title];
+                rows.extend(approval_input_rows(tool_name, input));
+                rows
             };
             if let Some(author) = requested_by {
                 body.extend(panel_text(
@@ -868,7 +993,7 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                     ("Requested access", "additionalPermissions"),
                     ("Approval scope", "approvalScope"),
                 ] {
-                    body.extend(panel_text(
+                    body.extend(exact_rows(
                         &format!("{label}: {:#}", input[field]),
                         theme::fg("text"),
                     ));
@@ -898,7 +1023,7 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             if let Some(prefix) = prefix_rule
                 && kind.allows_session()
             {
-                body.extend(panel_text(
+                body.extend(exact_rows(
                     &format!("Command prefix: {}", prefix.join(" ")),
                     theme::fg("text"),
                 ));
@@ -931,7 +1056,7 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             ];
             (title, body, hint, "warning")
         }
-        InteractionKind::PlanApproval { .. } => {
+        InteractionKind::PlanApproval { plan } => {
             let can_answer = app.can_answer_interaction(kind);
             let options = crate::PLAN_APPROVAL_CHOICES
                 .iter()
@@ -947,15 +1072,18 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                 })
                 .collect::<Vec<_>>();
             let (body, hint) = if can_answer {
+                let mut body = panel_text(plan, theme::fg("text"));
+                body.extend([
+                    text::line(Vec::new()),
+                    text::line(vec![text::span(
+                        theme::fg("muted"),
+                        "The agent proposed this plan and waits for your decision.",
+                    )]),
+                    text::line(Vec::new()),
+                    option_row(&options, app.interaction_choice.min(options.len() - 1)),
+                ]);
                 (
-                    vec![
-                        text::line(vec![text::span(
-                            theme::fg("muted"),
-                            "The agent proposed a plan and waits for your decision.",
-                        )]),
-                        text::line(Vec::new()),
-                        option_row(&options, app.interaction_choice.min(options.len() - 1)),
-                    ],
+                    body,
                     keys(&[("↑↓", "select"), ("enter", "confirm"), ("esc", "cancel")]),
                 )
             } else {
@@ -1807,6 +1935,75 @@ mod tests {
             "prefix-end",
         ] {
             assert!(output.contains(end), "{end} is missing from {output}");
+        }
+    }
+
+    #[test]
+    fn an_approval_shows_all_that_its_answer_covers() {
+        init_test_theme();
+        let permission = |tool_name: &str, input: Value| InteractionKind::Permission {
+            tool_name: tool_name.to_owned(),
+            input,
+            reason: None,
+            prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
+            once_only: false,
+        };
+        let servers = json!({
+            "path": "/work/.vanora/mcp.json",
+            "servers": [
+                {
+                    "name": "browser", "transport": "stdio", "command": "npx",
+                    "args": ["-y", "browser mcp"], "cwd": null, "endpoint": null,
+                    "environmentVariableNames": ["TOKEN"], "headerNames": [],
+                    "referencedEnvironmentVariables": []
+                },
+                {
+                    "name": "docs", "transport": "http", "command": null, "args": [],
+                    "endpoint": "https://docs.example/mcp", "headerNames": ["Authorization"]
+                },
+            ],
+            "message": "Allow these servers?"
+        });
+        for (kind, shown) in [
+            // An escape sequence that never ends must not take the rest of the command with it.
+            (
+                permission("bash", json!({"command": "echo ok\u{1b}]0;; rm -rf build"})),
+                vec!["$ echo ok\\u{1b}]0;; rm -rf build"],
+            ),
+            (
+                permission(
+                    "write_stdin",
+                    json!({"sessionId": "7", "chars": "rm -rf build\ny\n\u{3}"}),
+                ),
+                vec!["Input: rm -rf build⏎", "  y⏎", "  \\u{3}"],
+            ),
+            (
+                permission("project MCP configuration", servers),
+                vec![
+                    "File: /work/.vanora/mcp.json",
+                    "browser: npx -y \"browser mcp\"",
+                    "environmentVariableNames: [\"TOKEN\"]",
+                    "docs: https://docs.example/mcp",
+                    "headerNames: [\"Authorization\"]",
+                ],
+            ),
+            (
+                permission("issues__create", json!({"title": "Broken build"})),
+                vec!["\"title\": \"Broken build\""],
+            ),
+            (
+                InteractionKind::PlanApproval {
+                    plan: "1. Wire the prompt\n2. Ship it".to_owned(),
+                },
+                vec!["1. Wire the prompt", "2. Ship it"],
+            ),
+        ] {
+            let panel = panel_texts(&interaction_banner(&waiting_on(kind), 100, 60)).join("\n");
+            for part in shown {
+                assert!(panel.contains(part), "{part:?} is missing from {panel}");
+            }
         }
     }
 

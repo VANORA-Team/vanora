@@ -1085,7 +1085,8 @@ pub(crate) fn selected_row(rows: &[SidebarRow], selected: Option<&AgentKey>) -> 
 }
 
 /// The body row the panel starts from: the last frame's, moved just enough to keep the selected
-/// entry in view.
+/// entry in view. Until the end of the list shows, the last visible row is taken by the note on
+/// how many rows follow.
 pub(crate) fn sidebar_scroll(
     previous: usize,
     rows: usize,
@@ -1093,12 +1094,13 @@ pub(crate) fn sidebar_scroll(
     selected: Option<usize>,
 ) -> usize {
     let max = rows.saturating_sub(visible);
+    let above_note = visible.saturating_sub(1).max(1);
     let mut scroll = previous.min(max);
     if let Some(selected) = selected {
         if selected < scroll {
             scroll = selected;
-        } else if selected >= scroll + visible {
-            scroll = selected + 1 - visible.max(1);
+        } else if scroll < max && selected >= scroll + above_note {
+            scroll = selected + 1 - above_note;
         }
     }
     scroll.min(max)

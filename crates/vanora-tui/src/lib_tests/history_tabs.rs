@@ -46,15 +46,13 @@ fn a_picked_match_opens_its_session_at_that_match() {
     let (store, session_id, entries) = saved_session(directory.path(), &texts);
     let snapshot = store.load(session_id).unwrap();
 
-    // The tab is built the way a resumed session's is: its history merged under the header, with
-    // the picked entry's place carried through the merge.
+    // The tab is built the way a resumed session's is: its history merged in, with the picked
+    // entry's place carried through the merge.
     let (history, anchor_at) =
         transcript_from_entries(snapshot.active_branch().unwrap(), Some(entries[31]));
     let mut app = test_app();
     app.state = RunState::Editing;
-    app.pending_search_anchor = app
-        .transcript
-        .merge_history_after_header_at(history, anchor_at);
+    app.pending_search_anchor = app.transcript.prepend_history_at(history, anchor_at);
     assert!(app.pending_search_anchor.is_some());
     input::open_transcript_search(&mut app, "gap");
     let tabs = vec![test_tab(1)];

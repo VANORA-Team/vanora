@@ -57,7 +57,13 @@ enum LatexLowerStyle {
 ///
 /// Returns `None` for syntax pi does not support, which the caller answers by keeping the source.
 pub(super) fn render_latex(source: &str, display: bool) -> Option<String> {
-    let characters = source.chars().collect::<Vec<_>>();
+    // Only the parser may write a marker. One in the source would name a layout node of the
+    // author's choice, even the node it sits in.
+    let markers = LATEX_LAYOUT_MARKER_START..=LATEX_NAMED_OPERATOR_END;
+    let characters = source
+        .chars()
+        .filter(|character| !markers.contains(character))
+        .collect::<Vec<_>>();
     let mut nodes = Vec::new();
     let mut depth = LATEX_MAX_DEPTH;
     let mut parser = LatexParser::new(&characters, &mut nodes, display, &mut depth);
@@ -398,7 +404,11 @@ impl<'source, 'nodes> LatexParser<'source, 'nodes> {
                 return format!(" {negated} ");
             }
             let mut characters = value.chars();
-            let Some(first) = characters.next() else {
+            // A stroke through a stacked value would tear its marker apart.
+            let Some(first) = characters
+                .next()
+                .filter(|first| *first != LATEX_LAYOUT_MARKER_START)
+            else {
                 self.supported = false;
                 return String::new();
             };
@@ -1064,7 +1074,9 @@ fn latex_render_layout(source: &str, nodes: &[LatexLayoutNode]) -> LatexLayout {
                     baseline: 0,
                 });
             }
-            layouts.push(latex_node_layout(node, nodes));
+            // A node only holds markers of nodes that were parsed before it. Handing down no others
+            // bounds the recursion.
+            layouts.push(latex_node_layout(node, &nodes[..index]));
             position = end;
             previous = Some(node);
         }
@@ -1138,30 +1150,35 @@ fn latex_node_layout(node: &LatexLayoutNode, nodes: &[LatexLayoutNode]) -> Latex
             lower,
             upper,
         } => {
-            let content_width = display_width(operator)
-                .max(lower.as_deref().map_or(0, display_width))
-                .max(upper.as_deref().map_or(0, display_width));
-            let mut lines = Vec::new();
-            if let Some(upper) = upper {
-                lines.push(format!(
-                    "{} ",
-                    latex_pad_layout_line(upper, content_width, true)
-                ));
-            }
-            lines.push(format!(
-                "{} ",
-                latex_pad_layout_line(operator, content_width, true)
-            ));
-            if let Some(lower) = lower {
-                lines.push(format!(
-                    "{} ",
-                    latex_pad_layout_line(lower, content_width, true)
-                ));
-            }
+            let operator = latex_render_layout(operator, nodes);
+            let upper = upper
+                .as_deref()
+                .map(|upper| latex_render_layout(upper, nodes));
+            let lower = lower
+                .as_deref()
+                .map(|lower| latex_render_layout(lower, nodes));
+            let content_width = operator
+                .width
+                .max(upper.as_ref().map_or(0, |upper| upper.width))
+                .max(lower.as_ref().map_or(0, |lower| lower.width));
+            let upper_rows = upper.as_ref().map_or(0, |upper| upper.lines.len());
+            let baseline = upper_rows + operator.baseline;
+            let lines = upper
+                .iter()
+                .chain([&operator])
+                .chain(&lower)
+                .flat_map(|part| {
+                    // The rows of one part keep their columns, so they are centered as a block.
+                    part.lines.iter().map(move |line| {
+                        let line = latex_pad_layout_line(line, part.width, false);
+                        format!("{} ", latex_pad_layout_line(&line, content_width, true))
+                    })
+                })
+                .collect();
             LatexLayout {
                 lines,
                 width: content_width + 1,
-                baseline: usize::from(upper.is_some()),
+                baseline,
             }
         }
         LatexLayoutNode::Script { lower, upper } => {

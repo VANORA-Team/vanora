@@ -170,6 +170,7 @@ pub(crate) use session_transcript::*;
 pub(crate) use text_util::sanitize_terminal_text;
 pub use trust_prompt::manager::run_workspace_manager;
 use vanora_core::remote::PairingQr;
+pub use vanora_tui_sdk::terminal_io::read_event;
 pub(crate) use workers::*;
 
 /// Whether this argv opens the interactive frontend instead of the headless CLI.

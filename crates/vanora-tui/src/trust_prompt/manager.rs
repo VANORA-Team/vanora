@@ -1,7 +1,6 @@
 //! Local workspace trust management shared by the CLI and an interactive tab.
 
 use crate::*;
-use crossterm::event;
 use vanora_core::runtime::workspace_trust::{
     WorkspaceTrust, WorkspaceTrustStore, resolve_workspace,
 };
@@ -499,7 +498,7 @@ pub fn run_workspace_manager(store: WorkspaceTrustStore, directory: &Path) -> Re
         )?;
         let event = match pending.pop_front() {
             Some(event) => event,
-            None => event::read()?,
+            None => vanora_tui_sdk::terminal_io::read_event()?,
         };
         match event {
             Event::Key(key) if manager.handle_key(key, &keymap) => return Ok(()),

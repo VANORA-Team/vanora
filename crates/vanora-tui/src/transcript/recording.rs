@@ -387,15 +387,8 @@ impl Transcript {
     }
 
     fn append_tool_marker_at_end(&mut self, detail_id: u64) -> usize {
-        let wanted = if self.text.is_empty() {
-            0
-        } else if ends_with_tool_card(&self.text) {
-            1
-        } else {
-            2
-        };
         let mut leading = 0;
-        for _ in trailing_newlines(&self.text)..wanted {
+        for _ in trailing_newlines(&self.text)..separating_newlines(&self.text) {
             self.text.push('\n');
             leading += 1;
         }
@@ -1211,23 +1204,19 @@ impl Transcript {
         }
     }
 
-    pub(crate) fn merge_history_after_header(&mut self, history: Transcript) {
-        self.merge_history_after_header_at(history, None);
+    /// Puts the saved conversation in front of all this transcript holds, which is what arrived
+    /// while the history loaded: the output of a run, and local notices.
+    pub(crate) fn prepend_history(&mut self, history: Transcript) {
+        self.prepend_history_at(history, None);
     }
 
-    pub(crate) fn history_insert_offset(&self) -> usize {
-        self.text
-            .find("\n\n")
-            .map_or(self.text.len(), |index| index + 2)
-    }
-
-    /// [`Transcript::merge_history_after_header`], and where byte `anchor` of `history`'s text
-    /// lands in this transcript's text once merged.
+    /// [`Transcript::prepend_history`], and where byte `anchor` of `history`'s text lands in this
+    /// transcript's text once merged.
     ///
     /// The merge renumbers the markers in the history's text, which can change its length, so
-    /// the anchor moves by the header in front of it and by the renumbering of the text before it.
-    /// `anchor` sits between two entries, so no marker straddles it.
-    pub(crate) fn merge_history_after_header_at(
+    /// the anchor moves by the renumbering of the text before it. `anchor` sits between two
+    /// entries, so no marker straddles it.
+    pub(crate) fn prepend_history_at(
         &mut self,
         mut history: Transcript,
         anchor: Option<usize>,
@@ -1250,7 +1239,6 @@ impl Transcript {
                 }
             }
         }
-        let insert_at = self.history_insert_offset();
         let history_image_preview_count = history.image_preview_count;
         let raster_offset = self.image_rasters.len();
         let kept_rasters = MAX_TRANSCRIPT_IMAGE_PREVIEWS
@@ -1296,38 +1284,47 @@ impl Transcript {
         // One pass renames every marker from the old numbering: renaming them one id at a time
         // copied the whole text per marker, and renamed again a marker whose new id another old
         // marker still had to give up.
-        let history_text = renumber_transcript_markers(
+        let mut history_text = renumber_transcript_markers(
             &history.text,
             &detail_ids,
             &bash_ids,
             preview_offset,
             history_preview_count,
         );
+        // What was written first in an empty transcript lacks the blank row that separates it
+        // from a message above it.
+        if !self.text.is_empty() {
+            let present = trailing_newlines(&history_text)
+                + (self.text.len() - self.text.trim_start_matches('\n').len());
+            for _ in present..separating_newlines(&history_text) {
+                history_text.push('\n');
+            }
+        }
         let anchor = anchor
             .filter(|anchor| history.text.is_char_boundary(*anchor))
             .map(|anchor| {
-                let before = renumber_transcript_markers(
+                renumber_transcript_markers(
                     &history.text[..anchor],
                     &detail_ids,
                     &bash_ids,
                     preview_offset,
                     history_preview_count,
-                );
-                insert_at + before.len()
+                )
+                .len()
             });
         self.image_preview_count = self
             .image_preview_count
             .saturating_add(history_image_preview_count)
             .min(MAX_TRANSCRIPT_IMAGE_PREVIEWS);
-        self.shift_notices(insert_at..insert_at, history_text.len());
-        self.text.insert_str(insert_at, &history_text);
-        self.note_text_rewrite(insert_at..insert_at, history_text.len());
+        self.shift_notices(0..0, history_text.len());
+        self.text.insert_str(0, &history_text);
+        self.note_text_rewrite(0..0, history_text.len());
         self.drop_render_cache();
         self.rebuild_tool_order();
         anchor
     }
 
-    pub(crate) fn replace_history(&mut self, header: String, mut history: Transcript) {
+    pub(crate) fn replace_history(&mut self, mut history: Transcript) {
         let image_previews_enabled = self.image_previews_enabled;
         let image_width_cells = self.image_width_cells;
         let live_bash = self.live_bash.take();
@@ -1335,7 +1332,6 @@ impl Transcript {
         if !image_previews_enabled {
             history.clear_image_previews();
         }
-        history.text.insert_str(0, &header);
         *self = history;
         self.image_previews_enabled = image_previews_enabled;
         self.image_width_cells = image_width_cells;
@@ -1358,6 +1354,18 @@ fn ends_with_tool_card(text: &str) -> bool {
         && trimmed
             .rfind(TRANSCRIPT_MARKER_LEAD)
             .is_some_and(|start| trimmed[start..].starts_with(TOOL_DETAIL_MARKER_PREFIX))
+}
+
+/// The newlines `text` has to end on for a blank row to separate it from what follows. A tool card
+/// brings that row itself.
+fn separating_newlines(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else if ends_with_tool_card(text) {
+        1
+    } else {
+        2
+    }
 }
 
 /// The newlines `text` ends on, looking through the end markers that close a styled, markdown or

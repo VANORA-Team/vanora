@@ -1653,6 +1653,106 @@ fn higher_priority_modals_and_interactions_preempt_open_transcript_search() {
     );
 }
 
+fn permission_request(id: u64) -> UiEvent {
+    UiEvent::Interaction(UiInteractionRequest::Remote {
+        id,
+        kind: InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: json!({ "command": "cargo test" }),
+            reason: None,
+            prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
+            once_only: false,
+        },
+        deferred: false,
+    })
+}
+
+#[test]
+fn typing_goes_on_in_the_draft_when_a_request_appears_between_two_keys() {
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut guard = input::RequestGuard::default();
+    let mut app = test_app();
+    app.state = RunState::Running;
+    assert!(!guard.holds_back(1, &mut app, &key(KeyCode::Char('l')), at(0)));
+    app.insert_char('l');
+
+    // The first key after the request comes before a frame shows it, the others while the typing
+    // goes on: letters that would answer, and the Enter that was to send the message.
+    app.handle_worker_event(permission_request(7));
+    assert!(guard.holds_back(1, &mut app, &key(KeyCode::Char('a')), at(200)));
+    let (_, drawn) = draw_rows(&app, &[], 80, 24);
+    assert_eq!(drawn.request, Some(7));
+    guard.painted(drawn.request.map(|id| (1, id)), at(210));
+    for (code, millis) in [
+        (KeyCode::Char('s'), 900),
+        (KeyCode::Char('t'), 1_700),
+        (KeyCode::Enter, 2_500),
+    ] {
+        assert!(guard.holds_back(1, &mut app, &key(code), at(millis)));
+    }
+    assert_eq!(app.prompt, "last");
+    assert_eq!(app.pending_interactions.len(), 1);
+
+    // After a pause the same letter answers, and the draft is still there.
+    let answer = key(KeyCode::Char('a'));
+    assert!(!guard.holds_back(1, &mut app, &answer, at(3_600)));
+    assert!(matches!(
+        handle_key(&mut app, answer, 80),
+        Action::Respond(InteractionResponse::Permission(
+            PermissionDecision::AllowOnce
+        ))
+    ));
+    assert_eq!(app.prompt, "last");
+}
+
+#[test]
+fn a_key_answers_only_the_request_it_was_pressed_for() {
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let answer = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+    let mut guard = input::RequestGuard::default();
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.handle_worker_event(permission_request(1));
+    app.handle_worker_event(permission_request(2));
+
+    // A reader who looks at a request and presses one key is not held up. The second half of a
+    // double press is neither an answer to the next request nor text.
+    guard.painted(Some((1, 1)), at(0));
+    assert!(!guard.holds_back(1, &mut app, &answer, at(400)));
+    app.respond_to_interaction(InteractionResponse::Permission(
+        PermissionDecision::AllowOnce,
+    ));
+    guard.painted(Some((1, 2)), at(420));
+    assert!(guard.holds_back(1, &mut app, &answer, at(500)));
+    assert!(!guard.holds_back(1, &mut app, &answer, at(900)));
+    assert_eq!(app.prompt, "");
+
+    // A request that puts a question aside does not take the words typed for the question.
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Remote {
+        deferred: true,
+        id: 3,
+        kind: InteractionKind::Question {
+            question: "Which label?".to_owned(),
+            choices: Vec::new(),
+            questions: Vec::new(),
+            target: None,
+        },
+    }));
+    guard.painted(Some((1, 3)), at(5_000));
+    assert!(!guard.holds_back(1, &mut app, &answer, at(5_500)));
+    app.handle_worker_event(permission_request(4));
+    guard.painted(Some((1, 4)), at(5_600));
+    assert!(guard.holds_back(1, &mut app, &answer, at(6_100)));
+    assert_eq!(app.prompt, "");
+}
+
 #[test]
 fn queue_draft_restores_record_undo_and_exit_history_browsing() {
     let mut app = test_app();

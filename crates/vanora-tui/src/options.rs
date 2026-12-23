@@ -92,6 +92,10 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) auto_review: bool,
 
+    /// Enable or disable independent action review for this invocation.
+    #[arg(long, value_name = "MODE", value_parser = ["off", "observe", "suggest"])]
+    pub(crate) action_review: Option<String>,
+
     /// Resume a session stored under `~/.vanora/sessions`.
     #[arg(long)]
     pub(crate) resume: Option<vanora_core::runtime::SessionId>,

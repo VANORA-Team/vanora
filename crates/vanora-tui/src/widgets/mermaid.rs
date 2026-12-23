@@ -2,7 +2,8 @@
 //!
 //! The subset is deliberate: it covers the node shapes and edge spellings the transcript sees
 //! most often, and returns `None` for anything else so the caller keeps the source as a code
-//! block. Rows are returned without the transcript's two-space code indent; the caller adds it.
+//! block. It draws one chain of boxes, so a flowchart that branches, joins or loops is refused too.
+//! Rows are returned without the transcript's two-space code indent; the caller adds it.
 
 use ratatui::text::{Line, Span};
 
@@ -66,10 +67,20 @@ fn parse_graph(source: &str) -> Option<Graph> {
         }
         add_statements(&mut graph, line)?;
     }
-    if graph.nodes.is_empty() {
-        return None;
-    }
-    Some(graph)
+    is_chain(&graph).then_some(graph)
+}
+
+/// Whether the edges connect each node to the one named after it, and nothing else. The rows place
+/// the nodes in that order with an arrow between neighbours, which would be wrong for any other
+/// graph.
+fn is_chain(graph: &Graph) -> bool {
+    graph.edges.len() + 1 == graph.nodes.len()
+        && graph.nodes.windows(2).all(|pair| {
+            graph
+                .edges
+                .iter()
+                .any(|edge| edge.from == pair[0].id && edge.to == pair[1].id)
+        })
 }
 
 fn parse_header(line: &str) -> Option<(Direction, &str)> {
@@ -272,9 +283,9 @@ impl<'a> Cursor<'a> {
             self.position += 3;
             return Some(self.parse_pipe_label());
         }
+        // An open link has no arrowhead, and every connector here draws one.
         if self.rest().starts_with("---") {
-            self.position += 3;
-            return Some(self.parse_pipe_label());
+            return None;
         }
         if let Some(rest) = self.rest().strip_prefix("--") {
             let end = rest.find("-->")?;

@@ -24,6 +24,8 @@ pub(crate) struct DrawnRows {
     pub(crate) picker: PickerMouseHits,
     pub(crate) host_task_tab: Option<usize>,
     pub(crate) host_task_confirmation: Option<String>,
+    /// The request whose panel, or short form, the frame painted above the editor.
+    pub(crate) request: Option<u64>,
     /// The prompt input rows the frame painted, so a click maps back to a prompt cell.
     pub(crate) editor_input: Option<EditorInputHit>,
     /// The visible part of the dock's inline diagnostic and its copy hint.

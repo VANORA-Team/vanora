@@ -576,7 +576,7 @@ pub fn run_history_search(
             if !crossterm::event::poll(wait)? {
                 continue;
             }
-            crossterm::event::read()?
+            vanora_tui_sdk::terminal_io::read_event()?
         };
         if let Event::Resize(width, height) = event {
             size = (width, height);

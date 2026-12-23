@@ -271,6 +271,13 @@ impl App {
                 self.status = sanitize_terminal_text(&status);
             }
             UiEvent::TeamSnapshot(team) => self.apply_team_snapshot(team),
+            UiEvent::TeamChanged(team) => {
+                self.apply_team_snapshot(team);
+                self.status = match &self.team_name {
+                    Some(name) => format!("Joined team {}", sanitize_single_line(name)),
+                    None => "Left the team".to_owned(),
+                };
+            }
             UiEvent::SubagentRuns(runs) => {
                 let was_running = self
                     .subagent_runs
@@ -307,11 +314,10 @@ impl App {
                         );
                     }
                 }
-                if self
-                    .stop_armed
-                    .as_ref()
-                    .is_some_and(|(task_id, _)| !was_running.contains(task_id))
-                {
+                // A workflow stays armed: only its own update tells whether it still runs.
+                if self.stop_armed.as_ref().is_some_and(|(armed, _)| {
+                    !armed.starts_with("wf:") && !was_running.contains(armed)
+                }) {
                     self.stop_armed = None;
                 }
                 self.transcript.sync_subagent_runs(&runs);
@@ -1470,17 +1476,15 @@ impl App {
                     self.add_prompt_history(&prompt);
                 }
                 self.processes_stale |= !history.process_commands.is_empty();
-                let insert_at = self.transcript.history_insert_offset();
                 let previous_len = self.transcript.text.len();
                 if anchor_at.is_some() {
-                    self.pending_search_anchor = self
-                        .transcript
-                        .merge_history_after_header_at(history, anchor_at);
+                    self.pending_search_anchor =
+                        self.transcript.prepend_history_at(history, anchor_at);
                 } else {
-                    self.transcript.merge_history_after_header(history);
+                    self.transcript.prepend_history(history);
                 }
                 let inserted_len = self.transcript.text.len() - previous_len;
-                self.shift_assistant_stream_offsets(insert_at, insert_at + inserted_len);
+                self.shift_assistant_stream_offsets(0, inserted_len);
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status = String::new();
@@ -1490,12 +1494,7 @@ impl App {
             UiEvent::RemoteHistoryReloaded(history) => {
                 self.processes_stale |= !history.process_commands.is_empty();
                 self.reset_transcript_stream();
-                let session_header = self
-                    .transcript
-                    .find("\n\n")
-                    .map(|index| self.transcript[..index + 2].to_owned())
-                    .unwrap_or_default();
-                self.transcript.replace_history(session_header, history);
+                self.transcript.replace_history(history);
                 self.expanded_tool_details.clear();
                 self.toggled_thinking_runs.clear();
                 self.toggled_summary_cards.clear();
@@ -1639,6 +1638,15 @@ impl App {
                             .to_owned();
                 } else {
                     self.update_interaction_status();
+                }
+            }
+            UiEvent::RemoteTurnResumed => {
+                self.remote_turn_uncertain = false;
+                // A request the Core sent again, or a cancel under way, keeps its own state.
+                if self.state == RunState::Uncertain && !self.manual_compaction_uncertain {
+                    self.state = RunState::Running;
+                    self.status =
+                        self.with_uncertain_session_status("The agent is still working".to_owned());
                 }
             }
             UiEvent::RemoteTurnInterrupted => {

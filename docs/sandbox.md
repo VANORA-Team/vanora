@@ -263,8 +263,10 @@ the new settings apply when you exit, including through plan approval.
 
 ### Interactive approvals and rules
 
-Approval prompts show the policy reason, tool justification (when supplied),
-and options:
+Approval prompts show the call, the policy reason, tool justification (when
+supplied), and options. The TUI prints commands, text for a running shell, the
+servers of an MCP file, and the input of tools without a view of their own in
+full, with control characters spelled out. The options are:
 
 - **Allow once**: approves a single call.
 - **Allow this session**: matches the same tool, arguments, working directory,
@@ -276,11 +278,16 @@ and options:
 An explicit `ask` rule requires a fresh decision every time. For an ordinary
 permission prompt with `kind.once_only: true`, use `allow_once` or `deny`.
 
-Scroll long approval details in the TUI with `PageUp`/`PageDown`. In parallel
-tool batches, already-authorized calls keep running while one approval prompt
-is open; prompts are resolved sequentially so a new session or prefix grant can
-cover later calls in the batch. A `bash` call that requests [additional sandbox
-permissions](#additional-sandbox-permissions) always requires separate approval.
+Scroll long approval details in the TUI with `PageUp`/`PageDown`, and expand the
+card of the call, such as the diff of a file change, with `Ctrl+O`. A key answers
+a prompt only once the prompt is on screen and your typing has paused for a
+second. Until then, what you type stays in your draft.
+
+In parallel tool batches, already-authorized calls keep running while one
+approval prompt is open; prompts are resolved sequentially so a new session or
+prefix grant can cover later calls in the batch. A `bash` call that requests
+[additional sandbox permissions](#additional-sandbox-permissions) always
+requires separate approval.
 
 Session grants expire when effective permissions change, plan mode toggles, the
 workspace or executor is replaced, or a session is resumed. Background scripts
