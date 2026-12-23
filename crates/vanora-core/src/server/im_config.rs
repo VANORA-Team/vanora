@@ -859,7 +859,7 @@ mod tests {
             &directory.path().join("grants.sqlite"),
         )
         .unwrap();
-        let config_path = directory.path().join("user/im.json");
+        let config_path = directory.path().join("user").join("im.json");
         TestState {
             _directory: directory,
             config_path,

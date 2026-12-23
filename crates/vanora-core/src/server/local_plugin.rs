@@ -295,13 +295,19 @@ mod tests {
 
     #[test]
     fn validates_local_plugin_paths_before_session_attach() {
-        assert_eq!(
-            validate_plugin_path("  /tmp/desktop-plugin  ").unwrap(),
+        // Windows does not count a path without a drive as absolute.
+        let absolute = if cfg!(windows) {
+            r"C:\tmp\desktop-plugin"
+        } else {
             "/tmp/desktop-plugin"
+        };
+        assert_eq!(
+            validate_plugin_path(&format!("  {absolute}  ")).unwrap(),
+            absolute
         );
         assert!(validate_plugin_path("").is_err());
         assert!(validate_plugin_path("relative/plugin").is_err());
-        assert!(validate_plugin_path("/tmp/bad\0path").is_err());
+        assert!(validate_plugin_path(&format!("{absolute}\0path")).is_err());
     }
 
     #[test]

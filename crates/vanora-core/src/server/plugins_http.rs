@@ -723,6 +723,7 @@ mod tests {
     use super::*;
     use crate::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
     use crate::runtime::plugins::read_plugins_lock;
+    use crate::runtime::workspace_trust::resolve_workspace;
     use crate::runtime::{RunConfig, SessionId, SessionStore, ThinkingSelection};
     use crate::server::SessionManager;
     use axum::Json;
@@ -1694,7 +1695,7 @@ mod tests {
         let test = package_test_state().await;
         let state = test.state.clone();
         let owner = owner_headers(&state);
-        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace = resolve_workspace(&test.workspace).expect("resolve workspace");
         let workspace_text = workspace.to_string_lossy().into_owned();
         let source = test.workspace.join("source-project-demo");
         write_test_plugin(&source, "project-demo", "0.1.0", json!({"tools": []}));
@@ -1720,7 +1721,9 @@ mod tests {
             body["root"].as_str(),
             Some(
                 workspace
-                    .join(".vanora/plugins/project-demo")
+                    .join(".vanora")
+                    .join("plugins")
+                    .join("project-demo")
                     .to_string_lossy()
                     .as_ref()
             )
@@ -2314,7 +2317,7 @@ mod tests {
             .build()
             .expect("HTTP client");
         let owner = state.owner_token.to_string();
-        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace = resolve_workspace(&test.workspace).expect("resolve workspace");
         let workspace_text = workspace.to_string_lossy().into_owned();
         let source = test.workspace.join("source-project-http");
         write_test_plugin(&source, "project-http", "0.1.0", json!({"tools": []}));
@@ -2338,7 +2341,9 @@ mod tests {
             installed["root"].as_str(),
             Some(
                 workspace
-                    .join(".vanora/plugins/project-http")
+                    .join(".vanora")
+                    .join("plugins")
+                    .join("project-http")
                     .to_string_lossy()
                     .as_ref()
             )
@@ -2425,7 +2430,7 @@ mod tests {
             .build()
             .expect("HTTP client");
         let owner = state.owner_token.to_string();
-        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace = resolve_workspace(&test.workspace).expect("resolve workspace");
         let workspace_text = workspace.to_string_lossy().into_owned();
         let settings_path = state.sessions.user_config_dir().join("settings.json");
 
@@ -2586,7 +2591,7 @@ mod tests {
             .build()
             .expect("HTTP client");
         let owner = state.owner_token.to_string();
-        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace = resolve_workspace(&test.workspace).expect("resolve workspace");
         let workspace_text = workspace.to_string_lossy().into_owned();
         let settings_path = state.sessions.user_config_dir().join("settings.json");
 
@@ -2757,7 +2762,7 @@ mod tests {
             .expect("HTTP client");
         let owner = state.owner_token.to_string();
         let user_dir = state.sessions.user_config_dir().to_path_buf();
-        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace = resolve_workspace(&test.workspace).expect("resolve workspace");
         let workspace_text = workspace.to_string_lossy().into_owned();
         let project_lock_dir = workspace.join(".vanora");
 

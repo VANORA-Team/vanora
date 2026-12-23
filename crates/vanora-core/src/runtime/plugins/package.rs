@@ -1436,7 +1436,7 @@ pub async fn set_all_project_plugin_trust(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::plugins::trusted_plugin_hashes;
+    use crate::runtime::{plugins::trusted_plugin_hashes, workspace_trust::resolve_workspace};
 
     fn manifest_json(id: &str, version: &str, permissions: Value) -> Vec<u8> {
         serde_json::to_vec(&json!({
@@ -1713,9 +1713,8 @@ mod tests {
         assert_eq!(project.scope, PluginScope::Project);
         assert_eq!(
             project.root,
-            workspace
-                .canonicalize()
-                .expect("canonical workspace")
+            resolve_workspace(&workspace)
+                .expect("resolve workspace")
                 .join(".vanora/plugins/project-demo")
         );
         let trusted =
@@ -1762,7 +1761,7 @@ mod tests {
         let user_dir = temp.path().join("user");
         fs::create_dir_all(&workspace).expect("create workspace");
         fs::create_dir_all(&user_dir).expect("create user dir");
-        let canonical_workspace = workspace.canonicalize().expect("canonical workspace");
+        let canonical_workspace = resolve_workspace(&workspace).expect("resolve workspace");
         let plugins_dir = canonical_workspace.join(".vanora/plugins");
         let alpha_dir = plugins_dir.join("alpha");
         let beta_dir = plugins_dir.join("beta");
