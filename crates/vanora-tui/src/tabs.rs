@@ -76,12 +76,12 @@ impl Tab {
         }
         app.remote_access = Some(remote.access.clone());
         // A folder on this machine was reviewed in the terminal before the Core opened it, and
-        // `/workspace-trust` manages it; only another host's folder is reviewed here.
+        // `/workspace-trust` manages it. Another host's folder can only be reviewed there.
         if let Some(workspace) = &workspace
             && workspace.trusted.is_none()
             && remote.local.is_none()
         {
-            hosts::review_attached_workspace(&mut app, remote.host.clone(), &workspace.path);
+            hosts::report_unreviewed_workspace(&mut app, remote.host.as_deref(), &workspace.path);
         }
         app.state = RunState::Connecting;
         app.status = "Loading remote session history…".to_owned();

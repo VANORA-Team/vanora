@@ -28,7 +28,7 @@ pub(crate) const MAX_STREAMS: usize = 32;
 /// TLS greeting, which takes one or two, and then waits for the Core's.
 const MAX_EARLY_MESSAGES: usize = 16;
 /// Larger than an offer with the most candidates ICE gathers.
-const MAX_SDP: usize = 64 * 1024;
+pub(crate) const MAX_SDP: usize = 64 * 1024;
 /// How long to wait for the STUN server's answer, after which the candidates
 /// found so far have to do.
 const GATHERING_TIMEOUT: Duration = Duration::from_secs(3);
@@ -355,6 +355,18 @@ pub(crate) mod controller {
     }
 
     impl Description {
+        /// The same description, made as long as an offer may be.
+        pub(crate) fn padded(&self) -> Self {
+            const PADDING: &str = "a=x-padding:0123456789abcdef0123456789abcdef\r\n";
+            // The answer repeats unknown attributes of the media section only.
+            let (session, media) = self.sdp.split_once("\r\nm=").unwrap();
+            let count = (MAX_SDP - self.sdp.len()) / PADDING.len();
+            Self {
+                kind: self.kind,
+                sdp: format!("{session}\r\n{}m={media}", PADDING.repeat(count)),
+            }
+        }
+
         /// The same description with a certificate nobody holds.
         pub(crate) fn with_another_certificate(&self) -> Self {
             let (head, rest) = self.sdp.split_once("a=fingerprint:sha-256 ").unwrap();

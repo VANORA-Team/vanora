@@ -51,7 +51,7 @@ use crate::server::durable::{
 use crate::server::multiplex::connection_websocket;
 use crate::server::remote::session_websocket;
 use crate::server::sync::mutex_lock;
-use crate::server::{session_export, session_history, session_requests};
+use crate::server::{https, session_export, session_history, session_requests};
 
 use anyhow::Context;
 use std::str::FromStr;
@@ -691,7 +691,7 @@ pub async fn serve_inner(
             for listener in std::iter::once(listener).chain(lan_listeners) {
                 let local = listener.local_addr()?;
                 let service = app.clone().layer(axum::Extension(local));
-                let server = axum_server::from_tcp_rustls(listener.into_std()?, tls.0.clone())
+                let server = https::server(listener.into_std()?, tls.0.clone(), lan_pairing)
                     .context("create Vanora HTTPS listener")?
                     .handle(handle.clone())
                     .serve(service.into_make_service_with_connect_info::<std::net::SocketAddr>());

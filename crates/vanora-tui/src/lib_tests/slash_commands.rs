@@ -921,6 +921,29 @@ fn project_plugin_trust_snapshot(
 }
 
 #[test]
+fn a_remote_tab_explains_where_to_decide_about_workspace_trust() {
+    init_test_theme();
+    let mut tab = test_tab(1);
+    tab.remote_workspace = Some("/srv/project".into());
+    let mut dispatch = test_slash_dispatcher();
+    for command in ["trust", "restrict"] {
+        // Asking the other computer would need an async runtime, which this test does not have.
+        assert_eq!(
+            dispatch(
+                std::slice::from_mut(&mut tab),
+                &format!("/workspace-trust {command}")
+            ),
+            SubmissionOutcome::Handled
+        );
+        // The notice wraps between words.
+        let rows = draw_rows(&tab.app, &[test_tab(1)], 100, 40).0.join(" ");
+        let visible = rows.split_whitespace().collect::<Vec<_>>().join(" ");
+        let advice = format!("`vanora workspace-trust {command}` in /srv/project");
+        assert!(visible.contains(&advice), "{visible}");
+    }
+}
+
+#[test]
 fn trust_reports_when_the_project_has_no_plugins() {
     let mut app = test_app();
     app.remote_access = Some(RemoteAccess::Owner);

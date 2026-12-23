@@ -1250,6 +1250,31 @@ async fn provider_auth_rejects_session_grants_and_cancels_unanswered_prompts() {
         "Provider sign-in failed on the Core host. Try again or run /login on the host."
     );
     assert!(!error.contains(input));
+
+    // A peer that goes silent without closing its connection, like a laptop
+    // that falls asleep, releases the login slot too. Nothing reads `silent`,
+    // so it answers no ping.
+    let start = async || {
+        let mut login = owner
+            .login_provider("openai", LoginAuthType::ApiKey)
+            .await
+            .expect("start API key flow");
+        let event = timeout(RESPONSE_TIMEOUT, login.receive_event())
+            .await
+            .expect("prompt timeout")
+            .expect("prompt event");
+        assert!(
+            matches!(event, ProviderAuthEvent::Prompt { .. }),
+            "{event:?}"
+        );
+        login
+    };
+    let silent = start().await;
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    start().await;
+    drop(silent);
     server.stop().await;
 }
 

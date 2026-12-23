@@ -64,7 +64,9 @@ vanora workspace-trust list
 ```
 
 The shortcuts `/workspace-trust status`, `/workspace-trust trust`, and
-`/workspace-trust restrict` apply to the current tab's directory.
+`/workspace-trust restrict` apply to the current tab's directory. A tab on
+[another computer](server.md#workspaces-tabs-and-trust) only shows the
+decision, which has to be made on that computer.
 
 ## Saved sessions
 

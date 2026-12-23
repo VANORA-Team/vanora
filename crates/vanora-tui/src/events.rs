@@ -42,15 +42,9 @@ pub(crate) enum UiEvent {
         path: Option<String>,
         result: std::result::Result<vanora_core::protocol::workspace::HostWorkspace, String>,
     },
-    HostWorkspaceTrustReview {
-        host: Option<Arc<str>>,
-        path: String,
-        result: std::result::Result<vanora_core::protocol::workspace::WorkspaceTrustStatus, String>,
-    },
-    HostWorkspaceTrustChanged {
-        decision: Option<bool>,
-        result: std::result::Result<vanora_core::protocol::workspace::WorkspaceTrustStatus, String>,
-    },
+    HostWorkspaceTrust(
+        std::result::Result<vanora_core::protocol::workspace::WorkspaceTrustStatus, String>,
+    ),
     HostDirectory(Box<hosts::directory::Update>),
     ConfirmCoreRestart {
         active_tasks: Option<usize>,

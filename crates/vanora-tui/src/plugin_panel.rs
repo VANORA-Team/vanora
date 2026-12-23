@@ -157,10 +157,14 @@ impl Target {
             Self::Remote(peer) => {
                 let value = match operation {
                     Operation::List => peer.server_plugins().await?,
-                    Operation::Reload => peer.reload_server_plugins().await?,
+                    Operation::Reload => peer
+                        .reload_server_plugins()
+                        .await
+                        .map_err(managed_on_host)?,
                     Operation::SetEnabled(row) => {
                         peer.set_server_plugin_enabled(&row.id, !row.enabled)
-                            .await?;
+                            .await
+                            .map_err(managed_on_host)?;
                         peer.server_plugins().await?
                     }
                     Operation::Add(_) | Operation::Remove(_) => {
@@ -173,6 +177,19 @@ impl Target {
                 })
             }
         }
+    }
+}
+
+/// A Core that other devices can reach answers a change that comes from one of
+/// them as if it had no such route.
+fn managed_on_host(error: anyhow::Error) -> anyhow::Error {
+    let refused = error
+        .downcast_ref::<vanora_core::remote::RemoteServerHttpError>()
+        .is_some_and(|error| error.status() == 404);
+    if refused {
+        anyhow::anyhow!("Plugins are managed on the Core host")
+    } else {
+        error
     }
 }
 

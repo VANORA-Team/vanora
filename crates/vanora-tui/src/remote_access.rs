@@ -2,7 +2,6 @@
 
 use super::*;
 use vanora_core::remote::{RemoteServerHttpError, RemoteServerHttpErrorCode};
-use vanora_tui_sdk::terminal_io::KeyboardSupport;
 
 pub(crate) async fn choose_remote_session(
     peer: &RemotePeer,
@@ -98,25 +97,6 @@ async fn create_remote_session(peer: &RemotePeer, workspace: Option<&str>) -> Re
         Some(path) => peer.create_workspace_session(path).await,
         None => peer.create_session().await,
     }
-}
-
-/// Returns false if the user left the prompt without choosing a mode.
-pub(crate) async fn review_startup_workspace(
-    peer: &RemotePeer,
-    host: Option<&str>,
-    workspace: vanora_core::protocol::workspace::WorkspaceTrustStatus,
-    keyboard_support: KeyboardSupport,
-) -> Result<bool> {
-    if workspace.trusted.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
-        let path = workspace.path;
-        let Some(trusted) =
-            trust_prompt::prompt_workspace(host.unwrap_or("Remote Core"), &path, keyboard_support)?
-        else {
-            return Ok(false);
-        };
-        peer.set_host_workspace_trust(&path, trusted).await?;
-    }
-    Ok(true)
 }
 
 pub(crate) async fn open_access_panel(

@@ -145,11 +145,8 @@ impl App {
             UiEvent::HostWorkspaceBrowsed { name, path, result } => {
                 crate::hosts::finish_workspace_browse(self, name, path, result);
             }
-            UiEvent::HostWorkspaceTrustReview { host, path, result } => {
-                crate::hosts::finish_workspace_trust_review(self, host, path, result);
-            }
-            UiEvent::HostWorkspaceTrustChanged { decision, result } => {
-                crate::hosts::finish_workspace_trust(self, decision, result);
+            UiEvent::HostWorkspaceTrust(result) => {
+                crate::hosts::finish_workspace_trust(self, result);
             }
             UiEvent::RemoteTabWorkspaceReview(pending) => {
                 crate::hosts::review_pending_workspace(self, pending);

@@ -21,8 +21,11 @@ impl Listen {
 
 impl RemoteOptions {
     pub fn load() -> Result<Self> {
-        let path = crate::runtime::user_settings_path()?;
-        crate::runtime::read_user_settings_value(&path, "remote")?
+        Self::load_from(&crate::runtime::user_settings_path()?)
+    }
+
+    pub(crate) fn load_from(settings: &Path) -> Result<Self> {
+        crate::runtime::read_user_settings_value(settings, "remote")?
             .map(serde_json::from_value)
             .transpose()
             .map(Option::unwrap_or_default)
@@ -42,11 +45,11 @@ impl RemoteOptions {
                     .into_iter()
                     .find(|item| item.id == *interface)
                     .and_then(|item| item.address)
-                    .with_context(|| {
-                        format!(
+                    .ok_or_else(|| {
+                        NoLanAddress(format!(
                             "Listen interface {:?} has no active private IP address",
                             label.as_deref().unwrap_or(interface)
-                        )
+                        ))
                     })?;
                 Ok(Some(SocketAddr::new(ip, *port)))
             }
@@ -102,6 +105,12 @@ pub fn listening_interfaces() -> Result<Vec<NetworkInterface>> {
 /// The port paired devices reach a Core on unless the Remote settings name one.
 pub const DEFAULT_LAN_PORT: u16 = 7717;
 
+/// This computer has no address now that paired devices could reach, as while
+/// it is offline.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct NoLanAddress(String);
+
 /// Where a Core listens for paired devices while Remote is on: the address the
 /// Remote settings name, or else every active private address on
 /// [`DEFAULT_LAN_PORT`], the one the default route uses first.
@@ -155,7 +164,9 @@ fn select_lan_addresses(
             let link_local = matches!(ip, IpAddr::V4(ip) if ip.is_link_local());
             (Some(*ip) != preferred, link_local, ip.is_ipv6())
         })
-        .context("no active private address was found for LAN pairing")?;
+        .ok_or_else(|| {
+            NoLanAddress("no active private address was found for LAN pairing".to_owned())
+        })?;
     addresses.retain(|ip| *ip != primary);
     addresses.sort_unstable();
     addresses.dedup();

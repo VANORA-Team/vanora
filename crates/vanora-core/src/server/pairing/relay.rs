@@ -22,8 +22,8 @@ use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
 
 use super::{
-    INVITE_TTL_SECONDS, PrivateJson, ServerState, authorize, bearer, blocking, fixed_digest_equal,
-    insert_device, mutex_lock, secret, token_digest,
+    INVITE_TTL_SECONDS, PairingDiscovery, PrivateJson, ServerState, authorize, bearer, blocking,
+    fixed_digest_equal, insert_device, mutex_lock, secret, token_digest,
 };
 
 pub(super) fn routes(router: Router<ServerState>) -> Router<ServerState> {
@@ -91,19 +91,39 @@ async fn invite(
     if !discovery.remote.matches(&settings, &options.certificate) {
         return Err(StatusCode::FORBIDDEN);
     }
+    issue(
+        &state,
+        discovery,
+        options.name,
+        options.certificate,
+        auto_approve,
+    )
+    .await
+    .map(private_json)
+}
+
+/// Creates a pairing code that a device can use through this Core's Relay and
+/// at each of its private addresses.
+pub(super) async fn issue(
+    state: &ServerState,
+    discovery: &Arc<PairingDiscovery>,
+    name: String,
+    certificate: String,
+    auto_approve: bool,
+) -> Result<RelayInvitation, StatusCode> {
     let host = discovery
         .ensure_host(&state.grants)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let lan = LanInvitation {
-        name: options.name.clone(),
-        certificate: options.certificate.clone(),
+        name: name.clone(),
+        certificate: certificate.clone(),
         url: format!("https://{}", discovery.address),
         code: secret(),
     };
     let challenge = secret();
     let invitation = host
-        .publish_pairing_code(options.name, options.certificate, challenge.clone())
+        .publish_pairing_code(name, certificate, challenge.clone())
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let code =
@@ -127,8 +147,10 @@ async fn invite(
         pending: None,
     };
     let discovery = Arc::clone(discovery);
-    blocking(move || discovery.advertise(&state.grants, registration, Some(active))).await?;
-    Ok(private_json(invitation))
+    let grants = Arc::clone(&state.grants);
+    blocking(move || discovery.advertise(&grants, discovery.address, registration, Some(active)))
+        .await?;
+    Ok(invitation)
 }
 
 async fn pending(

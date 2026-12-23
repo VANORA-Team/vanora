@@ -15,7 +15,7 @@ use vanora_core::remote::{
     relay::{RelayPairingDecision, RelayPendingDevice},
 };
 
-use super::{trust_prompt::WorkspaceTrustMode, *};
+use super::*;
 
 mod advanced;
 pub(crate) mod devices;
@@ -117,15 +117,10 @@ pub(crate) enum HostPicker {
         host: Arc<str>,
         input: String,
     },
-    WorkspaceTrustLoading {
-        path: String,
-    },
+    /// Asks before `pending` opens in an unreviewed folder of this computer.
     WorkspaceTrust {
-        host: Option<Arc<str>>,
         path: String,
-        attached: bool,
-        pending: Option<Box<session::PendingRemoteTab>>,
-        mode: WorkspaceTrustMode,
+        pending: Box<session::PendingRemoteTab>,
         selected: bool,
     },
 }
@@ -189,11 +184,6 @@ pub(crate) enum HostWorkspaceAction {
     Open {
         host: Arc<str>,
         path: String,
-        decision: Option<bool>,
-    },
-    TrustAttached {
-        path: String,
-        trusted: bool,
     },
     Resume {
         pending: Box<session::PendingRemoteTab>,
@@ -417,7 +407,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
         | HostPicker::Switching { .. }
         | HostPicker::ConfirmRestart { .. }
         | HostPicker::StartingHost(_) => {}
-        HostPicker::WorkspaceLoading { .. } | HostPicker::WorkspaceTrustLoading { .. } => {}
+        HostPicker::WorkspaceLoading { .. } => {}
         HostPicker::WorkspaceBrowser {
             host,
             workspace,
@@ -436,23 +426,10 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
                     });
                 }
                 KeyCode::Enter if *selected == 0 => {
-                    let host = host.clone();
-                    let path = workspace.path.clone();
-                    if workspace.trusted.is_some() {
-                        return Some(Action::HostWorkspace(HostWorkspaceAction::Open {
-                            host,
-                            path,
-                            decision: None,
-                        }));
-                    }
-                    app.host_picker = Some(HostPicker::WorkspaceTrust {
-                        host: Some(host),
-                        path,
-                        attached: false,
-                        pending: None,
-                        mode: WorkspaceTrustMode::Open,
-                        selected: false,
-                    });
+                    return Some(Action::HostWorkspace(HostWorkspaceAction::Open {
+                        host: host.clone(),
+                        path: workspace.path.clone(),
+                    }));
                 }
                 KeyCode::Enter => {
                     let path = if *selected == 1 && workspace.parent.is_some() {
@@ -507,59 +484,18 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             }
             _ => {}
         },
-        HostPicker::WorkspaceTrust {
-            host,
-            path,
-            attached,
-            pending,
-            mode,
-            selected,
-        } => {
+        HostPicker::WorkspaceTrust { selected, .. } => {
             if trust_prompt::workspace_cancel(key) {
-                // Cancelling an open-time prompt for an already-attached remote
-                // session must explicitly persist restricted mode instead of
-                // dismissing the gate while leaving the session active.
-                let restrict_path =
-                    (*attached && matches!(mode, WorkspaceTrustMode::Open)).then(|| path.clone());
-                let had_pending = pending.is_some();
                 app.host_picker = None;
-                if had_pending {
-                    app.search_open = None;
-                    app.status.clear();
-                }
-                return Some(match restrict_path {
-                    Some(path) => Action::HostWorkspace(HostWorkspaceAction::TrustAttached {
-                        path,
-                        trusted: false,
-                    }),
-                    None => Action::None,
-                });
-            }
-            if let Some(trusted) = trust_prompt::workspace_choice(key, selected) {
-                if let Some(pending) = pending.take() {
-                    app.host_picker = None;
-                    return Some(Action::HostWorkspace(HostWorkspaceAction::Resume {
-                        pending,
-                        trusted,
-                    }));
-                }
-                let path = path.clone();
-                if *attached {
-                    let unchanged = matches!(mode, WorkspaceTrustMode::Review(Some(saved)) if *saved == trusted);
-                    app.host_picker = None;
-                    if !unchanged {
-                        return Some(Action::HostWorkspace(HostWorkspaceAction::TrustAttached {
-                            path,
-                            trusted,
-                        }));
-                    }
-                } else if let Some(host) = host.clone() {
-                    return Some(Action::HostWorkspace(HostWorkspaceAction::Open {
-                        host,
-                        path,
-                        decision: Some(trusted),
-                    }));
-                }
+                app.search_open = None;
+                app.status.clear();
+            } else if let Some(trusted) = trust_prompt::workspace_choice(key, selected)
+                && let Some(HostPicker::WorkspaceTrust { pending, .. }) = app.host_picker.take()
+            {
+                return Some(Action::HostWorkspace(HostWorkspaceAction::Resume {
+                    pending,
+                    trusted,
+                }));
             }
         }
     }
@@ -933,9 +869,6 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                 "Enter browse · Ctrl+N create directory · Esc close",
             ));
         }
-        HostPicker::WorkspaceTrustLoading { .. } => {
-            rows.push(row("text", "Checking workspace trust…"));
-        }
         HostPicker::WorkspaceTrust { .. } | HostPicker::ShowInvitation(_) => {
             return HostPickerRows::default();
         }
@@ -948,25 +881,11 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
     }
 }
 
-pub(crate) fn review_attached_workspace(app: &mut App, host: Option<Arc<str>>, path: &str) {
-    app.host_picker = Some(HostPicker::WorkspaceTrust {
-        host,
-        path: path.to_owned(),
-        attached: true,
-        pending: None,
-        mode: WorkspaceTrustMode::Open,
-        selected: false,
-    });
-}
-
 pub(crate) fn review_pending_workspace(app: &mut App, pending: Box<session::PendingRemoteTab>) {
-    if let Some((host, path)) = pending.workspace_review() {
+    if let Some(path) = pending.workspace_review() {
         app.host_picker = Some(HostPicker::WorkspaceTrust {
-            host,
             path: path.to_owned(),
-            attached: false,
-            pending: Some(pending),
-            mode: WorkspaceTrustMode::Open,
+            pending,
             selected: false,
         });
     }
@@ -1547,22 +1466,15 @@ impl Hosts {
                             sanitize_single_line(&format!("Workspace trust · {error:#}"));
                     }
                 } else {
-                    review_remote_workspace(tab, self.mode(tab), event_tx);
+                    remote_workspace_trust_action(tab, self.mode(tab), "", event_tx);
                 }
             }
             HostWorkspaceAction::Browse { host, path, create } => {
                 self.browse_workspace(host, Some(path), create, &mut tabs[*active], event_tx);
             }
-            HostWorkspaceAction::Open {
-                host,
-                path,
-                decision,
-            } => {
-                let requester = &mut tabs[*active];
-                requester.app.host_picker = None;
-                if decision.is_none()
-                    && let Some(selected) = matching_workspace_tab(tabs, &host, &path)
-                {
+            HostWorkspaceAction::Open { host, path } => {
+                tabs[*active].app.host_picker = None;
+                if let Some(selected) = matching_workspace_tab(tabs, &host, &path) {
                     *active = selected;
                     reset_double_key_timers(&mut tabs[selected].app);
                     return;
@@ -1578,27 +1490,9 @@ impl Hosts {
                 let path: Arc<str> = Arc::from(path);
                 if self.pending.insert((host.clone(), path.clone())) {
                     requester.app.status = format!("Connecting to {host}…");
-                    request_host_tab(
-                        peer,
-                        host,
-                        path,
-                        decision,
-                        requester,
-                        *next_tab_id,
-                        event_tx.clone(),
-                    );
+                    request_host_tab(peer, host, path, requester, *next_tab_id, event_tx.clone());
                     *next_tab_id += 1;
                 }
-            }
-            HostWorkspaceAction::TrustAttached { path, trusted } => {
-                let peer = self.mode(&tabs[*active]).peer.clone();
-                set_remote_workspace_trust(
-                    &mut tabs[*active],
-                    &peer,
-                    path,
-                    Some(trusted),
-                    event_tx,
-                );
             }
             HostWorkspaceAction::Resume { pending, trusted } => {
                 pending.confirm(trusted, tabs[*active].id, event_tx.clone());
@@ -1831,7 +1725,6 @@ pub(crate) fn request_host_tab(
     peer: RemotePeer,
     name: Arc<str>,
     path: Arc<str>,
-    decision: Option<bool>,
     requester: &Tab,
     tab_id: usize,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -1841,11 +1734,7 @@ pub(crate) fn request_host_tab(
     tokio::spawn(async move {
         let result = async {
             let remote = RemoteSessionMode::connect(peer, Some(Arc::clone(&name)), keymap).await?;
-            let workspace = if let Some(trusted) = decision {
-                remote.peer.set_host_workspace_trust(&path, trusted).await?
-            } else {
-                remote.peer.host_workspace_trust(&path).await?
-            };
+            let workspace = remote.peer.host_workspace_trust(&path).await?;
             anyhow::ensure!(
                 workspace.path == path.as_ref(),
                 "workspace moved; reopen it by its actual path"
@@ -1917,58 +1806,26 @@ pub(crate) fn finish_workspace_browse(
     }
 }
 
-fn review_remote_workspace(
-    tab: &mut Tab,
-    remote: &RemoteSessionMode,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
-    let Some(path) = tab.remote_workspace.as_deref().map(str::to_owned) else {
-        return;
-    };
-    if remote.access.session_id().is_some() {
-        return;
-    }
-    let peer = remote.peer.clone();
-    let host = remote.host.clone();
-    let event_tx = event_tx.clone();
-    let tab_id = tab.id;
-    tab.app.host_picker = Some(HostPicker::WorkspaceTrustLoading { path: path.clone() });
-    tokio::spawn(async move {
-        let result = peer
-            .host_workspace_trust(&path)
-            .await
-            .map_err(|error| format!("{error:#}"));
-        let _ = event_tx.send((
-            tab_id,
-            UiEvent::HostWorkspaceTrustReview { host, path, result },
-        ));
-    });
+/// Says in the tab that its session does without the project resources of a
+/// folder that nobody reviewed on the other computer.
+pub(crate) fn report_unreviewed_workspace(app: &mut App, host: Option<&str>, path: &str) {
+    app.append_transcript_notice(
+        "warning",
+        format!(
+            "Opened in restricted mode: this folder has not been reviewed, so its project settings and instructions are not loaded. {}",
+            decide_trust_on_host(host, path, "trust")
+        ),
+    );
 }
 
-pub(crate) fn finish_workspace_trust_review(
-    app: &mut App,
-    host: Option<Arc<str>>,
-    path: String,
-    result: std::result::Result<WorkspaceTrustStatus, String>,
-) {
-    if !matches!(&app.host_picker, Some(HostPicker::WorkspaceTrustLoading { path: pending }) if pending == &path)
-    {
-        return;
-    }
-    app.host_picker = None;
-    match result {
-        Ok(status) => {
-            app.host_picker = Some(HostPicker::WorkspaceTrust {
-                host,
-                path: status.path,
-                attached: true,
-                pending: None,
-                mode: WorkspaceTrustMode::Review(status.trusted),
-                selected: status.trusted == Some(true),
-            });
-        }
-        Err(error) => finish_workspace_trust(app, None, Err(error)),
-    }
+/// What to run on the other computer, whose Core takes a decision about its
+/// folders from nowhere else.
+fn decide_trust_on_host(host: Option<&str>, path: &str, command: &str) -> String {
+    format!(
+        "To {command} the folder, run `vanora workspace-trust {command}` in {} on {} itself and reopen the session.",
+        sanitize_single_line(path),
+        host.map_or_else(|| "the Core host".to_owned(), sanitize_single_line),
+    )
 }
 
 pub(crate) fn remote_workspace_trust_action(
@@ -1977,58 +1834,50 @@ pub(crate) fn remote_workspace_trust_action(
     argument: &str,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
-    let decision = match argument.trim() {
-        "" => return review_remote_workspace(tab, remote, event_tx),
-        "status" => None,
-        "trust" => Some(true),
-        "restrict" => Some(false),
+    let Some(path) = tab.remote_workspace.clone() else {
+        tab.app.status = "The remote workspace is unavailable".to_owned();
+        return;
+    };
+    match argument.trim() {
+        "" | "status" => {}
+        command @ ("trust" | "restrict") => {
+            tab.app.append_transcript_notice(
+                "warning",
+                format!(
+                    "Workspace trust cannot be changed from another computer. {}",
+                    decide_trust_on_host(remote.host.as_deref(), &path, command)
+                ),
+            );
+            return;
+        }
         _ => {
             tab.app.status = "Use /workspace-trust [status|trust|restrict]".to_owned();
             return;
         }
-    };
-    let Some(workspace) = tab.remote_workspace.as_deref() else {
-        tab.app.status = "The remote workspace is unavailable".to_owned();
-        return;
-    };
-    set_remote_workspace_trust(tab, &remote.peer, workspace.to_owned(), decision, event_tx);
-}
-
-fn set_remote_workspace_trust(
-    tab: &mut Tab,
-    peer: &RemotePeer,
-    path: String,
-    decision: Option<bool>,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
+    }
     let id = tab.id;
-    let peer = peer.clone();
+    let peer = remote.peer.clone();
     let event_tx = event_tx.clone();
     tab.app.status = "Checking workspace trust on the Core host…".to_owned();
     tokio::spawn(async move {
-        let result = match decision {
-            Some(trusted) => peer.set_host_workspace_trust(&path, trusted).await,
-            None => peer.host_workspace_trust(&path).await,
-        }
-        .map_err(|error| format!("{error:#}"));
-        let _ = event_tx.send((id, UiEvent::HostWorkspaceTrustChanged { decision, result }));
+        let result = peer
+            .host_workspace_trust(&path)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        let _ = event_tx.send((id, UiEvent::HostWorkspaceTrust(result)));
     });
 }
 
 pub(crate) fn finish_workspace_trust(
     app: &mut App,
-    decision: Option<bool>,
     result: std::result::Result<WorkspaceTrustStatus, String>,
 ) {
     app.status = match result {
         Ok(status) => {
-            let state = match (status.trusted, decision) {
-                (Some(true), Some(_)) => {
-                    "Trusted · Project resources load in new or reopened sessions"
-                }
-                (Some(true), None) => "Trusted workspace",
-                (Some(false), _) => "Restricted workspace",
-                (None, _) => "Workspace trust has not been reviewed",
+            let state = match status.trusted {
+                Some(true) => "Trusted workspace",
+                Some(false) => "Restricted workspace",
+                None => "Workspace trust has not been reviewed",
             };
             format!("{state} · {}", sanitize_single_line(&status.path))
         }
@@ -2271,7 +2120,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_picker_preserves_host_paths_and_requires_a_trust_choice() {
+    fn workspace_picker_preserves_host_paths_and_opens_an_unreviewed_folder() {
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         let name = Arc::<str>::from("windows");
         let directory = r"D:\Projects\Build Tools";
@@ -2299,15 +2148,10 @@ mod tests {
                 trusted: None,
             }),
         );
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(
-            handle_picker_key(&mut app, enter),
-            Some(Action::None)
-        ));
-        let open = handle_picker_key(&mut app, enter);
+        let open = handle_picker_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
             open,
-            Some(Action::HostWorkspace(HostWorkspaceAction::Open { host, path, decision: Some(false) }))
+            Some(Action::HostWorkspace(HostWorkspaceAction::Open { host, path }))
                 if host == name && path == directory
         ));
     }
@@ -2329,69 +2173,53 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_attached_workspace_trust_prompt_restricts_the_workspace() {
-        for cancel_key in [
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        ] {
-            let mut app = App::new("test-provider", None, "test-model", String::new(), None);
-            review_attached_workspace(&mut app, Some(Arc::from("build-host")), "/srv/project");
-            let action = handle_picker_key(&mut app, cancel_key);
-            assert!(app.host_picker.is_none());
-            assert!(matches!(
-                action,
-                Some(Action::HostWorkspace(HostWorkspaceAction::TrustAttached {
-                    ref path,
-                    trusted: false,
-                })) if path == "/srv/project"
-            ));
-        }
-    }
-
-    #[test]
-    fn cancelling_unopened_workspace_trust_prompt_cancels_opening() {
-        for cancel_key in [
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        ] {
-            let mut app = App::new("test-provider", None, "test-model", String::new(), None);
-            app.host_picker = Some(HostPicker::WorkspaceTrust {
-                host: Some(Arc::from("build-host")),
-                path: "/srv/project".to_owned(),
-                attached: false,
-                pending: None,
-                mode: WorkspaceTrustMode::Open,
-                selected: true,
-            });
-            let action = handle_picker_key(&mut app, cancel_key);
-            assert!(app.host_picker.is_none());
-            assert!(matches!(action, Some(Action::None)));
-        }
-    }
-
-    #[test]
-    fn cancelling_pending_workspace_trust_prompt_clears_search_open_and_loading_status() {
+    fn a_pending_workspace_trust_prompt_opens_the_tab_with_the_chosen_decision() {
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
-        app.search_open = Some(crate::history_search::HistoryPick {
-            session_id: vanora_core::runtime::SessionId::new(),
-            entry_id: vanora_core::runtime::EntryId::new(),
-            query: "hello".to_owned(),
-        });
-        app.status = "Opening session...".to_owned();
         review_pending_workspace(
             &mut app,
             Box::new(session::PendingRemoteTab::for_test("/srv/project")),
         );
-        let action = handle_picker_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(matches!(action, Some(Action::None)));
+        handle_picker_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(app.host_picker.is_some());
+        let action = handle_picker_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            Some(Action::HostWorkspace(HostWorkspaceAction::Resume {
+                trusted: true,
+                ..
+            }))
+        ));
         assert!(app.host_picker.is_none());
-        assert!(
-            app.search_open.is_none(),
-            "cancelling pending trust prompt must clear stale search_open"
-        );
-        assert!(
-            app.status.is_empty(),
-            "cancelling pending trust prompt must clear loading status"
-        );
+    }
+
+    #[test]
+    fn cancelling_pending_workspace_trust_prompt_clears_search_open_and_loading_status() {
+        for cancel_key in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+            app.search_open = Some(crate::history_search::HistoryPick {
+                session_id: vanora_core::runtime::SessionId::new(),
+                entry_id: vanora_core::runtime::EntryId::new(),
+                query: "hello".to_owned(),
+            });
+            app.status = "Opening session...".to_owned();
+            review_pending_workspace(
+                &mut app,
+                Box::new(session::PendingRemoteTab::for_test("/srv/project")),
+            );
+            let action = handle_picker_key(&mut app, cancel_key);
+            assert!(matches!(action, Some(Action::None)));
+            assert!(app.host_picker.is_none());
+            assert!(
+                app.search_open.is_none(),
+                "cancelling pending trust prompt must clear stale search_open"
+            );
+            assert!(
+                app.status.is_empty(),
+                "cancelling pending trust prompt must clear loading status"
+            );
+        }
     }
 }

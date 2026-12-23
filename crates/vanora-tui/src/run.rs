@@ -693,22 +693,7 @@ async fn run_with_args(
                 .host_workspace(args.remote_workspace.as_deref())
                 .await
             {
-                Ok(workspace) => {
-                    if !remote_access::review_startup_workspace(
-                        &remote.peer,
-                        args.host.as_deref(),
-                        vanora_core::protocol::workspace::WorkspaceTrustStatus {
-                            path: workspace.path.clone(),
-                            trusted: workspace.trusted,
-                        },
-                        keyboard_support,
-                    )
-                    .await?
-                    {
-                        return Ok(());
-                    }
-                    Some(workspace.path)
-                }
+                Ok(workspace) => Some(workspace.path),
                 Err(error)
                     if args.remote_workspace.is_none()
                         && error
@@ -730,18 +715,6 @@ async fn run_with_args(
             workspace.as_deref(),
         )
         .await?;
-        if workspace.is_none()
-            && let Some(workspace) = remote.workspace_for_session(&session_id).await?
-            && !remote_access::review_startup_workspace(
-                &remote.peer,
-                args.host.as_deref(),
-                workspace,
-                keyboard_support,
-            )
-            .await?
-        {
-            return Ok(());
-        }
         let tab = remote
             .open_tab(initial_tab_id, &session_id, event_tx.clone())
             .await?;
@@ -797,7 +770,6 @@ async fn run_with_args(
             {
                 // A previously configured project store is only visible after workspace review.
                 let Some(trusted) = trust_prompt::prompt_workspace(
-                    "Local",
                     &trust.workspace.to_string_lossy(),
                     keyboard_support,
                 )?
@@ -823,7 +795,6 @@ async fn run_with_args(
         }
         if interactive && trust.trusted.is_none() {
             let Some(trusted) = trust_prompt::prompt_workspace(
-                "Local",
                 &trust.workspace.to_string_lossy(),
                 keyboard_support,
             )?

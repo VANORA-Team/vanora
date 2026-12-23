@@ -253,12 +253,7 @@ impl RemoteSessionMode {
             }
             .await;
             match planned {
-                Ok(plan)
-                    if plan
-                        .workspace
-                        .as_ref()
-                        .is_some_and(|workspace| workspace.trusted.is_none()) =>
-                {
+                Ok(plan) if plan.workspace_review().is_some() => {
                     let _ = event_tx
                         .send((requester, UiEvent::RemoteTabWorkspaceReview(Box::new(plan))));
                 }
@@ -289,14 +284,19 @@ impl PendingRemoteTab {
         Self {
             id: 1,
             remote: RemoteSessionMode {
-                host: Some(Arc::from("build-host")),
+                host: None,
                 peer: RemotePeer::new("http://127.0.0.1:1", "tok").unwrap(),
                 access: RemoteAccess::Owner,
                 model_catalog: Arc::new(std::sync::Mutex::new(Arc::new(
                     RemoteModelCatalog::default(),
                 ))),
                 keymap: keymap::KeymapCell::default(),
-                local: None,
+                local: Some(LocalCoreInfo {
+                    shared: None,
+                    overrides: LaunchOverrides::default(),
+                    launch: Vec::new(),
+                    workspace: String::new(),
+                }),
             },
             session_id: SessionId::new().to_string(),
             workspace: Some(vanora_core::protocol::workspace::WorkspaceTrustStatus {
@@ -310,9 +310,13 @@ impl PendingRemoteTab {
         }
     }
 
-    pub(crate) fn workspace_review(&self) -> Option<(Option<Arc<str>>, &str)> {
+    /// The folder on this machine to review before the tab opens. The Core of
+    /// another computer takes that decision from no terminal but its own, and
+    /// opens the folder in restricted mode until then.
+    pub(crate) fn workspace_review(&self) -> Option<&str> {
         let workspace = self.workspace.as_ref()?;
-        Some((self.remote.host.clone(), &workspace.path))
+        (self.remote.local.is_some() && workspace.trusted.is_none())
+            .then_some(workspace.path.as_str())
     }
 
     pub(crate) fn confirm(

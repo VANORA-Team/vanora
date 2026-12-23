@@ -466,6 +466,28 @@ fn remote_turns_on_and_off_in_the_running_shared_core() -> anyhow::Result<()> {
     assert!(on.iter().any(|line| line.starts_with(&lan)), "{on:?}");
     assert_eq!(endpoint()?.pid, started.pid);
 
+    // Desktop asks the Core for a code over the local socket and only shows
+    // it. A device that scans the link pairs with it, and then it is used up.
+    tokio::runtime::Runtime::new()?.block_on(async {
+        use vanora_core::remote::{LanInvitation, LanPairingCode, RemotePeer};
+
+        let socket = vanora_core::server::ipc::local_endpoint_path_for_daemon_file(
+            &project.0.join("daemon.json"),
+        )?;
+        let owner = RemotePeer::local_unix(socket, endpoint()?.token)?;
+        let invitation = owner.create_lan_invitation().await?;
+        let code = LanPairingCode::parse(&invitation.code)?;
+        assert!(owner.pairing_code_active(&code).await?);
+        let link = invitation.qr_text.context("no link to scan")?;
+        let phone = LanInvitation::from_pairing_input(&link)
+            .await?
+            .pair("phone".into())
+            .await?;
+        phone.client()?.access().await?;
+        assert!(!owner.pairing_code_active(&code).await?);
+        anyhow::Ok(())
+    })?;
+
     successful_stdout(core.command().args(["remote-control", "stop"]).output()?);
     let off = status()?;
     assert!(off.iter().any(|line| line == "remote: false"), "{off:?}");

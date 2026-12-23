@@ -90,15 +90,18 @@ path. See [Direct paths](remote-devices.md#direct-paths-p2p) for the protocol.
 
 ### Listen interface
 
-**Listen interface** defaults to **All LAN interfaces**. At startup Core
-listens on port `7717` on each active private IPv4, IPv4 link-local and
+**Listen interface** defaults to **All LAN interfaces**. While Remote is on,
+Core listens on port `7717` on each active private IPv4, IPv4 link-local and
 unique-local IPv6 address, including those on virtual adapters. It skips
-public addresses. The same one-time pairing code works on any of these
-networks. The daemon URL and the CLI's direct QR link prefer the default
-route's LAN address. If a tunnel owns that route and its address is ineligible,
-Core prefers the first active private IPv4 address in system interface order.
-Run `vanora remote-control status` to see the primary URL and any additional
-LAN addresses Core successfully bound.
+public addresses. When these addresses change, for example because the
+computer joins another network, Core follows within a few seconds and keeps
+the connections on addresses that stay. The same one-time pairing code works
+on all networks the computer was on when you created it. The daemon URL and
+the CLI's direct QR link prefer the default route's LAN address. If a tunnel
+owns that route and its address is ineligible, Core prefers the first active
+private IPv4 address in system interface order. Run
+`vanora remote-control status` to see the primary URL and any additional LAN
+addresses Core successfully bound.
 
 To limit access to one network, select its interface and choose **Save**.
 This also lets you select a mesh VPN in `100.64.0.0/10` explicitly.
@@ -146,11 +149,12 @@ Host URLs must use HTTPS (HTTP is allowed on loopback only).
 - `vanora --host build [--workspace /srv/projects/engine]` connects at startup.
 - Each tab is scoped to one host and workspace; `/resume` filters to that
   directory (an explicit full session ID opens its recorded directory).
-- When the TUI starts with an unreviewed remote directory, select a trust mode
-  and press Enter to save it on the Core. Esc, Ctrl+C, or Enter without a
-  selection exits without saving. In a remote tab, `/workspace-trust` and
-  **Host menu → Workspace trust** review that directory on the Core.
-  Revoking trust closes affected workers so sessions reopen in restricted mode.
+- A remote directory that nobody has reviewed opens in
+  [restricted mode](json-mode.md#workspace-trust), and the tab says so. Only
+  the computer that runs the Core decides about trust: run
+  `vanora workspace-trust trust` in the directory there and reopen the
+  session. In a remote tab, `/workspace-trust` and **Host menu → Workspace
+  trust** show the saved decision.
 - Trusted workspaces also surface sessions from their project `sessionDir`.
   Opening one copies it under its original ID into the Core's active store
   (existing Core sessions take precedence for the same ID).
@@ -163,8 +167,12 @@ Workspace & capacity HTTP routes (owner or paired device):
   (with `listRevision`, see [session list changes](#session-list-changes)) or
   create sessions in a directory.
 - `GET /v2/sessions/{session_id}/workspace`: return canonical directory and trust.
-- `GET /v2/workspaces/trust?path=...` / `PUT /v2/workspaces/trust` (`path`,
-  `trusted`): read or update trust (`409` if canonical resolution changed).
+- `GET /v2/workspaces/trust?path=...`: read trust.
+- `PUT /v2/workspaces/trust` (`path`, `trusted`): update trust (`409` if
+  canonical resolution changed). Revoking it closes affected workers so
+  sessions reopen in restricted mode. On a Core that other devices can pair
+  with, only the owner on the same computer can send it; other devices get
+  `404`.
 - `GET /v2/host-capacity?workspace=<path>`: sample OS, architecture, CPU/memory,
   recent CPU usage, filesystem free space, and GPU info (with sampling time).
 

@@ -68,7 +68,7 @@ fn proof_binds_account_both_devices_and_certificate_and_is_single_use() -> Resul
     for seed in [[0; 32], CLIENT] {
         let request = ChallengeRequest::new(&CLIENT)?;
         let duplicate = serde_json::from_value(serde_json::to_value(&request)?)?;
-        let challenge = account.issue(request, &info).unwrap();
+        let challenge = account.issue(request, &info, None).unwrap();
         let answer = Authentication::answer(
             &duplicate,
             challenge,
@@ -84,6 +84,45 @@ fn proof_binds_account_both_devices_and_certificate_and_is_single_use() -> Resul
             account.authenticate(replay, &info),
             Err(StatusCode::UNAUTHORIZED)
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_flood_of_challenges_leaves_the_sign_ins_of_other_addresses_alone() -> Result<()> {
+    let info = DeviceInfo::signed(&[1; 32], "office".into(), certificate()?, None)?;
+    let mut account = Account {
+        key: Some(KEY),
+        ..Default::default()
+    };
+    let issue = |account: &mut Account, peer: [u8; 4]| -> Result<(ChallengeRequest, Challenge)> {
+        let request = ChallengeRequest::new(&CLIENT)?;
+        let duplicate = serde_json::from_value(serde_json::to_value(&request)?)?;
+        let challenge = account
+            .issue(request, &info, Some(peer.into()))
+            .map_err(|status| anyhow::anyhow!("no challenge: {status}"))?;
+        Ok((duplicate, challenge))
+    };
+    let flood = |account: &mut Account| -> Result<()> {
+        for _ in 0..MAX_CHALLENGES {
+            issue(account, [192, 168, 1, 66])?;
+        }
+        Ok(())
+    };
+    flood(&mut account)?;
+    let nearby = issue(&mut account, [192, 168, 1, 20])?;
+    let through_relay = issue(&mut account, [127, 0, 0, 1])?;
+    flood(&mut account)?;
+    for (request, challenge) in [nearby, through_relay] {
+        let answer = Authentication::answer(
+            &request,
+            challenge,
+            &info.host_id,
+            &info.certificate,
+            &KEY,
+            &CLIENT,
+        )?;
+        assert!(account.authenticate(answer, &info).is_ok());
     }
     Ok(())
 }
@@ -133,7 +172,7 @@ impl Core {
         discovery.refresh_account(Some("alice".into()), Some(KEY));
         state.lan_pairing = Some(discovery);
         let app = routes(
-            Router::new()
+            super::super::routes(Router::new())
                 .route(
                     "/v2/health",
                     get(async || {
@@ -245,7 +284,7 @@ fn account_session(core: &Core) -> Result<Session> {
             ..
         } = &mut *current;
         account
-            .issue(request, current_info)
+            .issue(request, current_info, None)
             .map_err(|status| anyhow::anyhow!("issue account challenge failed: {status}"))?
     };
     let answer = Authentication::answer(
@@ -966,7 +1005,7 @@ async fn im_config_routes_are_remote_gated_and_trusted_local_channel_reaches_own
             ..
         } = &mut *current;
         account
-            .issue(request, current_info)
+            .issue(request, current_info, None)
             .map_err(|status| anyhow::anyhow!("issue account challenge failed: {status}"))?
     };
     let answer = Authentication::answer(
@@ -1113,7 +1152,7 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
             ..
         } = &mut *current;
         account
-            .issue(request, current_info)
+            .issue(request, current_info, None)
             .map_err(|status| anyhow::anyhow!("issue account challenge failed: {status}"))?
     };
     let answer = Authentication::answer(
@@ -1146,6 +1185,8 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
         (reqwest::Method::PATCH, "/v2/settings"),
         (reqwest::Method::POST, "/v2/mcp"),
         (reqwest::Method::POST, "/v2/plugins/install"),
+        (reqwest::Method::POST, "/v2/plugins/add"),
+        (reqwest::Method::POST, "/v2/plugins/trust"),
         (reqwest::Method::POST, "/v2/plugins/x/remove"),
         (reqwest::Method::POST, "/v2/models/custom"),
         (reqwest::Method::POST, "/v2/permissions"),
@@ -1173,6 +1214,19 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
             );
         }
     }
+    for (method, path) in [
+        (reqwest::Method::GET, "/v2/workspaces/trust"),
+        (reqwest::Method::POST, "/v2/plugins/x/webhook"),
+    ] {
+        for token in [&session.bearer_token, &grant.bearer_token] {
+            let response = http
+                .request(method.clone(), format!("{url}{path}"))
+                .bearer_auth(token)
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
+        }
+    }
 
     let owner = core.state.owner_token.to_string();
     for (method, path) in [
@@ -1184,6 +1238,8 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
         (reqwest::Method::PATCH, "/v2/settings"),
         (reqwest::Method::POST, "/v2/mcp"),
         (reqwest::Method::POST, "/v2/plugins/install"),
+        (reqwest::Method::POST, "/v2/plugins/add"),
+        (reqwest::Method::POST, "/v2/plugins/trust"),
         (reqwest::Method::POST, "/v2/plugins/x/remove"),
         (reqwest::Method::POST, "/v2/models/custom"),
         (reqwest::Method::POST, "/v2/permissions"),
@@ -1255,7 +1311,7 @@ async fn actual_local_plugin_route_denies_remote_account_and_grant() -> Result<(
             ..
         } = &mut *current;
         account
-            .issue(request, current_info)
+            .issue(request, current_info, None)
             .map_err(|status| anyhow::anyhow!("issue account challenge failed: {status}"))?
     };
     let answer = Authentication::answer(
@@ -1330,8 +1386,14 @@ async fn start_gated_session_control_server(
                 axum::routing::get(|| async { StatusCode::OK }).post(|| async { StatusCode::OK }),
             )
             .route("/v2/plugins/install", post(|| async { StatusCode::OK }))
+            .route("/v2/plugins/add", post(|| async { StatusCode::OK }))
+            .route("/v2/plugins/trust", post(|| async { StatusCode::OK }))
             .route(
                 "/v2/plugins/{plugin_id}/remove",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v2/plugins/{plugin_id}/webhook",
                 post(|| async { StatusCode::OK }),
             )
             .route(

@@ -12,7 +12,9 @@ loopback; enabling Remote makes the running Core also listen on the
 computer's LAN addresses and starts LAN discovery, and disabling Remote
 closes those listeners. Neither restarts the Core. `GET /v2/lan/listeners`
 with the local owner token returns `{"addresses":["<ip>:<port>",...]}`, the
-LAN addresses the Core is listening on, empty while Remote is off.
+LAN addresses the Core is listening on, empty while Remote is off. The
+listeners and the announcement below follow the computer's addresses within
+a few seconds, so the list is also empty while it has no network.
 The optional Relay setting belongs to this computer and survives account
 changes. With Relay off, skip cloud discovery, code lookups and Relay
 connections. Local network pairing and cached account keys work offline.
@@ -96,6 +98,16 @@ pairing request invalidates it on both routes, including while a Relay
 request awaits approval. The owner can revoke the advertised code with
 `DELETE /v2/lan/advertised-invitations/{locator}`. A stale locator leaves
 any newer invitation intact.
+
+A frontend on the host's own computer gets a code to show from
+`POST /v2/lan/invitations` with the local owner token. The reply is
+`{"code":"XXXX-XXXX-XXXX-XXXX-XXXX","qrText":"...","expiresInMs":300000,"expiresAtMs":...}`,
+where `qrText` is the text for the QR. With Relay on, the code works on both
+routes, and a pairing request that comes through Relay can need approval. The
+Core answers 409 with the error code `remote_disabled` while Remote is off,
+or `lan_unavailable` when it has no LAN address and no Relay took the code.
+`HEAD /v2/lan/advertised-invitations/{locator}` with the same token returns
+200 as long as a device can use the code, and 404 after that.
 
 - For a typed code, find `<locator>._vanora-pair._tcp.local.`. `locator` is
   lowercase unpadded base32 of the first ten bytes of

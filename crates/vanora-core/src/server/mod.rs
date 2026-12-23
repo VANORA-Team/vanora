@@ -15,6 +15,7 @@ mod durable;
 mod host_capacity;
 mod host_tasks;
 mod http;
+mod https;
 mod im_config;
 pub mod ipc;
 mod local_plugin;

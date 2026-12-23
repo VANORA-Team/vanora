@@ -1,8 +1,9 @@
 //! Remote admission, account-bound sessions, discovery and host lifecycle.
 
 use std::{
+    cmp::Reverse,
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -17,12 +18,12 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::ServiceInfo;
 use tokio::sync::{Notify, Semaphore, watch};
 
 use super::{
-    PairingDiscovery, PrivateJson, ServerState, SessionGrantStore, authorize, bearer, mutex_lock,
-    token_digest,
+    DeviceRecord, PairingDiscovery, PrivateJson, ServerState, SessionGrantStore, authorize, bearer,
+    mutex_lock, token_digest,
 };
 use crate::client::{
     devices::{
@@ -51,8 +52,15 @@ const MAX_CHALLENGES: usize = 256;
 const MAX_SESSIONS: usize = 1024;
 /// Direct paths one Core negotiates or serves at once.
 const MAX_PEERS: usize = 8;
+/// The largest offer as JSON, where escaping can turn a byte into six.
+const MAX_OFFER_BYTES: usize = 6 * p2p::MAX_SDP + 1024;
 const CHALLENGE_TTL: Duration = Duration::from_secs(60);
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+/// How often the LAN listeners are compared with the computer's addresses.
+const LAN_CHECK: Duration = Duration::from_secs(5);
+/// How long the way a reply takes stays open for it after Remote was turned
+/// off through that way.
+const REPLY_GRACE: Duration = Duration::from_secs(3);
 
 pub(super) struct Remote {
     directory: PathBuf,
@@ -209,9 +217,19 @@ impl Drop for AdmittedUse {
 struct Account {
     subject: Option<String>,
     key: Option<[u8; 32]>,
-    challenges: HashMap<String, (Instant, ChallengeRequest)>,
+    challenges: HashMap<String, PendingChallenge>,
     sessions: HashMap<[u8; 32], Instant>,
+    /// Ends the account's streams when dropped.
     connections: watch::Sender<()>,
+    /// Ends the account's direct paths when dropped.
+    paths: watch::Sender<()>,
+}
+
+struct PendingChallenge {
+    expires: Instant,
+    /// Where the request came from, if not over a local socket.
+    peer: Option<IpAddr>,
+    request: ChallengeRequest,
 }
 
 impl Account {
@@ -219,19 +237,47 @@ impl Account {
         &mut self,
         request: ChallengeRequest,
         info: &DeviceInfo,
+        peer: Option<IpAddr>,
     ) -> Result<Challenge, StatusCode> {
         let key = self.key.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
         let now = Instant::now();
-        self.challenges.retain(|_, (expires, _)| *expires > now);
-        if self.challenges.len() >= MAX_CHALLENGES {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
         let challenge = request
             .issue(info, key)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
-        self.challenges
-            .insert(challenge.challenge.clone(), (now + CHALLENGE_TTL, request));
+        self.challenges.retain(|_, pending| pending.expires > now);
+        if self.challenges.len() >= MAX_CHALLENGES {
+            self.displace_challenge();
+        }
+        self.challenges.insert(
+            challenge.challenge.clone(),
+            PendingChallenge {
+                expires: now + CHALLENGE_TTL,
+                peer,
+                request,
+            },
+        );
         Ok(challenge)
+    }
+
+    /// Drops the oldest challenge of the address that waits for the most.
+    ///
+    /// Anybody on the network can ask for challenges, so a device that floods
+    /// the Core may only displace its own. An address has no limit of its own,
+    /// because everyone who comes through Relay or a direct path shares the
+    /// loopback address.
+    fn displace_challenge(&mut self) {
+        let mut waiting = HashMap::<_, usize>::new();
+        for pending in self.challenges.values() {
+            *waiting.entry(pending.peer).or_default() += 1;
+        }
+        let displaced = self
+            .challenges
+            .iter()
+            .max_by_key(|(_, pending)| (waiting[&pending.peer], Reverse(pending.expires)))
+            .map(|(challenge, _)| challenge.clone());
+        if let Some(challenge) = displaced {
+            self.challenges.remove(&challenge);
+        }
     }
 
     fn authenticate(
@@ -241,13 +287,13 @@ impl Account {
     ) -> Result<Session, StatusCode> {
         let key = self.key.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
         let now = Instant::now();
-        let (_, request) = self
+        let pending = self
             .challenges
             .remove(&answer.challenge)
-            .filter(|(expires, _)| *expires > now)
+            .filter(|pending| pending.expires > now)
             .ok_or(StatusCode::UNAUTHORIZED)?;
         answer
-            .verify(&request, info, key)
+            .verify(&pending.request, info, key)
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
         self.sessions.retain(|_, expires| *expires > now);
         if self.sessions.len() >= MAX_SESSIONS
@@ -348,6 +394,19 @@ impl Remote {
             && current.relay.as_ref() == Some(settings)
             && current.info.certificate == certificate
     }
+
+    /// The name and certificate for an invitation to this Core, and the Relay
+    /// it can go through. `None` while Remote is off.
+    pub(super) fn inviting(&self) -> Option<(String, String, Option<RelaySettings>)> {
+        let current = mutex_lock(&self.current);
+        current.enabled.then(|| {
+            (
+                current.info.name.clone(),
+                current.info.certificate.clone(),
+                current.relay.clone(),
+            )
+        })
+    }
 }
 
 pub(crate) struct Supervisor(tokio::task::JoinSet<()>);
@@ -364,6 +423,7 @@ impl PairingDiscovery {
         let discovery = Arc::clone(self);
         supervisor.0.spawn(async move {
             let mut next_login = Instant::now();
+            let mut unreadable = false;
             loop {
                 if discovery.remote.enabled() {
                     if Instant::now() >= next_login {
@@ -372,17 +432,43 @@ impl PairingDiscovery {
                             let _ = crate::runtime::ensure_account_device_key().await;
                         });
                     }
-                    let (subject, key) = tokio::task::spawn_blocking(crate::runtime::device_login)
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default();
-                    discovery.refresh_account(subject, key);
+                    match tokio::task::spawn_blocking(crate::runtime::device_login).await {
+                        Ok(Ok((subject, key))) => {
+                            unreadable = false;
+                            discovery.refresh_account(subject, key);
+                        }
+                        // Another program can have the credentials open for a
+                        // moment. Only a login that was read and is empty
+                        // means that the user signed out.
+                        Ok(Err(error)) if !unreadable => {
+                            unreadable = true;
+                            eprintln!(
+                                "vanora: Remote keeps its current account, because the credentials cannot be read: {error:#}"
+                            );
+                        }
+                        Ok(Err(_)) | Err(_) => {}
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
+        let discovery = Arc::clone(self);
+        supervisor.0.spawn(async move {
+            loop {
+                tokio::time::sleep(LAN_CHECK).await;
+                let discovery = Arc::clone(&discovery);
+                let _ = tokio::task::spawn_blocking(move || discovery.follow_lan()).await;
+            }
+        });
         supervisor
+    }
+
+    /// Listens on and announces the addresses this computer has now.
+    fn follow_lan(&self) {
+        if let Some(listeners) = self.listeners.get() {
+            listeners.follow();
+            self.advertise_device();
+        }
     }
 
     fn supervise_relay(
@@ -448,17 +534,25 @@ impl PairingDiscovery {
     }
 
     fn advertise_device(&self) {
-        // Only a Core listening on the LAN is announced there.
-        let lan = self.lan_addresses();
-        let Some(port) = lan.first().map(std::net::SocketAddr::port) else {
-            return;
-        };
-        let ips = lan.iter().map(std::net::SocketAddr::ip).collect::<Vec<_>>();
         let mut state = mutex_lock(&self.state);
         let current = mutex_lock(&self.remote.current);
-        if !current.enabled || current.restoring || state.device.is_some() {
+        if !current.enabled || current.restoring {
             return;
         }
+        // Only a Core listening on the LAN is announced there.
+        let addresses = self.lan_addresses();
+        let Some(port) = addresses.first().map(SocketAddr::port) else {
+            state.withdraw_device();
+            return;
+        };
+        if state
+            .device
+            .as_ref()
+            .is_some_and(|device| device.addresses == addresses)
+        {
+            return;
+        }
+        let ips = addresses.iter().map(SocketAddr::ip).collect::<Vec<_>>();
         let id = current.info.host_id.as_str();
         let instance = format!("vanora-{}", &id[..32]);
         let Ok(service) = ServiceInfo::new(
@@ -471,16 +565,11 @@ impl PairingDiscovery {
         ) else {
             return;
         };
-        if state.daemon.is_none() {
-            state.daemon = ServiceDaemon::new().ok();
-        }
-        let fullname = service.get_fullname().to_owned();
-        if state
-            .daemon
-            .as_ref()
-            .is_some_and(|daemon| daemon.register(service).is_ok())
-        {
-            state.device = Some(fullname);
+        if let Some(fullname) = state.announce(service) {
+            state.device = Some(DeviceRecord {
+                fullname,
+                addresses,
+            });
         }
     }
 
@@ -508,10 +597,10 @@ impl PairingDiscovery {
         }
     }
 
-    fn stop_relay(&self, notify_account: bool, drain: Option<Arc<Notify>>) {
+    fn stop_relay(&self, notify_account: bool, reply: Option<PendingReply>) {
         self.relay.clear_invite();
         if let Some(host) = mutex_lock(&self.relay.host).take() {
-            if drain.is_none() {
+            if reply.is_none() {
                 host.stop();
             }
             let acknowledge =
@@ -519,8 +608,8 @@ impl PairingDiscovery {
             let (retiring, retired) = watch::channel(());
             *mutex_lock(&self.relay.retiring) = Some(retired);
             tokio::spawn(async move {
-                if let Some(finished) = drain {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), finished.notified()).await;
+                if let Some(reply) = reply {
+                    reply.sent().await;
                     host.stop();
                 }
                 if let Some(acknowledge) = acknowledge {
@@ -625,12 +714,13 @@ impl PairingDiscovery {
 
     /// Switch to the configuration `next` derives from the current one, if
     /// any. Both happen under one lock, so concurrent updates cannot undo each
-    /// other. Only the connections that depend on what changed are closed.
+    /// other. Only the connections that depend on what changed are closed; the
+    /// Relay tunnel and the direct paths stay until `reply` was sent.
     fn apply(
         &self,
         grants: &SessionGrantStore,
         next: impl FnOnce(&Current) -> Result<Option<Configuration>>,
-        drain: Option<Arc<Notify>>,
+        reply: Option<PendingReply>,
     ) -> Result<bool> {
         let mut state = mutex_lock(&self.state);
         let mut current = mutex_lock(&self.remote.current);
@@ -643,25 +733,35 @@ impl PairingDiscovery {
         else {
             return Ok(false);
         };
+        // Where Remote stays off, the LAN has to stay closed.
+        let was_on = current.enabled;
+        let refused = |error: anyhow::Error| {
+            if !was_on {
+                self.close_lan();
+            }
+            error
+        };
         // A Core started on loopback listens on the LAN only while Remote is
-        // on. Relay needs no LAN listener, so it still works when the Core
-        // cannot listen; without Relay, Remote cannot work and nothing changes.
+        // on. Relay needs no LAN listener, so Remote can be turned on where
+        // the Core cannot listen; without Relay it could not work, and nothing
+        // changes. Once Remote is on, the Core listens as soon as it can.
         if switches.enabled
             && let Err(error) = self.open_lan()
         {
-            if !switches.relay {
-                return Err(error.context("listen on the LAN for paired devices"));
+            if !was_on && !switches.relay {
+                return Err(refused(
+                    error.context("listen on the LAN for paired devices"),
+                ));
             }
-            eprintln!(
-                "vanora: Remote is on through Relay; the Core cannot listen on the LAN: {error:#}"
-            );
+            eprintln!("vanora: Remote is on, but the Core cannot listen on the LAN yet: {error:#}");
         }
         let info = DeviceInfo::signed(
             &self.remote.identity.seed(),
             name,
             current.info.certificate.clone(),
             settings.as_ref().map(|settings| settings.url().to_owned()),
-        )?;
+        )
+        .map_err(refused)?;
         // Start from the saved profile: it holds the Relay to return to and
         // fields this version does not know.
         let mut profile = RemoteProfile {
@@ -678,7 +778,7 @@ impl PairingDiscovery {
         if switches.enabled
             && let Err(error) = persisted
         {
-            return Err(error);
+            return Err(refused(error));
         }
         let off = !switches.enabled;
         let relay_changed = off || switches.relay != current.relay_on || settings != current.relay;
@@ -697,7 +797,7 @@ impl PairingDiscovery {
         // both have to stay for the path to stay. New STUN servers only matter
         // to the next negotiation.
         if relay_changed || !switches.p2p {
-            current.peers.send_replace(());
+            end_paths(std::mem::take(&mut current.peers), reply.as_ref());
         }
         if relay_changed || p2p_changed || stun_changed {
             self.remote.peer_activity.forget_failure();
@@ -715,7 +815,7 @@ impl PairingDiscovery {
                         .relay
                         .as_ref()
                         .is_some_and(RelaySettings::uses_vanora_account),
-                drain,
+                reply.clone(),
             );
         }
         current.enabled = switches.enabled;
@@ -729,14 +829,13 @@ impl PairingDiscovery {
         current.stun = stun;
         if off {
             current.connections.send_replace(());
-            current.account = Account::default();
+            // The account's sessions and streams end now, and only a direct
+            // path stays for the reply it carries.
+            let Account { paths, .. } = std::mem::take(&mut current.account);
+            end_paths(paths, reply.as_ref());
             state.clear();
             self.close_lan();
-            if let Some(fullname) = state.device.take()
-                && let Some(daemon) = state.daemon.as_ref()
-            {
-                let _ = daemon.unregister(&fullname);
-            }
+            state.withdraw_device();
             grants
                 .connection()?
                 .execute("DELETE FROM lan_invitation", [])?;
@@ -746,6 +845,40 @@ impl PairingDiscovery {
         self.advertise_device();
         self.remote.wake.notify_one();
         persisted.map(|_| true)
+    }
+}
+
+/// A reply on its way through a Relay tunnel or a direct path, which must not
+/// close before the reply was sent.
+#[derive(Clone)]
+struct PendingReply(watch::Receiver<()>);
+
+impl PendingReply {
+    /// The reply to a request that came through a tunnel, of which `finished`
+    /// reports the end. A client may leave it open, so that this only waits
+    /// for a moment.
+    fn through(finished: Arc<Notify>) -> Self {
+        let (pending, sent) = watch::channel(());
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(REPLY_GRACE, finished.notified()).await;
+            drop(pending);
+        });
+        Self(sent)
+    }
+
+    async fn sent(mut self) {
+        let _ = self.0.changed().await;
+    }
+}
+
+/// Ends the direct paths that subscribed to `paths` by dropping it, once
+/// `reply` was sent.
+fn end_paths(paths: watch::Sender<()>, reply: Option<&PendingReply>) {
+    if let Some(reply) = reply.cloned() {
+        tokio::spawn(async move {
+            reply.sent().await;
+            drop(paths);
+        });
     }
 }
 
@@ -778,7 +911,10 @@ pub(crate) fn routes(router: Router<ServerState>, state: &ServerState) -> Router
                     crate::protocol::remote::REMOTE_AUTHENTICATE_PATH,
                     post(authenticate),
                 )
-                .route(crate::protocol::remote::REMOTE_PEER_PATH, post(peer_offer))
+                .route(
+                    crate::protocol::remote::REMOTE_PEER_PATH,
+                    post(peer_offer).layer(DefaultBodyLimit::max(MAX_OFFER_BYTES)),
+                )
                 .route(
                     crate::protocol::remote::REMOTE_SETTINGS_PATH,
                     get(get_settings).put(settings),
@@ -824,13 +960,13 @@ fn local_only_management_route(method: &axum::http::Method, path: &str) -> bool 
         ("v2", "mcp") => true,
         ("v2", "models") if third == "custom" => true,
         ("v2", "permissions") => true,
-        ("v2", "workspaces") if third == "trust" => true,
+        // Whoever may browse a workspace sees its trust there too, but only the
+        // local owner decides it.
+        ("v2", "workspaces") if third == "trust" => mutation,
         ("v2", "diagnostics") => true,
-        ("v2", "plugins") => {
-            third == "install"
-                || third == "update"
-                || (mutation && matches!(fourth, "remove" | "trust" | "enable" | "disable"))
-        }
+        // Everything that manages plugins, whichever path it has. Only the
+        // webhooks that the plugins offer are for other computers.
+        ("v2", "plugins") => mutation && fourth != "webhook",
         _ => false,
     }
 }
@@ -897,7 +1033,7 @@ async fn admission(
             if request.uri().path() == "/v2/remote/peer" {
                 request
                     .extensions_mut()
-                    .insert(AccountPeer(current.account.connections.subscribe()));
+                    .insert(AccountPeer(current.account.paths.subscribe()));
             }
             let mut value = HeaderValue::from_str(&format!("Bearer {}", state.owner_token))
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -926,12 +1062,14 @@ async fn device(State(state): State<ServerState>) -> Result<PrivateJson<DeviceIn
 
 async fn challenge(
     State(state): State<ServerState>,
+    connection: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(request): Json<ChallengeRequest>,
 ) -> Result<PrivateJson<Challenge>, StatusCode> {
+    let peer = connection.map(|Extension(ConnectInfo(peer))| peer.ip());
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
     let mut current = mutex_lock(&discovery.remote.current);
     let Current { info, account, .. } = &mut *current;
-    account.issue(request, info).map(private)
+    account.issue(request, info, peer).map(private)
 }
 
 async fn authenticate(
@@ -1175,9 +1313,9 @@ async fn disable(
 ) -> Result<(StatusCode, [(header::HeaderName, &'static str); 1]), StatusCode> {
     authenticate_host(&headers, &state)?;
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
-    let drain = tunnel.map(|Extension(ReplyTunnel(finished))| finished);
+    let reply = tunnel.map(|Extension(ReplyTunnel(finished))| PendingReply::through(finished));
     super::blocking(move || {
-        discovery.apply(&state.grants, |current| Ok(Some(current.off())), drain)
+        discovery.apply(&state.grants, |current| Ok(Some(current.off())), reply)
     })
     .await?;
     Ok((StatusCode::NO_CONTENT, [(header::CONNECTION, "close")]))

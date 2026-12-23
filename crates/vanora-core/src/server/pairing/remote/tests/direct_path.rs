@@ -1,5 +1,6 @@
-//! Direct P2P paths and the Relay tunnel a session falls back to, over real
-//! loopback UDP, WebRTC, TLS and WebSocket connections.
+//! Direct P2P paths and the Relay tunnel a session falls back to or a device
+//! pairs through, over real loopback UDP, WebRTC, TLS and WebSocket
+//! connections.
 
 use axum::{
     extract::{
@@ -21,7 +22,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    client::RemoteSessionReader,
+    client::{LanPairingCode, RemoteSessionReader},
     protocol::{
         InteractionKind, InteractionRequestMessage, InteractionResponse, PermissionDecision,
         RpcCommand, RpcInputRecord, RpcOutputRecord,
@@ -183,9 +184,12 @@ async fn a_session_continues_on_a_direct_path_until_p2p_or_the_account_goes() ->
     );
 
     // A controller that never connects is a negotiation, not a connection,
-    // and switching P2P off ends it.
+    // and switching P2P off ends it. Its offer is as long as the contract
+    // allows.
     let absent = Offered::new(Some(&stun[0])).await?;
-    account.offer_direct_path(absent.description()).await?;
+    account
+        .offer_direct_path(&absent.description().padded())
+        .await?;
     let local = core.local()?;
     assert_eq!(peers(&local.remote_settings().await?), (1, false, 0));
     local
@@ -255,6 +259,15 @@ async fn a_session_continues_on_a_direct_path_until_p2p_or_the_account_goes() ->
         )
     );
     assert!(account.access().await.is_err());
+
+    // Turning Remote off through a direct path closes it only after the reply.
+    core.discovery()
+        .refresh_account(Some("alice".into()), Some(KEY));
+    let account = core.sign_in(&core.direct("probe")?).await?;
+    let path = direct_path(&core, &account, &stun).await?;
+    path.peer.disable_remote().await?;
+    timeout(WAIT, path.closed).await???;
+    assert!(!local.remote_settings().await?.switches.enabled);
     Ok(())
 }
 
@@ -264,6 +277,48 @@ async fn a_session_continues_on_a_direct_path_until_p2p_or_the_account_goes() ->
 struct Relay {
     control: Mutex<Option<mpsc::UnboundedSender<Value>>>,
     clients: Mutex<HashMap<String, oneshot::Sender<WebSocket>>>,
+    /// What a device that looks a pairing code up gets, by the code's ID.
+    invitations: Mutex<HashMap<String, Value>>,
+}
+
+impl Relay {
+    async fn start(tasks: &mut JoinSet<()>) -> Result<SocketAddr> {
+        let app = Router::new()
+            .route("/ws", get(relay_socket))
+            .route("/pairing/lookup", post(relay_lookup))
+            .with_state(Arc::new(Self::default()));
+        serve(tasks, app).await
+    }
+
+    /// Take the pairing code that `host` registers on its Control socket.
+    fn register(&self, host: &str, command: &Value) {
+        if command["type"] != "register_pair_invite" {
+            return;
+        }
+        let key = command["invitePublicKey"].as_str().expect("invite key");
+        let key = STANDARD.decode(key).expect("invite key");
+        let id = HEXLOWER.encode(digest(&SHA256, &key).as_ref());
+        let invitation = json!({"hostId": host, "sealedInvitation": command["sealedInvitation"]});
+        mutex_lock(&self.invitations).insert(id.clone(), invitation);
+        let control = mutex_lock(&self.control);
+        let _ = control.as_ref().expect("control socket").send(json!({
+            "type": "pair_invite_registered",
+            "inviteId": id,
+            "lookupAvailable": true,
+        }));
+    }
+}
+
+async fn relay_lookup(
+    State(relay): State<Arc<Relay>>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    let id = request["inviteId"].as_str().expect("invite ID");
+    mutex_lock(&relay.invitations)
+        .get(id)
+        .cloned()
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn relay_socket(
@@ -273,7 +328,7 @@ async fn relay_socket(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     // Like a Relay from before standby sockets.
-    if query.contains_key("mode") {
+    if query.get("mode").is_some_and(|mode| mode == "standby") {
         return StatusCode::BAD_REQUEST.into_response();
     }
     upgrade
@@ -292,6 +347,7 @@ async fn relay_socket(
                         .send(json!({
                             "type": "connected",
                             "connectionId": id,
+                            "mode": query.get("mode"),
                             "peerHostId": HEXLOWER.encode(digest(&SHA256, &key).as_ref()),
                         }))
                         .is_ok()
@@ -314,7 +370,14 @@ async fn relay_socket(
                             let frame = Message::Text(frame.to_string().into());
                             if socket.send(frame).await.is_err() { return }
                         }
-                        message = socket.recv() => if !matches!(message, Some(Ok(_))) { return }
+                        message = socket.recv() => match message {
+                            Some(Ok(Message::Text(text))) => relay.register(
+                                &query["hostId"],
+                                &serde_json::from_str(text.as_str()).expect("a command"),
+                            ),
+                            Some(Ok(_)) => {}
+                            _ => return,
+                        }
                     }
                 }
             }
@@ -417,13 +480,7 @@ async fn a_failed_negotiation_leaves_the_session_and_its_approval_on_the_relay_t
         Router::new().route("/v1/chat/completions", post(model_reply)),
     )
     .await?;
-    let relay = serve(
-        &mut fixtures,
-        Router::new()
-            .route("/ws", get(relay_socket))
-            .with_state(Arc::new(Relay::default())),
-    )
-    .await?;
+    let relay = Relay::start(&mut fixtures).await?;
     // It receives requests and never answers, as when UDP is blocked.
     let silent = UdpSocket::bind("127.0.0.1:0").await?;
     let blocked = vec![silent.local_addr()?.to_string()];
@@ -543,5 +600,41 @@ async fn a_failed_negotiation_leaves_the_session_and_its_approval_on_the_relay_t
     assert_eq!(status.relay.state.as_deref(), Some("off"));
     assert!(status.switches.enabled);
     core.state.sessions.shutdown_workers().await?;
+    Ok(())
+}
+
+/// Desktop asks the Core for a code and only shows it, where the terminal
+/// makes the invitation itself.
+#[tokio::test]
+async fn a_code_for_another_frontend_pairs_one_device_through_relay() -> Result<()> {
+    let mut fixtures = JoinSet::new();
+    let relay = RelaySettings::test_account(Relay::start(&mut fixtures).await?);
+    let core = Core::start().await?;
+    core.enable(Some(relay.clone()))?;
+    core.discovery()
+        .connect_host(&core.state.grants, LOGIN)
+        .await?;
+    let config = core.state.sessions.user_config_dir();
+    std::fs::create_dir_all(config)?;
+    std::fs::write(
+        config.join("settings.json"),
+        r#"{"remote":{"relay_auto_approve_same_account":true}}"#,
+    )?;
+
+    let owner = core.local()?;
+    let invitation = owner.create_lan_invitation().await?;
+    assert_eq!(invitation.qr_text.as_deref(), Some(&*invitation.code));
+    let code = LanPairingCode::parse(&invitation.code)?;
+    assert!(owner.pairing_code_active(&code).await?);
+
+    let (name, phone) = relay::RelayPairingCode::parse(&invitation.code)?
+        .pair(&relay, "phone".into(), LOGIN)
+        .await?;
+    assert_eq!(name, "office");
+    assert!(matches!(
+        phone.peer(&relay, LOGIN)?.access().await?,
+        RemoteAccess::Paired { .. }
+    ));
+    assert!(!owner.pairing_code_active(&code).await?);
     Ok(())
 }

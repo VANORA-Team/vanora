@@ -25,13 +25,6 @@ use super::{sanitize_single_line, theme, widgets::text};
 
 pub(crate) mod manager;
 
-#[derive(Clone, Copy)]
-pub(crate) enum WorkspaceTrustMode {
-    Startup,
-    Open,
-    Review(Option<bool>),
-}
-
 pub(crate) enum WorkspaceTrustPrompt {
     Manage(Box<manager::Manager>),
 }
@@ -103,47 +96,20 @@ struct Dialog {
     hits: HitRows,
 }
 
-fn workspace_rows(
-    host: &str,
-    path: &str,
-    mode: WorkspaceTrustMode,
-    selected: Option<bool>,
-    restricted_on_escape: bool,
-    width: u16,
-) -> Dialog {
+fn workspace_rows(path: &str, selected: Option<bool>, escape: &str, width: u16) -> Dialog {
     let mut targets = Vec::new();
     let inner = usize::from(width.clamp(6, 72)) - text::FRAME_COLUMNS;
-    let mut body = workspace_location(host, path, inner);
-    let (title, restricted, trusted, confirm) = match mode {
-        WorkspaceTrustMode::Startup | WorkspaceTrustMode::Open => (
-            "Trust this workspace?",
-            "Open in restricted mode",
-            "Trust and open",
-            "Enter open",
-        ),
-        WorkspaceTrustMode::Review(saved) => {
-            let state = match saved {
-                Some(true) => "Trusted",
-                Some(false) => "Restricted",
-                None => "Unreviewed",
-            };
-            body.push(Line::styled(
-                format!("Saved decision  {state}"),
-                theme::fg("muted"),
-            ));
-            ("Workspace trust", "Restricted", "Trusted", "Enter save")
-        }
-    };
+    let mut body = workspace_location("Local", path, inner);
     body.push(Line::default());
     for (choice, label, explanation) in [
         (
             false,
-            restricted,
+            "Open in restricted mode",
             "Use your user-level settings for this folder.",
         ),
         (
             true,
-            trusted,
+            "Trust and open",
             "Load this folder’s project settings and instructions.",
         ),
     ] {
@@ -152,22 +118,15 @@ fn workspace_rows(
         push_option(&mut body, inner, active, label, explanation);
     }
     body.push(Line::default());
-    let escape = if matches!(mode, WorkspaceTrustMode::Startup) {
-        "Esc exit"
-    } else if restricted_on_escape {
-        "Esc restricted"
-    } else {
-        "Esc cancel"
-    };
     body.push(Line::styled(
         if selected.is_none() {
             "↑/↓ select · Enter / Esc exit without saving".to_owned()
         } else {
-            format!("↑/↓ select · {confirm} · {escape}")
+            format!("↑/↓ select · Enter open · {escape}")
         },
         theme::fg("dim"),
     ));
-    framed(title, &body, None, inner, targets)
+    framed("Trust this workspace?", &body, None, inner, targets)
 }
 
 fn workspace_location(host: &str, path: &str, inner: usize) -> Vec<Line<'static>> {
@@ -254,24 +213,10 @@ pub(crate) fn draw_workspace_dialog(
 ) -> bool {
     if let Some(WorkspaceTrustPrompt::Manage(manager)) = &app.local_workspace_trust {
         manager.draw(frame, offset);
-    } else if let Some(super::hosts::HostPicker::WorkspaceTrust {
-        host,
-        path,
-        attached,
-        mode,
-        selected,
-        ..
-    }) = &app.host_picker
+    } else if let Some(super::hosts::HostPicker::WorkspaceTrust { path, selected, .. }) =
+        &app.host_picker
     {
-        let restricted_on_escape = *attached && matches!(mode, WorkspaceTrustMode::Open);
-        paint_workspace_dialog(
-            frame,
-            host.as_deref().unwrap_or("Remote Core"),
-            path,
-            *mode,
-            Some(*selected),
-            restricted_on_escape,
-        );
+        paint_workspace_dialog(frame, path, Some(*selected), "Esc cancel");
     } else {
         return false;
     }
@@ -280,15 +225,13 @@ pub(crate) fn draw_workspace_dialog(
 
 fn paint_workspace_dialog(
     frame: &mut ratatui::Frame<'_>,
-    host: &str,
     path: &str,
-    mode: WorkspaceTrustMode,
     selected: Option<bool>,
-    restricted_on_escape: bool,
+    escape: &str,
 ) -> HitRows {
     let area = frame.area();
     let width = area.width.min(72);
-    let rows = workspace_rows(host, path, mode, selected, restricted_on_escape, width);
+    let rows = workspace_rows(path, selected, escape, width);
     paint_rows(frame, rows, width)
 }
 
@@ -380,7 +323,6 @@ pub(crate) fn prompt(entries: &[(String, String)]) -> io::Result<TrustPromptChoi
 /// Only an explicit decision may be saved. Returning `None` stops startup before
 /// the session opens, including when a pending resume would load project settings.
 pub(crate) fn prompt_workspace(
-    host: &str,
     path: &str,
     keyboard_support: KeyboardSupport,
 ) -> Result<Option<bool>> {
@@ -406,14 +348,7 @@ pub(crate) fn prompt_workspace(
             terminal::size()?,
             |_| Vec::new(),
             |frame| {
-                hits = paint_workspace_dialog(
-                    frame,
-                    host,
-                    path,
-                    WorkspaceTrustMode::Startup,
-                    selected,
-                    false,
-                );
+                hits = paint_workspace_dialog(frame, path, selected, "Esc exit");
             },
             |_| Vec::new(),
         )?;
@@ -686,16 +621,9 @@ mod tests {
     }
 
     #[test]
-    fn workspace_trust_panel_shows_host_directory_and_saved_decision() {
+    fn workspace_trust_panel_marks_the_selected_choice_in_a_narrow_terminal() {
         crate::widgets::init_test_theme();
-        let Dialog { rows, .. } = workspace_rows(
-            "build-win",
-            r"C:\work\engine",
-            WorkspaceTrustMode::Review(Some(false)),
-            Some(false),
-            false,
-            44,
-        );
+        let Dialog { rows, .. } = workspace_rows(r"C:\work\engine", Some(false), "Esc cancel", 44);
         assert!(rows.iter().all(|row| super::text::line_width(row) <= 44));
         assert!(
             rows.iter().any(|row| row.to_string().starts_with("│ ›")),

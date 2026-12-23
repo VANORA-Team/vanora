@@ -12,14 +12,16 @@ use crate::protocol::lan::{
     INVITE_TTL_SECONDS, MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairedDevice, PairingChallenge,
     PairingRegistration, PairingResponse, is_direct_ip,
 };
+use crate::remote::{LanInvitation, LanPairingCode, LanPairingInvitation, RemoteOptions};
 use anyhow::{Result, anyhow};
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
@@ -27,6 +29,7 @@ use crate::server::{
     ServerState,
     access::{authorize, bearer},
     grants::{SessionGrantStore, now_ms, token_digest},
+    session_http_error_response,
     sync::mutex_lock,
 };
 
@@ -206,11 +209,11 @@ pub(crate) struct PairingDiscovery {
     /// The listener the Core started with. Relay tunnels and peer
     /// connections reach the Core through it.
     address: SocketAddr,
-    /// The private addresses paired devices can reach now, primary first. A
-    /// Core started on a private address has them for its lifetime; one
-    /// started on loopback gains them while Remote is on.
-    lan: Mutex<Vec<SocketAddr>>,
-    /// Opens and closes the LAN listeners of a Core started on loopback.
+    /// The private addresses a Core started on one of them listens on for its
+    /// lifetime, primary first.
+    lan: Vec<SocketAddr>,
+    /// The LAN listeners of a Core started on loopback, open while Remote is
+    /// on.
     listeners: std::sync::OnceLock<listeners::LanListeners>,
     state: Mutex<DiscoveryState>,
     relay: relay::RelayPairing,
@@ -220,8 +223,14 @@ pub(crate) struct PairingDiscovery {
 #[derive(Default)]
 struct DiscoveryState {
     daemon: Option<ServiceDaemon>,
-    device: Option<String>,
+    device: Option<DeviceRecord>,
     active: Option<Advertisement>,
+}
+
+/// How this computer is announced to its owner's other devices.
+struct DeviceRecord {
+    fullname: String,
+    addresses: Vec<SocketAddr>,
 }
 
 struct Advertisement {
@@ -247,6 +256,36 @@ impl DiscoveryState {
         if let Some(active) = self.active.take() {
             active.expires.abort();
         }
+    }
+
+    fn withdraw_device(&mut self) {
+        if let Some(device) = self.device.take()
+            && let Some(daemon) = &self.daemon
+        {
+            let _ = daemon.unregister(&device.fullname);
+        }
+    }
+
+    /// Announces `service` at its addresses, in place of an earlier record of
+    /// the same name, and returns its full name.
+    fn announce(&mut self, mut service: ServiceInfo) -> Option<String> {
+        // The daemon notices a new interface later than the Core does, and
+        // then announces only the services that follow the interfaces there.
+        service.set_interfaces(
+            service
+                .get_addresses()
+                .iter()
+                .copied()
+                .map(IfKind::Addr)
+                .collect(),
+        );
+        let service = service.enable_addr_auto();
+        let fullname = service.get_fullname().to_owned();
+        if self.daemon.is_none() {
+            self.daemon = ServiceDaemon::new().ok();
+        }
+        self.daemon.as_ref()?.register(service).ok()?;
+        Some(fullname)
     }
 }
 
@@ -277,7 +316,7 @@ impl PairingDiscovery {
         };
         Ok(Self {
             address,
-            lan: Mutex::new(lan),
+            lan,
             listeners: std::sync::OnceLock::new(),
             state: Mutex::default(),
             relay: relay::RelayPairing {
@@ -288,15 +327,19 @@ impl PairingDiscovery {
         })
     }
 
-    /// The private addresses paired devices can reach now, primary first.
+    /// The private addresses paired devices can reach now, primary first. A
+    /// Core started on loopback has none while Remote is off.
     pub(crate) fn lan_addresses(&self) -> Vec<SocketAddr> {
-        mutex_lock(&self.lan).clone()
+        match self.listeners.get() {
+            Some(listeners) => listeners.addresses(),
+            None => self.lan.clone(),
+        }
     }
 
     /// Whether `ip` is one of this Core's own listening addresses, so a
     /// connection from it comes from this computer.
     fn is_own_ip(&self, ip: IpAddr) -> bool {
-        ip == self.address.ip() || mutex_lock(&self.lan).iter().any(|lan| lan.ip() == ip)
+        ip == self.address.ip() || self.lan_addresses().iter().any(|lan| lan.ip() == ip)
     }
 
     /// Installs the LAN listeners of a Core started on loopback and opens
@@ -308,49 +351,37 @@ impl PairingDiscovery {
         if self.remote.enabled()
             && let Err(error) = self.open_lan()
         {
-            eprintln!("vanora: Remote is on, but the Core cannot listen on the LAN: {error:#}");
+            eprintln!("vanora: Remote is on, but the Core cannot listen on the LAN yet: {error:#}");
         }
     }
 
     /// Listens on the LAN for a Core started on loopback. A Core started on
     /// a private address already does.
     fn open_lan(&self) -> Result<()> {
-        let Some(listeners) = self.listeners.get() else {
-            return Ok(());
-        };
-        let mut lan = mutex_lock(&self.lan);
-        if lan.is_empty() {
-            *lan = listeners.open()?;
-        }
-        Ok(())
+        self.listeners
+            .get()
+            .map_or(Ok(()), listeners::LanListeners::open)
     }
 
     /// Stops listening on the LAN, for a Core started on loopback.
     pub(crate) fn close_lan(&self) {
         if let Some(listeners) = self.listeners.get() {
             listeners.close();
-            mutex_lock(&self.lan).clear();
         }
     }
 
+    /// Makes the invitation in `registration` available to nearby devices.
+    /// Each fetches the one that names the listener it reached, which is
+    /// `primary` for the registration's own.
     fn advertise(
         self: &Arc<Self>,
         grants: &SessionGrantStore,
+        primary: SocketAddr,
         registration: PairingRegistration,
         relay: Option<relay::ActiveInvitation>,
     ) -> Result<()> {
         let request = registration.advertisement;
         let mut invitations = registration.additional_invitations;
-        // A device fetches its invitation through the listener it reached: a
-        // Relay invitation names the Core's own listener, a LAN invitation the
-        // primary LAN address.
-        let primary = match &relay {
-            Some(_) => self.address,
-            None => mutex_lock(&self.lan)
-                .first()
-                .copied()
-                .unwrap_or(self.address),
-        };
         invitations.insert(primary, request.sealed_invitation);
         let mut state = mutex_lock(&self.state);
         anyhow::ensure!(self.remote.enabled(), "Remote is off");
@@ -416,32 +447,93 @@ impl PairingDiscovery {
             ServiceInfo::new(PAIRING_SERVICE, locator, &host, ips.as_slice(), port, None).ok()?;
         // Each DNS instance uses a fresh random locator.
         service.set_requires_probe(false);
-        let fullname = service.get_fullname().to_owned();
-        if state.daemon.is_none() {
-            state.daemon = ServiceDaemon::new().ok();
-        }
-        state.daemon.as_ref()?.register(service).ok()?;
-        Some(fullname)
+        state.announce(service)
     }
 }
 
 type PrivateJson<T> = ([(header::HeaderName, &'static str); 1], Json<T>);
 
+/// Creates the pairing code a frontend shows its user, the same one the
+/// terminal would: with Relay on, the code works through Relay and on the LAN,
+/// and on the LAN alone if Relay cannot take it.
+#[allow(clippy::result_large_err)]
 async fn invite(
     State(state): State<ServerState>,
     headers: HeaderMap,
-) -> Result<PrivateJson<PairingChallenge>, StatusCode> {
-    authorize(&headers, &state.owner_token)?;
-    let discovery = state.lan_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let address = discovery.address;
-    let code = issue_invite(&state).await?;
+) -> Result<PrivateJson<PairingChallenge>, Response> {
+    let refuse = |code, message| {
+        Err(session_http_error_response(
+            StatusCode::CONFLICT,
+            code,
+            message,
+            false,
+        ))
+    };
+    authorize(&headers, &state.owner_token).map_err(IntoResponse::into_response)?;
+    let Some(discovery) = state.lan_pairing.clone() else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    let Some((name, certificate, relay_settings)) = discovery.remote.inviting() else {
+        return refuse("remote_disabled", "Turn on Remote before pairing a device.");
+    };
+    if let Some(relay_settings) = relay_settings {
+        let settings = state.sessions.user_config_dir().join("settings.json");
+        let auto_approve = relay_settings.uses_vanora_account()
+            && blocking(move || {
+                Ok(RemoteOptions::load_from(&settings)?.relay_auto_approve_same_account)
+            })
+            .await
+            .unwrap_or(false);
+        let issued = relay::issue(
+            &state,
+            &discovery,
+            name.clone(),
+            certificate.clone(),
+            auto_approve,
+        )
+        .await;
+        match issued {
+            // Relay finds this computer by the code, so a link has nothing to
+            // add to it.
+            Ok(invitation) => return Ok(challenge(invitation.code.clone(), invitation.code)),
+            Err(_) => eprintln!("vanora: Relay is unavailable, creating a LAN pairing code"),
+        }
+    }
+    let lan = discovery.lan_addresses();
+    let Some(&primary) = lan.first() else {
+        return refuse(
+            "lan_unavailable",
+            "The Core is not listening on a local network. Connect this computer to one, check the listen address in the Remote settings, or turn on Relay.",
+        );
+    };
+    blocking(move || {
+        let pairing = LanPairingInvitation {
+            invitation: LanInvitation {
+                name,
+                url: format!("https://{primary}"),
+                certificate,
+                code: secret(),
+            },
+            pairing_code: LanPairingCode::generate()?,
+        };
+        let registration = pairing
+            .pairing_code
+            .registration(&pairing.invitation, lan.into_iter().skip(1))?;
+        let qr_text = pairing.qr_text()?;
+        discovery.advertise(&state.grants, primary, registration, None)?;
+        Ok(challenge(pairing.pairing_code.to_string(), qr_text))
+    })
+    .await
+    .map_err(IntoResponse::into_response)
+}
+
+fn challenge(code: String, qr_text: String) -> PrivateJson<PairingChallenge> {
     let expires_in_ms = INVITE_TTL_SECONDS.saturating_mul(1000);
     let expires_at_ms = now_ms()
         .ok()
         .and_then(|now| u64::try_from(now).ok())
         .map(|now| now.saturating_add(expires_in_ms));
-    let qr_text = format!("VANORA-LAN:{address}:{code}");
-    Ok((
+    (
         [(header::CACHE_CONTROL, "no-store")],
         Json(PairingChallenge {
             code,
@@ -449,22 +541,7 @@ async fn invite(
             expires_in_ms: Some(expires_in_ms),
             expires_at_ms,
         }),
-    ))
-}
-
-async fn issue_invite(state: &ServerState) -> Result<String, StatusCode> {
-    let discovery = state.lan_pairing.clone().ok_or(StatusCode::NOT_FOUND)?;
-    let grants = Arc::clone(&state.grants);
-    blocking(move || {
-        let mut advertised = mutex_lock(&discovery.state);
-        anyhow::ensure!(discovery.remote.enabled(), "Remote is off");
-        discovery.relay.clear_invite();
-        let code = secret();
-        grants.issue_invitation(&code)?;
-        advertised.clear();
-        Ok(code)
-    })
-    .await
+    )
 }
 
 async fn advertise_invite(
@@ -474,6 +551,7 @@ async fn advertise_invite(
 ) -> Result<StatusCode, StatusCode> {
     authorize(&headers, &state.owner_token)?;
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    let lan = discovery.lan_addresses();
     let request = &registration.advertisement;
     let valid_sealed = |sealed: &str| {
         !sealed.is_empty()
@@ -494,32 +572,37 @@ async fn advertise_invite(
             .additional_invitations
             .iter()
             .any(|(address, sealed)| {
-                !discovery
-                    .lan_addresses()
-                    .iter()
-                    .skip(1)
-                    .any(|lan| lan == address)
-                    || !valid_sealed(sealed)
+                !lan.iter().skip(1).any(|lan| lan == address) || !valid_sealed(sealed)
             })
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    blocking(move || discovery.advertise(&state.grants, registration, None)).await?;
+    let primary = lan.first().copied().unwrap_or(discovery.address);
+    blocking(move || discovery.advertise(&state.grants, primary, registration, None)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A device reads the invitation for the listener it reached. The owner asks
+/// whether a code still works, on a listener or local socket that no device
+/// uses and no invitation names, so for the owner the locator is enough.
 async fn sealed_invitation(
     State(state): State<ServerState>,
-    Extension(local): Extension<SocketAddr>,
+    local: Option<Extension<SocketAddr>>,
     Path(locator): Path<String>,
+    headers: HeaderMap,
 ) -> Result<([(header::HeaderName, &'static str); 1], String), StatusCode> {
+    let owner = authorize(&headers, &state.owner_token).is_ok();
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
     let state = mutex_lock(&discovery.state);
-    let sealed = state
+    let invitations = state
         .active
         .as_ref()
         .filter(|active| active.locator == locator)
-        .and_then(|active| active.invitations.get(&local))
+        .map(|active| &active.invitations)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let sealed = local
+        .and_then(|Extension(local)| invitations.get(&local))
+        .or_else(|| invitations.values().next().filter(|_| owner))
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], sealed.clone()))
 }
@@ -697,14 +780,14 @@ mod tests {
             test_config(root.path(), "gpt-4o-mini", ThinkingSelection::Unspecified),
         );
         let state = lan_state_for_test(sessions, &path)?;
+        let challenge = secret();
+        state.grants.issue_invitation(&challenge)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
-        let owner = RemotePeer::new(&url, state.owner_token.as_ref())?;
         let app =
             routes(Router::new().route("/v2/access", get(crate::server::access::access_info)))
                 .with_state(state);
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let challenge = owner.create_lan_invitation().await?.code;
         let request = RelayPairingRequest::signed("phone".into(), &challenge, &[7; 32])?;
         let paired: PairingResponse = reqwest::Client::builder()
             .no_proxy()

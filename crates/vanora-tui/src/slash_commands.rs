@@ -1000,12 +1000,12 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .requires_host_access(),
     Command::new(
         "workspace-trust",
-        "Manage local workspaces or review the current remote workspace",
+        "Manage local workspaces or show the trust of the current remote workspace",
         "[status|trust|restrict]",
         Session(|ctx, prompt, argument| {
             let tab = &mut ctx.tabs[ctx.active_tab];
             // A tab on this machine's Core opens the manager of this machine's trust store,
-            // which that Core reads; a tab on another Core reviews that host's workspace.
+            // which that Core reads; another host's trust can only be read from here.
             if tab.autocomplete_root.is_some() {
                 trust_prompt::workspace_trust_action(tab, argument);
             } else {

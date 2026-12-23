@@ -251,8 +251,11 @@ approve the updated signature via `/trust` before running `/reload`.
 
 `/plugins` lists installed plugins and lets you enable, disable, or reload the
 catalog. Local tabs support **A** (install into the current project) and
-**Delete** (remove after confirming). Core owner tabs manage the running Core
-catalog; install or remove package files on the Core host before reloading.
+**Delete** (remove after confirming). Core owner tabs show the running Core
+catalog. A Core that other devices can pair with takes changes only on its own
+computer, so manage its plugins there. On any other Core the tab can also
+enable, disable, and reload plugins; install or remove package files on the
+Core host before reloading.
 
 ## Publisher signatures
 

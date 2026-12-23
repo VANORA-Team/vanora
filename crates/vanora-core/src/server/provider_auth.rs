@@ -22,13 +22,14 @@ use axum::{
 };
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{interval, timeout},
+    time::{Instant, interval, sleep_until, timeout},
 };
 
 use crate::server::{
     ServerState,
     access::{AuthenticatedPrincipal, authenticate_host, host_access_active},
     grants::SessionGrantStore,
+    remote::{WEBSOCKET_IDLE_TIMEOUT, WEBSOCKET_PING_AFTER},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -236,6 +237,8 @@ async fn login(
     let mut recheck = interval(Duration::from_secs(1));
     let mut next_id = 1;
     let mut pending: Option<(u64, oneshot::Sender<String>)> = None;
+    let mut last_frame = Instant::now();
+    let mut ping_sent = false;
     loop {
         tokio::select! {
             biased;
@@ -245,31 +248,36 @@ async fn login(
                     return Ok(None);
                 }
             }
-            request = receive(socket) => match request {
-                Ok(Some(ProviderAuthRequest::Answer { id, value })) => {
-                    if !host_access_active(grants, principal) {
+            message = socket.recv() => {
+                last_frame = Instant::now();
+                ping_sent = false;
+                match read(message) {
+                    Ok(Frame::Request(ProviderAuthRequest::Answer { id, value })) => {
+                        if !host_access_active(grants, principal) {
+                            cancel_guard.cancel();
+                            return Ok(None);
+                        }
+                        if pending.as_ref().is_some_and(|(prompt_id, _)| *prompt_id == id)
+                            && let Some((_, sender)) = pending.take()
+                        {
+                            let _ = sender.send(value);
+                        }
+                    }
+                    Ok(Frame::Alive) => {}
+                    Ok(Frame::Closed) => {
                         cancel_guard.cancel();
                         return Ok(None);
                     }
-                    if pending.as_ref().is_some_and(|(prompt_id, _)| *prompt_id == id)
-                        && let Some((_, sender)) = pending.take()
-                    {
-                        let _ = sender.send(value);
+                    Ok(Frame::Request(_)) => {
+                        cancel_guard.cancel();
+                        bail!("unexpected provider authentication request");
+                    }
+                    Err(error) => {
+                        cancel_guard.cancel();
+                        return Err(error);
                     }
                 }
-                Ok(None) => {
-                    cancel_guard.cancel();
-                    return Ok(None);
-                }
-                Ok(Some(_)) => {
-                    cancel_guard.cancel();
-                    bail!("unexpected provider authentication request");
-                }
-                Err(error) => {
-                    cancel_guard.cancel();
-                    return Err(error);
-                }
-            },
+            }
             outcome = &mut flow => {
                 cancel_guard.disarm();
                 flush_trailing_notices(socket, &mut incoming, grants, principal, &mut pending).await;
@@ -290,21 +298,48 @@ async fn login(
                     return Err(error);
                 }
             }
+            // No other login can start on this Core meanwhile, so the same
+            // keepalive as on a session socket ends one whose client is gone.
+            () = sleep_until(last_frame + WEBSOCKET_IDLE_TIMEOUT) => {
+                cancel_guard.cancel();
+                return Ok(None);
+            }
+            () = sleep_until(last_frame + WEBSOCKET_PING_AFTER), if !ping_sent => {
+                ping_sent = true;
+                let ping = socket.send(Message::Ping(Default::default()));
+                if !matches!(timeout(WRITE_TIMEOUT, ping).await, Ok(Ok(()))) {
+                    cancel_guard.cancel();
+                    return Ok(None);
+                }
+            }
         }
+    }
+}
+
+enum Frame {
+    Request(ProviderAuthRequest),
+    /// A ping or a pong, which only shows that the client is there.
+    Alive,
+    Closed,
+}
+
+fn read(message: Option<Result<Message, axum::Error>>) -> Result<Frame> {
+    match message {
+        Some(Ok(Message::Text(text))) => serde_json::from_str(text.as_str())
+            .map(Frame::Request)
+            .map_err(|_| anyhow::anyhow!("invalid provider authentication request")),
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(Frame::Alive),
+        Some(Ok(Message::Close(_))) | None => Ok(Frame::Closed),
+        _ => bail!("provider authentication connection failed"),
     }
 }
 
 async fn receive(socket: &mut WebSocket) -> Result<Option<ProviderAuthRequest>> {
     loop {
-        match socket.recv().await {
-            Some(Ok(Message::Text(text))) => {
-                let request = serde_json::from_str(text.as_str())
-                    .map_err(|_| anyhow::anyhow!("invalid provider authentication request"))?;
-                return Ok(Some(request));
-            }
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-            Some(Ok(Message::Close(_))) | None => return Ok(None),
-            _ => bail!("provider authentication connection failed"),
+        match read(socket.recv().await)? {
+            Frame::Request(request) => return Ok(Some(request)),
+            Frame::Alive => {}
+            Frame::Closed => return Ok(None),
         }
     }
 }
