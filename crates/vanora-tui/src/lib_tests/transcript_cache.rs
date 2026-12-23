@@ -323,6 +323,128 @@ fn thinking_tag_examples_remain_visible_in_assistant_text() {
     }
 }
 
+#[rstest::rstest]
+#[case::interleaved_in_one_response(false)]
+#[case::new_response_reuses_content_index(true)]
+fn thinking_deltas_stream_on_each_side_of_a_tool(#[case] next_response: bool) {
+    init_test_theme();
+    let mut app = test_app();
+    let mut mapper = vanora_core::runtime::pi_events::PiJsonEventMapper::with_vanora_extensions();
+    let mut decoder = crate::remote_events::RemoteEventDecoder::default();
+    // The local TUI also receives Pi message updates, without a separate stream Start.
+    let mut send = |app: &mut App, event| {
+        for record in mapper.map(event).unwrap() {
+            app.handle_agent_event(decoder.decode(record).unwrap());
+        }
+    };
+    let stream = |event| AgentEvent::AssistantStream { event };
+    let start = || AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    };
+    let before = "Inspect the layout.";
+    let after = "Check the offsets.";
+    let command = "printf fixture";
+    send(&mut app, start());
+    send(
+        &mut app,
+        stream(AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: format!("{before}\n\n"),
+        }),
+    );
+    if next_response {
+        send(
+            &mut app,
+            stream(AssistantStreamEvent::ThinkingEnd {
+                content_index: 0,
+                content: before.to_owned(),
+            }),
+        );
+    }
+    send(
+        &mut app,
+        stream(AssistantStreamEvent::ToolCallStart {
+            content_index: 1,
+            id: "call-1".to_owned(),
+            name: "bash".to_owned(),
+            arguments: String::new(),
+        }),
+    );
+    send(
+        &mut app,
+        stream(AssistantStreamEvent::ToolCallEnd {
+            content_index: 1,
+            id: "call-1".to_owned(),
+            name: "bash".to_owned(),
+            arguments: json!({"command": command}),
+            arguments_error: None,
+        }),
+    );
+    if next_response {
+        send(
+            &mut app,
+            AgentEvent::MessageEnd {
+                message: json!({"role": "assistant", "stopReason": "toolUse"}),
+            },
+        );
+        send(
+            &mut app,
+            AgentEvent::ToolCallStart {
+                id: "call-1".to_owned(),
+                name: "bash".to_owned(),
+                input: json!({"command": command}),
+                arguments_error: None,
+            },
+        );
+        send(&mut app, start());
+    }
+    let _ = painted_thinking_text(&app.transcript, false);
+    send(
+        &mut app,
+        stream(AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: after.to_owned(),
+        }),
+    );
+    let assert_order = |app: &App, before: &str, after: &str| {
+        let shown = painted_thinking_text(&app.transcript, false);
+        let [before, tool, after] = [before, command, after].map(|text| {
+            assert_eq!(shown.matches(text).count(), 1, "{shown}");
+            shown.find(text).unwrap()
+        });
+        assert!(before < tool && tool < after, "{shown}");
+    };
+    assert_order(&app, before, after);
+
+    let (final_before, final_after) = if next_response {
+        (before, after)
+    } else {
+        (
+            "Inspect the transcript layout.",
+            "Review the updated offsets.",
+        )
+    };
+    send(
+        &mut app,
+        stream(AssistantStreamEvent::ThinkingEnd {
+            content_index: 0,
+            content: if next_response {
+                final_after.to_owned()
+            } else {
+                format!("{final_before}\n\n{final_after}")
+            },
+        }),
+    );
+    send(
+        &mut app,
+        stream(AssistantStreamEvent::Done {
+            stop_reason: None,
+            usage: None,
+        }),
+    );
+    assert_order(&app, final_before, final_after);
+}
+
 #[test]
 fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
     init_test_theme();
