@@ -6,14 +6,16 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 
 - The workspace uses Rust edition 2024 and inherits package versions from the
   root `Cargo.toml`. The root workspace contains `crates/vanora` (the default member),
-  `crates/vanora-core`, `crates/vanora-tui`, and `crates/vanora-plugin-sdk`.
+  `crates/vanora-core`, `crates/vanora-datachannel`, `crates/vanora-tui`, and
+  `crates/vanora-plugin-sdk`.
   Keep `rust-toolchain.toml` and the CI toolchain on the same channel.
 - Pin dependencies exactly in `[workspace.dependencies]` and prefer
   `workspace = true` in member crates. Justify new dependencies or changes to
   pins and update `Cargo.lock` when dependency resolution changes.
 - TLS is `ring`-only. The AWS and Google SDKs are configured with default features
   off so they do not pull in their own TLS stacks. Preserve that when touching
-  provider dependencies.
+  provider dependencies. The one exception is `crates/vanora-datachannel`, whose
+  vendored Mbed TLS encrypts the DTLS layer of P2P paths and nothing else.
 - The Sandbox, TUI SDK, and Tenon submodules have separate Cargo manifests.
   Initialize pinned dependencies with `git submodule update --init --recursive`.
 - Plugin and adapter examples use `examples/Cargo.toml` and their own lockfile.
@@ -33,6 +35,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 | `crates/vanora-core/src/service` | Session Service: session workers, event journal, approvals, grants; no transport types |
 | `crates/vanora-core/src/server` | Server mode: HTTP/WebSocket API and admission in front of the Session Service, durable runs |
 | `crates/vanora-core/src/remote` | Host discovery, pairing, bidirectional sessions, and task delegation |
+| `crates/vanora-datachannel` | WebRTC data channels for P2P paths: safe bindings and the vendored libdatachannel sources (see `vendor/README.md`) |
 | `crates/vanora-core/src/protocol` | Shared command and durable-run types |
 | `crates/vanora-core/src/browser_use` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
 | `crates/vanora-core/src/computer_use` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |

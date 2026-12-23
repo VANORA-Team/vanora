@@ -160,40 +160,51 @@ Vanora account. It is not another kind of device: the pairing, the identity,
 the pinned Core certificate, the bearer token, the session and its cursor are
 the ones the Relay tunnel uses. Relay stays on for signaling and fallback.
 
-1. The controller learns its public UDP address with STUN and creates a
-   self-signed certificate for `peer.vanora.invalid`, with a new key for every
-   negotiation. It keeps the socket it asked STUN from.
+The path is a [WebRTC](https://www.rfc-editor.org/rfc/rfc8825) peer connection
+with data channels and nothing else: ICE finds the route, DTLS encrypts it and
+SCTP carries the streams. Any standard WebRTC library can implement the
+controller. Core uses [libdatachannel](https://github.com/paullouisageneau/libdatachannel).
+
+1. The controller creates a peer connection with a new certificate for every
+   negotiation and opens a reliable, ordered data channel labeled
+   `vanora-control`. It gathers its candidates completely, because later ones
+   (trickle ICE) cannot be sent. A STUN server adds its public address.
 2. It sends `POST /v2/remote/peer` with its account session, over the Relay
-   tunnel or LAN, and gets the Core's own description in reply:
+   tunnel or LAN, and gets the Core's answer in reply:
 
    ```json
-   {"version": 1, "candidates": ["203.0.113.7:50123"], "certificate": "<base64 DER>"}
+   {"type": "offer", "sdp": "v=0\r\n…"}
    ```
 
-   `candidates` has at most one IPv4 and one IPv6 address. They must be public,
-   with a port of 1024 or higher. `certificate` is at most 2048 characters.
-   Other fields are rejected.
-3. The Core sends one UDP datagram to the controller's address to open its own
-   NAT, and then accepts one QUIC connection from that IP within 12 seconds.
-   Both sides use TLS 1.3 with ALPN `vanora.peer.v1` and trust only the
-   certificate from the exchange; the controller presents its own as the client
-   certificate. Try each address family both sides have.
-4. The Core opens a unidirectional stream with the single byte `1`. The path
-   counts as established once the controller has read it, so both sides choose
-   the same one when two families race.
-5. Every bidirectional stream, up to 32 at a time, carries one TCP connection
-   to the Core's own listener. Run the normal pinned TLS inside it. Finishing a
-   stream closes that direction only, like a TCP half-close. The connection
-   sends keep-alives and closes after 25 seconds of silence.
+   ```json
+   {"type": "answer", "sdp": "v=0\r\n…"}
+   ```
+
+   The offer has one `m=application` section, one `a=fingerprint:sha-256` line
+   and at most 65,536 characters of SDP. An answer never has other fields.
+3. Both sides connect. Each accepts only the certificate whose fingerprint the
+   exchange named, so the pinned Core channel that carried it vouches for the
+   path. The Core gives up after 12 seconds.
+4. When `vanora-control` opens, the Core sends the single byte `1` on it. The
+   path counts as established once the controller has read it. The channel
+   stays open and carries nothing else; closing it ends the path.
+5. Every further reliable, ordered data channel that the controller opens, up
+   to 32 at a time, carries one TCP connection to the Core's own listener. Run
+   the normal pinned TLS inside it. Its label is free. Send binary messages of
+   at most 16,384 bytes. An empty message finishes that direction only, like a
+   TCP half-close, and the channel closes once both directions finished. A
+   channel that closes earlier means the connection was reset. Channels beyond
+   the limit wait for a free place, and the Core closes them once another 32
+   already wait.
 6. Authenticate again inside the path and reopen the session with its last
    cursor. Close the old route after the new stream is ready.
 
 | Reply | Meaning |
 | --- | --- |
-| 400 | The description is invalid |
+| 400 | The offer is invalid |
 | 403 | Not a same-account session, or P2P is off, Relay is still connecting or uses a token |
 | 429 | The Core already negotiates or serves 8 direct paths |
-| 503 | The Core found no public UDP address |
+| 503 | The Core found no address to offer |
 
 After any failure, or when an established path closes, stay on or return to
 the Relay tunnel and reopen the session there with its cursor. Open approvals
@@ -201,12 +212,16 @@ are offered again on every new stream. Never repeat a write whose outcome is
 unknown.
 
 The Core closes a direct path when P2P, Relay or Remote is turned off, the
-Relay changes or the account signs out, and after 12 hours at the latest.
-Turning P2P off leaves the Relay tunnel open.
+Relay changes or the account signs out, and after 12 hours at the latest. The
+controller sees the connection close. When the network fails instead, both
+sides notice within about 30 seconds. Turning P2P off leaves the Relay tunnel
+open.
 
-The Core asks its STUN servers in order and stops at the first answer, within
-3 seconds. The default is `stun.cloudflare.com:3478`. A STUN server may be on a
-private network, but the address it reports has to be public.
+The Core asks its STUN servers in order and uses the first that answers within
+3 seconds. The default is `stun.cloudflare.com:3478`. Without one it offers its
+local addresses only, which still connect inside one network or VPN. The offer
+and the answer list the local addresses of both devices; Relay forwards them
+encrypted and cannot read them.
 
 ## Remote settings
 
@@ -252,8 +267,8 @@ A `GET` reports what the user asked for next to what the Core does now:
   a token does not identify an account) or `account-signed-out`.
 - `fallback.active` is true while a client is connected through the Relay tunnel
   and no direct path is established. `reason` is why the last negotiation
-  failed, `stun-unavailable` or `peer-unreachable`, until one succeeds or the
-  P2P, STUN or Relay settings change.
+  failed, until one succeeds or the P2P, STUN or Relay settings change:
+  `peer-unreachable`, or `stun-unavailable` if no STUN server answered either.
 - `connections.current` counts remote connections that carry a request or a
   stream now, over LAN, Relay or a direct path.
 - `revision` changes with every change to the settings.

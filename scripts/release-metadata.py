@@ -38,6 +38,10 @@ def stage(destination, *, termux=None):
         "crates/vanora-core/src/runtime/storage/transcript/LICENSE", licenses / "vanora-session.txt"
     )
     install_license("crates/vanora-tui/assets/lovely-mermaid.LICENSE", licenses / "lovely-mermaid.txt")
+    vendored = Path("crates/vanora-datachannel/vendor")
+    for name in ("libdatachannel", "libjuice", "mbedtls", "plog"):
+        install_license(vendored / name / "LICENSE", licenses / f"{name}.txt")
+    install_license(vendored / "usrsctp/LICENSE.md", licenses / "usrsctp.txt")
 
     commit = revision("HEAD")
     build = "python3 scripts/build-release.py"

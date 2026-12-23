@@ -34,8 +34,11 @@ pub enum Listen {
 pub const CORE_WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 /// The WebSocket subprotocol used by the Relay control and tunnel stream.
 pub const RELAY_WEBSOCKET_SUBPROTOCOL: &str = "vanora.relay.v1";
-/// The QUIC application protocol used by the optional P2P data path.
-pub const P2P_ALPN: &[u8] = b"vanora.peer.v1";
+/// The first WebRTC data channel of the optional P2P data path. It stays open
+/// as long as the path does.
+pub const P2P_CONTROL_CHANNEL: &str = "vanora-control";
+/// What Core sends on [`P2P_CONTROL_CHANNEL`] when the path is ready.
+pub const P2P_READY: &[u8] = &[1];
 /// The stable prefix for Remote control and pairing endpoints.
 pub const REMOTE_API_PREFIX: &str = "/v2/remote";
 pub const REMOTE_DEVICE_PATH: &str = "/v2/remote/device";

@@ -74,14 +74,16 @@ the hostname and listen interface.
 ### Direct connections (P2P)
 
 When P2P is on next to Remote and the official Relay, a controller signed in to
-the same account can negotiate a direct QUIC path. P2P is off by default; turn
+the same account can negotiate a direct path. P2P is off by default; turn
 it on in the Remote settings of Vanora Desktop or with
 [`PUT /v2/remote/settings`](remote-devices.md#remote-settings). Keep Relay on
 for signaling and fallback. No new Relay deployment or fixed inbound port is
 needed. The controller and this computer ask a STUN server for their public
 addresses, `stun.cloudflare.com` on UDP port 3478 unless you set others. STUN
-sees network addresses but receives no account tokens or session data. If UDP
-is blocked or NAT traversal fails, sessions stay on the Relay tunnel.
+sees network addresses but receives no account tokens or session data. The two
+devices also exchange their local addresses, encrypted, so a VPN or a shared
+network can connect them without STUN. If UDP is blocked or NAT traversal
+fails, sessions stay on the Relay tunnel.
 
 Signing out, turning off P2P, Relay or Remote, or changing the Relay closes the
 path. See [Direct paths](remote-devices.md#direct-paths-p2p) for the protocol.

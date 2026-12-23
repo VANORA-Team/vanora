@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vanora", "crates/vanora-core", "crates/vanora-tui", "crates/vanora-plugin-sdk"]
+members = ["crates/vanora", "crates/vanora-core", "crates/vanora-datachannel", "crates/vanora-tui", "crates/vanora-plugin-sdk"]
 default-members = ["crates/vanora"]
 exclude = ["examples", "crates/vanora-sandbox", "crates/teahouse", "crates/tenon"]
 resolver = "3"
@@ -21,8 +21,8 @@ base64 = "=0.22.1"
 data-encoding = "=2.11.1"
 mdns-sd = { version = "=0.22.0", default-features = false }
 ring = "=0.17.14"
-# The peer data path needs multiplexed, reliable UDP streams with the same ring TLS provider.
-quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# Compiles the vendored C and C++ sources of vanora-datachannel. SQLite and QuickJS already build with it.
+cc = { version = "=1.11.2", features = ["parallel"] }
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 anyhow = "=1.0.104"
 # Callers that connect over HTTPS add Rustls roots. The browser bootstraps WebDriver over loopback HTTP.
@@ -99,6 +99,7 @@ tokio-tungstenite = "=0.29.0"
 webpki-roots = "=0.26.11"
 toml = "=0.8.23"
 vanora-core = { version = "=0.1.0", path = "crates/vanora-core" }
+vanora-datachannel = { version = "=0.1.0", path = "crates/vanora-datachannel" }
 vanora-tui = { version = "=0.1.0", path = "crates/vanora-tui" }
 vanora-tui-sdk = { package = "teahouse", version = "=0.1.0", path = "crates/teahouse" }
 wasm-encoder = "=0.263.0"

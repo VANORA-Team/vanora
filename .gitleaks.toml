@@ -5,6 +5,8 @@ useDefault = true
 description = "Build output and known non-secret literals"
 paths = [
   '''^target/''',
+  # Mbed TLS parses PEM headers, which look like keys.
+  '''^crates/vanora-datachannel/vendor/''',
 ]
 regexes = [
   '''oauth-2025-04-20,oidc-federation-2026-04-01''',

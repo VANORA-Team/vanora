@@ -1,0 +1,18 @@
+[package]
+name = "vanora-datachannel"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+description = "WebRTC data channels for Vanora Core, built on libdatachannel."
+publish = false
+links = "vanora_datachannel"
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[build-dependencies]
+cc.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

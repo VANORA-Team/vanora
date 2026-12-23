@@ -5680,7 +5680,6 @@ dependencies = [
  "pretty_assertions",
  "qrcode",
  "quick-xml",
- "quinn",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
@@ -5708,6 +5707,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "uuid",
+ "vanora-datachannel",
  "vanora-plugin-sdk",
  "wasm-encoder 0.263.0",
  "wasmtime",
@@ -5723,6 +5723,15 @@ dependencies = [
  "yaml-rust2",
  "zbus",
  "zstd",
+]
+
+[[package]]
+name = "vanora-datachannel"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

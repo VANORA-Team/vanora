@@ -34,9 +34,7 @@ jsonschema.workspace = true
 log.workspace = true
 mdns-sd = { workspace = true, features = ["async"] }
 portable-pty.workspace = true
-quinn.workspace = true
 qrcode.workspace = true
-rcgen.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["multipart", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 ring.workspace = true
@@ -59,6 +57,7 @@ unicode-normalization.workspace = true
 unicode-segmentation.workspace = true
 url.workspace = true
 uuid.workspace = true
+vanora-datachannel.workspace = true
 vanora-plugin-sdk = { path = "../vanora-plugin-sdk", default-features = false, features = ["native-channel"] }
 wasm-encoder.workspace = true
 wasmtime.workspace = true

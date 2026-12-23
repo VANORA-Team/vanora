@@ -1,5 +1,5 @@
 //! Direct P2P paths and the Relay tunnel a session falls back to, over real
-//! loopback UDP, QUIC, TLS and WebSocket connections.
+//! loopback UDP, WebRTC, TLS and WebSocket connections.
 
 use axum::{
     extract::{
@@ -21,12 +21,12 @@ use tokio::{
 
 use super::*;
 use crate::{
-    client::{RemoteServerHttpError, RemoteSessionReader},
+    client::RemoteSessionReader,
     protocol::{
         InteractionKind, InteractionRequestMessage, InteractionResponse, PermissionDecision,
         RpcCommand, RpcInputRecord, RpcOutputRecord,
     },
-    remote::p2p::{Prepared, controller::forward},
+    remote::p2p::controller::{Offered, forward},
     runtime::{PermissionMode, ProviderApi},
 };
 
@@ -129,14 +129,14 @@ async fn direct_path(
     signaling: &RemoteServerClient,
     stun: &[String],
 ) -> Result<DirectPath> {
-    let phone = Prepared::discover(stun).await?;
-    let answer = signaling.offer_direct_path(&phone.description()).await?;
+    let phone = Offered::new(Some(&stun[0])).await?;
+    let answer = signaling.offer_direct_path(phone.description()).await?;
     // Core waits for the phone now, so this cannot be missed.
     assert_eq!(
         peers(&core.local()?.remote_settings().await?),
         (1, false, 0)
     );
-    let connection = phone.connect(answer).await?;
+    let connection = phone.connect(&answer).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let route = RemoteServerClient::with_core_pairing_certificate(
         &format!("https://{}", listener.local_addr()?),
@@ -184,8 +184,8 @@ async fn a_session_continues_on_a_direct_path_until_p2p_or_the_account_goes() ->
 
     // A controller that never connects is a negotiation, not a connection,
     // and switching P2P off ends it.
-    let absent = Prepared::discover(&stun).await?;
-    account.offer_direct_path(&absent.description()).await?;
+    let absent = Offered::new(Some(&stun[0])).await?;
+    account.offer_direct_path(absent.description()).await?;
     let local = core.local()?;
     assert_eq!(peers(&local.remote_settings().await?), (1, false, 0));
     local
@@ -424,7 +424,6 @@ async fn a_failed_negotiation_leaves_the_session_and_its_approval_on_the_relay_t
             .with_state(Arc::new(Relay::default())),
     )
     .await?;
-    let stun = stun_server(&mut fixtures).await?;
     // It receives requests and never answers, as when UDP is blocked.
     let silent = UdpSocket::bind("127.0.0.1:0").await?;
     let blocked = vec![silent.local_addr()?.to_string()];
@@ -484,19 +483,15 @@ async fn a_failed_negotiation_leaves_the_session_and_its_approval_on_the_relay_t
     let status = core.status("the tunnel", |s| fallback(s).0).await?;
     assert_eq!(status.relay.state.as_deref(), Some("connected"));
 
-    let phone = Prepared::discover(&stun).await?;
-    let error = account
-        .offer_direct_path(&phone.description())
-        .await
-        .err()
-        .context("negotiated without STUN")?;
-    assert_eq!(
-        error
-            .downcast_ref::<RemoteServerHttpError>()
-            .map(RemoteServerHttpError::status),
-        Some(503)
-    );
-    let status = core.local()?.remote_settings().await?;
+    // Core answers with its local addresses, but the path never comes up.
+    let phone = Offered::new(None).await?;
+    let answer = account
+        .offer_direct_path(&phone.description().with_another_certificate())
+        .await?;
+    assert!(phone.connect(&answer).await.is_err());
+    let status = core
+        .status("the failed negotiation", |s| fallback(s).1.is_some())
+        .await?;
     assert_eq!(peers(&status), (0, false, 0));
     assert_eq!(fallback(&status), (true, Some("stun-unavailable")));
 

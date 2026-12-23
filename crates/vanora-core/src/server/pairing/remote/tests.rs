@@ -355,7 +355,7 @@ async fn ordinary_session_creation_does_not_enable_or_trigger_pairing() -> Resul
 }
 
 #[tokio::test]
-async fn peer_signaling_requires_current_account_and_rejects_private_candidates() -> Result<()> {
+async fn peer_signaling_requires_current_account_and_a_data_channel_offer() -> Result<()> {
     let core = Core::start().await?;
     let discovery = core.discovery();
     core.enable_p2p(RelaySettings::official()?)?;
@@ -367,10 +367,12 @@ async fn peer_signaling_requires_current_account_and_rejects_private_candidates(
         .add_root_certificate(reqwest::Certificate::from_pem(info.certificate.as_bytes())?)
         .build()?;
     let url = format!("https://{}/v2/remote/peer", discovery.address);
-    let offer = serde_json::json!({
-        "version": 1, "candidates": ["127.0.0.1:9010"], "certificate": "invalid"
-    });
-    let post = || http.post(&url).json(&offer);
+    let section = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    let fingerprint = format!("a=fingerprint:sha-256 {}\r\n", ["00"; 32].join(":"));
+    let offer = |kind: &str, sdp: String| serde_json::json!({"type": kind, "sdp": sdp});
+    // Complete as far as Core checks it, but without ICE credentials.
+    let incomplete = offer("offer", format!("v=0\r\n{section}{fingerprint}"));
+    let post = || http.post(&url).json(&incomplete);
     let grant = super::super::pair_device_for_test(&core.state.grants)?;
     assert_eq!(post().send().await?.status(), StatusCode::FORBIDDEN);
     assert_eq!(
@@ -410,7 +412,20 @@ async fn peer_signaling_requires_current_account_and_rejects_private_candidates(
         .json()
         .await?;
     let signed = || post().bearer_auth(&session.bearer_token);
-    assert_eq!(signed().send().await?.status(), StatusCode::BAD_REQUEST);
+    for refused in [
+        incomplete.clone(),
+        offer("answer", format!("v=0\r\n{section}{fingerprint}")),
+        offer("offer", format!("v=0\r\n{section}")),
+        offer(
+            "offer",
+            format!("v=0\r\n{section}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n{fingerprint}"),
+        ),
+        // What controllers sent before WebRTC.
+        serde_json::json!({"version": 1, "candidates": [], "certificate": ""}),
+    ] {
+        let response = signed().json(&refused).send().await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{refused}");
+    }
     core.enable(None)?;
     assert_eq!(signed().send().await?.status(), StatusCode::FORBIDDEN);
     discovery.refresh_account(None, None);

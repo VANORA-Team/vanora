@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Extension, Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::Response,
@@ -952,7 +952,7 @@ struct AccountPeer(watch::Receiver<()>);
 async fn peer_offer(
     State(state): State<ServerState>,
     account: Option<Extension<AccountPeer>>,
-    Json(offer): Json<p2p::Description>,
+    offer: Result<Json<p2p::Description>, JsonRejection>,
 ) -> Result<PrivateJson<p2p::Description>, StatusCode> {
     let Extension(AccountPeer(mut account)) = account.ok_or(StatusCode::FORBIDDEN)?;
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
@@ -970,7 +970,10 @@ async fn peer_offer(
         }
         (current.peers.subscribe(), current.stun_servers())
     };
-    offer.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Json(offer) = offer.map_err(|_| StatusCode::BAD_REQUEST)?;
+    offer
+        .validate_offer()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     let slot = discovery
         .remote
         .peer_slots
@@ -978,17 +981,29 @@ async fn peer_offer(
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let mut route = discovery.remote.peer_activity.negotiate();
-    let prepared = tokio::select! {
+    let negotiation = async {
+        let stun = stun::first_available(&stun_servers).await;
+        let mut prepared =
+            p2p::Prepared::answer(&offer, stun).map_err(|_| StatusCode::BAD_REQUEST)?;
+        // The local addresses may still connect without STUN. If they do
+        // not, the missing public address is the likely reason.
+        let unreachable = if stun.is_some() {
+            "peer-unreachable"
+        } else {
+            "stun-unavailable"
+        };
+        Ok::<_, StatusCode>((prepared.description().await, prepared, unreachable))
+    };
+    let (answer, prepared, unreachable) = tokio::select! {
         biased;
         _ = account.changed() => return Err(StatusCode::UNAUTHORIZED),
         _ = peers.changed() => return Err(StatusCode::FORBIDDEN),
-        result = p2p::Prepared::discover(&stun_servers) => result,
+        result = negotiation => result?,
     };
-    let Ok(prepared) = prepared else {
-        route.failed("stun-unavailable");
+    let Ok(answer) = answer else {
+        route.failed(unreachable);
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let answer = prepared.description();
     let target = discovery.address;
     tokio::spawn(async move {
         let _slot = slot;
@@ -1000,15 +1015,15 @@ async fn peer_offer(
             _ = peers.changed() => {}
             _ = tokio::time::sleep(SESSION_TTL) => {}
             _ = async {
-                match prepared.accept(offer).await {
+                match prepared.accept().await {
                     Ok(connection) => {
                         route.established();
-                        let _ = p2p::serve(connection, target, |stream| {
+                        p2p::serve(connection, target, |stream| {
                             Tunnel::register(stream, TunnelKind::Peer)
                         })
                         .await;
                     }
-                    Err(_) => route.failed("peer-unreachable"),
+                    Err(_) => route.failed(unreachable),
                 }
             } => {}
         }
