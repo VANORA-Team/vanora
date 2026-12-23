@@ -232,7 +232,9 @@ In the local TUI, open `/settings` → **Default permissions**, choose a preset,
 and press Enter. The next local session uses it, including a tab opened with
 `/new`. Choose **System default** to clear the preference. Use `/permissions`
 to change only the current session. Resuming a session restores its recorded
-permissions when present. A saved plan cannot grant broader access on exit.
+permissions when present. An imported session, or a session file opened from
+outside your session directories, starts with the permissions of a new session
+instead. A saved plan cannot grant broader access on exit.
 For example, if an older macOS plan recorded full access without a matching
 session permission, Vanora keeps the current limits and warns you on the next
 prompt. Use `/permissions` after leaving plan mode to review them.

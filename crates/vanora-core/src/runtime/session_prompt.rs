@@ -899,6 +899,7 @@ impl AgentSession {
                 persistence,
                 session_search_enabled,
                 pending_permission_review,
+                pending_notices,
                 permission,
                 tool_execution_mode,
                 interaction,
@@ -938,6 +939,9 @@ impl AgentSession {
                 tracked_sink(AgentEvent::Warning {
                     message: "The saved plan had broader sandbox access than this session. Vanora kept the session’s limits. Review them with `/permissions` after leaving plan mode.".to_owned(),
                 })?;
+            }
+            for message in std::mem::take(pending_notices) {
+                tracked_sink(AgentEvent::Warning { message })?;
             }
             // MCP startup can spend up to the configured timeout per server.
             // Keep abort responsive during that setup, then let the normal

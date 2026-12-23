@@ -85,8 +85,11 @@ offline without provider credentials.
   `createdAtMs`, `entryCount`, `activeLeaf`, `cwd`, `lastMessageAtMs`, and
   `firstMessagePreview` (nullable when unset).
 - **`--session` / `--export`**: accept a full ID, unique case-insensitive ID
-  prefix, or path to a `<lowercase-hyphenated-id>.jsonl` file. `--export`
-  writes the full session tree as standalone HTML (default
+  prefix, or path to a `<lowercase-hyphenated-id>.jsonl` file. A file outside
+  your session directories opens with the permissions of a new session, also
+  through `switch_session` in RPC mode. Permissions, plan mode and additional
+  directories recorded in it stay out of force, and the next prompt says so.
+  `--export` writes the full session tree as standalone HTML (default
   `<tool-dir>/vanora-session-<session-id>.html`; relative paths resolve under
   `--tool-dir`; existing files are replaced atomically) and prints
   `Exported to: <path>`.
@@ -138,20 +141,32 @@ request restores the state before that request. Each restore adds a return
 point for the previous state.
 
 In trusted, writable local Git workspaces, saved sessions use a private Git
-object store under the session directory. This requires Git with SHA-256
-support. Vanora compares eligible tracked and non-ignored untracked files
-before and after tool batches that may write, including Bash. Overlapping tool
-batches in sessions sharing a worktree and session store can only be restored
-as conversation. File restore requires an idle worktree. External edits during
-a batch can be included. Review the diff before confirming. Background work
-after a batch, other worktrees, submodules, ignored untracked files,
-protected paths and external effects such as pushes are outside this coverage.
-The project index, branches and commits stay unchanged.
+object store under the session directory. For a session file opened from
+elsewhere, the store is under your own session directory. This requires Git
+with SHA-256 support. Vanora compares eligible tracked and non-ignored
+untracked files before and after tool batches that may write, including Bash.
+Overlapping tool batches in sessions sharing a worktree and session store can
+only be restored as conversation. File restore requires an idle worktree.
+External edits during a batch can be included. Review the diff before
+confirming. Background work after a batch, other worktrees, submodules and
+other nested repositories, ignored untracked files, protected paths and
+external effects such as pushes are outside this coverage. The project index,
+branches and commits stay unchanged.
+
+If Git ignored a file before or after a batch, a restore neither deletes nor
+recreates it, even if the batch changed the ignore rules. The preview names
+such files. Checkpoints from older versions do not record what was ignored, so
+restoring them also leaves the files in place that they show as new.
 
 A branch change, conflicting staged changes or unexpected edits to affected
 files stop the restore. Unsupported changes such as symlinks, oversized files
 or missing snapshots can leave only conversation recovery available. The
-private store limits retained snapshots by age, count and size.
+private store limits retained snapshots by age, count and size. Deleting a
+session deletes its checkpoint records.
+
+If Vanora stops during a restore, it puts the files back when you next open a
+session or run tools in the worktree. A file that changed since then stays as
+it is, and Vanora names it.
 
 ## Event format
 

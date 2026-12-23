@@ -13,9 +13,12 @@
 //! are never read. Policy-checked paths are listed in the capture as excluded,
 //! while paths whose content simply cannot be represented are recorded as
 //! omitted fingerprints so a later comparison can report that they changed.
+//! Ignored files and nested repositories are only remembered as hidden, so a
+//! restore does not mistake a file that comes into view for a new one.
 //! Storage is bounded per worktree repository.
 
 use anyhow::{Context, Result, bail, ensure};
+use flate2::{Compression, write::ZlibEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,6 +27,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime},
 };
 use tempfile::{NamedTempFile, tempdir_in};
@@ -31,6 +35,7 @@ use tempfile::{NamedTempFile, tempdir_in};
 use crate::{
     file_replace::Retry,
     runtime::{
+        CancellationToken,
         permissions::{PermissionCall, PermissionRules, is_protected_path},
         sandbox::resources::FileDenials,
     },
@@ -39,6 +44,9 @@ use crate::{
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SNAPSHOT_PATHS: usize = 100_000;
+/// New file contents a capture keeps in memory before it writes them.
+const MAX_UNWRITTEN_BYTES: usize = 32 * 1024 * 1024;
+const BLOB_WRITERS: usize = 8;
 const MAX_PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_RETAINED_SNAPSHOTS: usize = 256;
 const MAX_STORE_KIB: u64 = 2 * 1024 * 1024;
@@ -66,7 +74,7 @@ impl Drop for WorkspaceLock {
 }
 
 /// One captured workspace state.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Capture {
     pub(crate) tree: String,
     pub(crate) position: GitPosition,
@@ -77,6 +85,18 @@ pub(crate) struct Capture {
     excluded: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     permissions: BTreeMap<String, u32>,
+    /// The captured files. A saved capture reads them from its tree instead.
+    #[serde(skip)]
+    files: BTreeMap<String, FileVersion>,
+    /// What exists without being captured: files, and with a trailing slash
+    /// whole folders, that Git ignores or cannot read, and nested
+    /// repositories. `None` if Git did not say.
+    #[serde(skip)]
+    hidden: Option<BTreeSet<String>>,
+    /// If older snapshots had to make room for this one, when the newest of
+    /// them was taken.
+    #[serde(skip)]
+    pub(crate) evicted: Option<SystemTime>,
 }
 
 impl Capture {
@@ -84,26 +104,68 @@ impl Capture {
         self.tree == other.tree && self.permissions == other.permissions
     }
 
-    /// The first path whose unrepresentable state differs between captures.
-    pub(crate) fn changed_omission(&self, other: &Self) -> Option<String> {
+    /// Whether nothing that a restore covers differs between captures.
+    pub(crate) fn unchanged(&self, other: &Self) -> bool {
+        self.incomplete.is_none()
+            && other.incomplete.is_none()
+            && self.same_files(other)
+            && self.position == other.position
+            && self.omitted == other.omitted
+            && self.excluded == other.excluded
+    }
+
+    /// The first path outside `kept` whose unrepresentable state differs
+    /// between captures.
+    pub(crate) fn changed_omission(&self, other: &Self, kept: &BTreeSet<String>) -> Option<String> {
         self.omitted
             .keys()
             .chain(other.omitted.keys())
+            .filter(|path| !kept.contains(*path))
             .find(|path| self.omitted.get(*path) != other.omitted.get(*path))
             .map(|path| format!("Unsupported workspace path changed: {path}"))
     }
 
-    /// The first path that swapped between captured and policy-excluded state.
+    /// The first path outside `kept` that swapped between captured and
+    /// policy-excluded state.
     ///
     /// Excluded paths can be read neither at capture nor at restore, so a
     /// caller that cannot represent the exclusion must treat the capture pair
     /// as unusable instead of silently restoring around it.
-    pub(crate) fn changed_exclusion(&self, other: &Self) -> Option<String> {
+    pub(crate) fn changed_exclusion(
+        &self,
+        other: &Self,
+        kept: &BTreeSet<String>,
+    ) -> Option<String> {
         self.excluded
             .keys()
             .chain(other.excluded.keys())
+            .filter(|path| !kept.contains(*path))
             .find(|path| self.excluded.get(*path) != other.excluded.get(*path))
             .map(|path| format!("Excluded workspace path changed: {path}"))
+    }
+
+    /// Every path this capture says something about.
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        self.files
+            .keys()
+            .chain(self.omitted.keys())
+            .chain(self.excluded.keys())
+    }
+
+    fn holds(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+            || self.omitted.contains_key(path)
+            || self.excluded.contains_key(path)
+    }
+
+    /// Whether a file at `path` can have existed without being captured.
+    fn hides(&self, path: &str) -> bool {
+        self.hidden.as_ref().is_none_or(|hidden| {
+            hidden.contains(path)
+                || path
+                    .match_indices('/')
+                    .any(|(slash, _)| hidden.contains(&path[..=slash]))
+        })
     }
 
     pub(crate) fn pack(mut self) -> PackedCapture {
@@ -128,6 +190,10 @@ pub(crate) struct PackedCapture {
 }
 
 impl PackedCapture {
+    pub(crate) fn tree(&self) -> &str {
+        &self.snapshot.tree
+    }
+
     pub(crate) fn unpack(mut self) -> Capture {
         self.snapshot.permissions = self
             .modes
@@ -192,11 +258,7 @@ impl WorkspaceSnapshots {
             scope.starts_with(&root),
             "tool workspace is outside Git worktree"
         );
-        let mut hash = Sha256::new();
-        hash.update(root.as_os_str().as_encoded_bytes());
-        hash.update([0]);
-        hash.update(scope.as_os_str().as_encoded_bytes());
-        let key = hex(&hash.finalize());
+        let key = scope_key(&root, &scope);
         // The store is keyed by worktree root so every scope in one worktree
         // shares and bounds the same retained history.
         let mut hash = Sha256::new();
@@ -218,6 +280,28 @@ impl WorkspaceSnapshots {
         self
     }
 
+    /// The same worktree seen from the scope with `key`, given a path inside
+    /// that scope. Returns `None` if no folder above `path` has that key.
+    pub(crate) fn rescope(&self, key: &str, path: &str) -> Result<Option<Self>> {
+        for directory in Path::new(path).ancestors().skip(1) {
+            // Joining an empty path would add a separator and change the key.
+            let scope = if directory.as_os_str().is_empty() {
+                self.root.clone()
+            } else {
+                self.root.join(directory)
+            };
+            if scope_key(&self.root, &scope) == key {
+                return Ok(Some(Self {
+                    denials: std::sync::Arc::new(FileDenials::load(&scope)?),
+                    scope,
+                    key: key.to_owned(),
+                    ..self.clone()
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Protect Git objects against concurrent pruning and serialize restore and batch registration.
     pub(crate) fn lock_store(&self) -> Result<WorkspaceLock> {
         let lock = self.open_lock("workspace.lock")?;
@@ -225,15 +309,36 @@ impl WorkspaceSnapshots {
         Ok(WorkspaceLock(lock))
     }
 
+    /// Like [`Self::lock_store`], but stop waiting with `None` once
+    /// `cancellation` is requested.
+    pub(crate) fn lock_store_unless(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<WorkspaceLock>> {
+        while !cancellation.is_cancelled() {
+            if let Some(lock) = self.try_lock("workspace.lock")? {
+                return Ok(Some(lock));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(None)
+    }
+
     /// Check whether there is an active tool batch while holding the store lock.
     pub(crate) fn try_idle(&self) -> Result<Option<WorkspaceLock>> {
-        let lock = self.open_lock("active.lock")?;
+        self.try_lock("active.lock")
+    }
+
+    fn try_lock(&self, name: &str) -> Result<Option<WorkspaceLock>> {
+        let lock = self.open_lock(name)?;
         match fs2::FileExt::try_lock_exclusive(&lock) {
             Ok(()) => Ok(Some(WorkspaceLock(lock))),
             Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
                 Ok(None)
             }
-            Err(error) => Err(error).context("check for active workspace tool batches"),
+            Err(error) => {
+                Err(error).with_context(|| format!("try workspace checkpoint lock {name}"))
+            }
         }
     }
 
@@ -293,6 +398,10 @@ impl WorkspaceSnapshots {
         let mut command = git();
         command
             .args(["-c", "core.fsync=loose-object,reference"])
+            // Git for Windows writes objects through a temporary folder. In the
+            // store of a user with a long profile path, their names exceed the
+            // 260 characters that it accepts by default.
+            .args(["-c", "core.longpaths=true"])
             .arg("--git-dir")
             .arg(self.repo());
         command
@@ -395,8 +504,52 @@ impl WorkspaceSnapshots {
         Ok(files)
     }
 
+    /// What Git leaves out of its list of workspace files: the ignored ones,
+    /// and folders that it ignores as a whole or cannot read. `None` if Git
+    /// does not say.
+    fn hidden(&self) -> Result<Option<BTreeSet<String>>> {
+        let output = source(&self.scope)
+            // The names of unreadable folders come from its messages.
+            .env("LC_ALL", "C")
+            .args([
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "--full-name",
+                "-z",
+                "--",
+                ".",
+            ])
+            .output()?;
+        let Some(mut hidden) =
+            unreadable_folders(&output.stderr).filter(|_| output.status.success())
+        else {
+            return Ok(None);
+        };
+        let mut listed = nul_records(&output.stdout)
+            .filter_map(|path| std::str::from_utf8(path).ok())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .peekable();
+        while let Some(path) = listed.next() {
+            // Git also names a folder whose files are all ignored one by one,
+            // and then lists each of them. Nothing else was in that folder.
+            if path.ends_with('/') && listed.peek().is_some_and(|next| next.starts_with(path)) {
+                continue;
+            }
+            hidden.insert(path.to_owned());
+        }
+        Ok(Some(hidden))
+    }
+
     /// Capture the workspace scope into the private object store.
-    pub(crate) fn capture(&self) -> Result<Capture> {
+    ///
+    /// The first capture of a large workspace takes a while. It fails soon
+    /// after `cancellation` is requested, and the next one reuses the files
+    /// that are stored by then.
+    pub(crate) fn capture(&self, cancellation: &CancellationToken) -> Result<Capture> {
         self.ensure_repo()?;
         let position = self.position()?;
         let candidates = checked(
@@ -430,25 +583,34 @@ impl WorkspaceSnapshots {
                 })
             })
             .collect::<BTreeSet<_>>();
+        let mut hidden = self.hidden()?;
         let mut index_entries = Vec::new();
         let mut incomplete = None;
         let mut omitted = BTreeMap::new();
         let mut excluded = BTreeMap::new();
         let mut permissions = BTreeMap::new();
+        let mut files = BTreeMap::new();
+        let mut unwritten = BTreeMap::new();
+        let mut unwritten_bytes = 0;
         let mut total = 0_u64;
         for (count, raw) in nul_records(&candidates)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .enumerate()
         {
+            ensure_wanted(cancellation)?;
             if count == MAX_SNAPSHOT_PATHS {
                 incomplete
                     .get_or_insert_with(|| "Workspace has too many snapshot paths".to_owned());
                 break;
             }
-            // A submodule is a nested repository with its own history; its
+            // A submodule is a nested repository with its own history, and Git
+            // lists any other nested repository or worktree as a folder. Their
             // contents are never copied into this checkpoint.
-            if submodules.contains(raw) {
+            if raw.ends_with(b"/") || submodules.contains(raw) {
+                if let (Some(hidden), Ok(path)) = (&mut hidden, std::str::from_utf8(raw)) {
+                    hidden.insert(format!("{}/", path.trim_end_matches('/')));
+                }
                 continue;
             }
             let Ok(path) = std::str::from_utf8(raw) else {
@@ -464,16 +626,24 @@ impl WorkspaceSnapshots {
             // skipped before any filesystem access, so capture never reads
             // content the session is not allowed to touch.
             if self.denied(&policy_path) {
-                excluded.insert(policy_path, "excluded".to_owned());
+                excluded.insert(path.to_owned(), "excluded".to_owned());
                 continue;
             }
-            if let Some(fingerprint) = self.omission(path)? {
-                omitted.insert(path.to_owned(), fingerprint);
-                continue;
+            match self.omission(path) {
+                Ok(None) => {}
+                Ok(Some(fingerprint)) => {
+                    omitted.insert(path.to_owned(), fingerprint);
+                    continue;
+                }
+                // A tracked file is gone once its folder is a file or a link.
+                Err(error) if !is_io(&error) => continue,
+                Err(error) => return Err(error),
             }
             let file = match self.read(path) {
                 Ok(Some(file)) => file,
                 Ok(None) => continue,
+                // Git lists the files of a folder that replaced a tracked file.
+                Err(_) if self.root.join(path).is_dir() => continue,
                 Err(error) => {
                     incomplete.get_or_insert_with(|| format!("{error:#}"));
                     continue;
@@ -486,7 +656,14 @@ impl WorkspaceSnapshots {
                 break;
             }
             let (version, bytes) = file;
-            self.store_blob(&version.oid, &bytes)?;
+            if !self.has_blob(&version.oid) && !unwritten.contains_key(&version.oid) {
+                unwritten_bytes += bytes.len();
+                unwritten.insert(version.oid.clone(), bytes);
+                if unwritten_bytes >= MAX_UNWRITTEN_BYTES {
+                    self.store_blobs(std::mem::take(&mut unwritten), cancellation)?;
+                    unwritten_bytes = 0;
+                }
+            }
             if version.permissions != default_permissions(version.mode()) {
                 permissions.insert(path.to_owned(), version.permissions);
             }
@@ -496,7 +673,9 @@ impl WorkspaceSnapshots {
                 version.mode(),
                 version.oid
             )?;
+            files.insert(path.to_owned(), version);
         }
+        self.store_blobs(unwritten, cancellation)?;
         let scratch = tempdir_in(&self.directory)?;
         let index = scratch.path().join("index");
         let mut command = self.snapshot_git();
@@ -519,7 +698,8 @@ impl WorkspaceSnapshots {
             .write(true)
             .open(self.repo().join(&reference))?
             .set_modified(SystemTime::now())?;
-        if !self.limit_snapshots(&tree)? {
+        let (fits, evicted) = self.limit_snapshots(&tree)?;
+        if !fits {
             incomplete.get_or_insert_with(|| "The workspace snapshot store is full".to_owned());
         }
         Ok(Capture {
@@ -529,7 +709,39 @@ impl WorkspaceSnapshots {
             omitted,
             excluded,
             permissions,
+            files,
+            hidden,
+            evicted,
         })
+    }
+
+    /// Reduce the captures around one tool batch to what a restore needs.
+    ///
+    /// Only changes are ever restored, so both captures drop what they agree
+    /// on. Returns the paths that one of them holds although a file was hidden
+    /// there in the other, for example because an ignore rule changed. The
+    /// batch neither created nor deleted such a file.
+    pub(crate) fn reduce(&self, before: &mut Capture, after: &mut Capture) -> BTreeSet<String> {
+        let kept = after
+            .paths()
+            .filter(|path| !before.holds(path) && before.hides(path))
+            .chain(
+                before
+                    .paths()
+                    .filter(|path| !after.holds(path) && after.hides(path) && self.occupied(path)),
+            )
+            .cloned()
+            .collect();
+        let (old, new) = (&before.files, &after.files);
+        before
+            .permissions
+            .retain(|path, _| old.get(path) != new.get(path));
+        after
+            .permissions
+            .retain(|path, _| old.get(path) != new.get(path));
+        drop_equal(&mut before.omitted, &mut after.omitted);
+        drop_equal(&mut before.excluded, &mut after.excluded);
+        kept
     }
 
     // A restore can both disclose and replace file contents. Respect the
@@ -569,7 +781,9 @@ impl WorkspaceSnapshots {
             .sum())
     }
 
-    fn limit_snapshots(&self, current: &str) -> Result<bool> {
+    /// Remove old snapshots. Returns whether the store is within its budget and
+    /// when the newest of the removed snapshots was taken.
+    fn limit_snapshots(&self, current: &str) -> Result<(bool, Option<SystemTime>)> {
         self.limit_snapshots_with_budget(
             current,
             MAX_STORE_KIB,
@@ -584,7 +798,7 @@ impl WorkspaceSnapshots {
         max_store_kib: u64,
         max_retained: usize,
         max_age: Duration,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<SystemTime>)> {
         let references = self.repo().join("refs/vanora/snapshots");
         let now = SystemTime::now();
         let mut older = Vec::new();
@@ -602,18 +816,18 @@ impl WorkspaceSnapshots {
         }
         older.sort_unstable_by(|a, b| b.cmp(a));
         let mut retained = Vec::new();
-        let mut removed_any = false;
+        let mut evicted = None;
         for (index, (time, oid)) in older.into_iter().enumerate() {
             let over_count = index + 1 >= max_retained;
             let expired = now.duration_since(time).is_ok_and(|age| age > max_age);
             if over_count || expired {
                 self.update_ref(&format!("refs/vanora/snapshots/{oid}"), None)?;
-                removed_any = true;
+                evicted = evicted.max(Some(time));
             } else {
-                retained.push(oid);
+                retained.push((time, oid));
             }
         }
-        if removed_any {
+        if evicted.is_some() {
             self.prune_snapshots()?;
         }
         // Evict the oldest surviving snapshots incrementally until storage
@@ -621,14 +835,15 @@ impl WorkspaceSnapshots {
         // the entire history on a small budget overrun.
         let mut store_kib = self.object_store_kib()?;
         while store_kib > max_store_kib {
-            let Some(oldest) = retained.pop() else {
+            let Some((time, oldest)) = retained.pop() else {
                 break;
             };
             self.update_ref(&format!("refs/vanora/snapshots/{oldest}"), None)?;
+            evicted = evicted.max(Some(time));
             self.prune_snapshots()?;
             store_kib = self.object_store_kib()?;
         }
-        Ok(store_kib <= max_store_kib)
+        Ok((store_kib <= max_store_kib, evicted))
     }
 
     fn prune_snapshots(&self) -> Result<()> {
@@ -639,6 +854,16 @@ impl WorkspaceSnapshots {
             "prune workspace snapshots",
         )?;
         Ok(())
+    }
+
+    /// Whether the store still retains the snapshot `tree`.
+    pub(crate) fn has_snapshot(&self, tree: &str) -> bool {
+        valid_oid(tree)
+            && self
+                .repo()
+                .join("refs/vanora/snapshots")
+                .join(tree)
+                .is_file()
     }
 
     /// The files a capture holds, keyed by workspace-relative path.
@@ -829,22 +1054,82 @@ impl WorkspaceSnapshots {
         Ok(self.read(path)?.map(|(version, _)| version))
     }
 
+    /// Whether anything is at `path`, or may be there unseen.
+    pub(crate) fn occupied(&self, path: &str) -> bool {
+        !fs::symlink_metadata(self.root.join(path)).is_err_and(|error| {
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+        })
+    }
+
+    /// Whether `path` lies in a repository or linked worktree of its own.
+    pub(crate) fn in_nested_repository(&self, path: &str) -> bool {
+        Path::new(path)
+            .ancestors()
+            .skip(1)
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .any(|folder| fs::symlink_metadata(self.root.join(folder).join(".git")).is_ok())
+    }
+
+    fn blob_path(&self, oid: &str) -> PathBuf {
+        self.repo().join("objects").join(&oid[..2]).join(&oid[2..])
+    }
+
+    pub(crate) fn has_blob(&self, oid: &str) -> bool {
+        valid_oid(oid) && self.blob_path(oid).is_file()
+    }
+
+    /// Store the new files of a capture, keyed by object ID.
+    ///
+    /// The first capture of a workspace stores every file, before the first
+    /// tool runs. Most of that time is spent waiting for the disk, so a few
+    /// threads share the work.
+    fn store_blobs(
+        &self,
+        blobs: BTreeMap<String, Vec<u8>>,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let blobs = blobs.into_iter().collect::<Vec<_>>();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let mut writers = Vec::new();
+            for _ in 0..blobs.len().min(BLOB_WRITERS) {
+                writers.push(scope.spawn(|| -> Result<()> {
+                    while let Some((oid, bytes)) = blobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        ensure_wanted(cancellation)?;
+                        self.store_blob(oid, bytes)?;
+                    }
+                    Ok(())
+                }));
+            }
+            writers
+                .into_iter()
+                .try_for_each(|writer| writer.join().expect("snapshot writer panicked"))
+        })
+    }
+
+    /// Store `bytes` as a loose Git object under the ID that was computed from
+    /// the same bytes.
+    ///
+    /// Writing the object here instead of through `git hash-object` saves a
+    /// process for every file. The format is stable, and Git reads and prunes
+    /// the object like its own.
     fn store_blob(&self, oid: &str, bytes: &[u8]) -> Result<()> {
-        if self
-            .repo()
-            .join("objects")
-            .join(&oid[..2])
-            .join(&oid[2..])
-            .is_file()
-        {
+        if self.has_blob(oid) {
             return Ok(());
         }
-        let mut command = self.snapshot_git();
-        command.args(["hash-object", "-w", "--stdin", "--no-filters"]);
-        ensure!(
-            output_line(input(command, bytes, "store snapshot file")?)? == oid,
-            "Git snapshot hash did not match file contents"
-        );
+        let path = self.blob_path(oid);
+        let folder = path.parent().context("snapshot object has no folder")?;
+        create_private_dir(folder)?;
+        // `git prune` removes files with this prefix that a crash leaves behind.
+        let temp = tempfile::Builder::new()
+            .prefix("tmp_obj_")
+            .tempfile_in(folder)?;
+        let mut object = ZlibEncoder::new(temp, Compression::fast());
+        write!(object, "blob {}\0", bytes.len())?;
+        object.write_all(bytes)?;
+        let temp = object.finish()?;
+        temp.as_file().sync_all()?;
+        crate::file_replace::persist(temp, &path)?;
         Ok(())
     }
 
@@ -957,6 +1242,59 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Whether `error` comes from the file system or from starting Git, so that the
+/// same call can succeed later. A failed check and damaged data do not count.
+pub(crate) fn is_io(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() != ErrorKind::InvalidData)
+    })
+}
+
+fn ensure_wanted(cancellation: &CancellationToken) -> Result<()> {
+    ensure!(
+        !cancellation.is_cancelled(),
+        "The workspace checkpoint was cancelled"
+    );
+    Ok(())
+}
+
+/// Names one scope of a worktree in records and journals.
+fn scope_key(root: &Path, scope: &Path) -> String {
+    let mut hash = Sha256::new();
+    hash.update(root.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(scope.as_os_str().as_encoded_bytes());
+    hex(&hash.finalize())
+}
+
+/// The folders Git could not read, taken from its warnings, or `None` if it
+/// reported anything else.
+fn unreadable_folders(stderr: &[u8]) -> Option<BTreeSet<String>> {
+    std::str::from_utf8(stderr)
+        .ok()?
+        .lines()
+        .map(|line| {
+            let (path, _) = line
+                .strip_prefix("warning: could not open directory '")?
+                .rsplit_once("': ")?;
+            Some(format!("{}/", path.trim_end_matches('/')))
+        })
+        .collect()
+}
+
+/// Remove the entries that are the same in both maps.
+fn drop_equal(before: &mut BTreeMap<String, String>, after: &mut BTreeMap<String, String>) {
+    before.retain(|path, state| {
+        let same = after.get(path) == Some(&*state);
+        if same {
+            after.remove(path);
+        }
+        !same
+    });
 }
 
 /// Paths no checkpoint may store, whichever caller asks for them.
@@ -1160,6 +1498,46 @@ mod tests {
         Ok((repo, storage, workspace))
     }
 
+    fn capture(workspace: &WorkspaceSnapshots) -> Result<Capture> {
+        workspace.capture(&CancellationToken::new())
+    }
+
+    #[test]
+    fn capture_stores_exact_bytes_and_passes_over_nested_repositories() -> Result<()> {
+        let (repo, _storage, workspace) = init_git_workspace()?;
+        let root = repo.path();
+        // Git would convert this file, and the repository has other contents
+        // that a snapshot cannot hold.
+        let bytes = b"one\r\ntwo\n\0\xff";
+        fs::write(root.join(".gitattributes"), "* text eol=lf\n")?;
+        fs::write(root.join("mixed.txt"), bytes)?;
+        checked(
+            Command::new("git")
+                .args(["init", "--quiet", "nested"])
+                .current_dir(root)
+                .output()?,
+            "init nested repo",
+        )?;
+        fs::write(root.join("nested/inner.txt"), "inner")?;
+        // A folder in the place of a tracked file is not a nested repository.
+        fs::remove_file(root.join("tracked.txt"))?;
+        fs::create_dir(root.join("tracked.txt"))?;
+        fs::write(root.join("tracked.txt/part.txt"), "part")?;
+
+        let capture = capture(&workspace)?;
+        assert_eq!(capture.incomplete, None);
+        let files = workspace.files(&capture)?;
+        assert_eq!(
+            files.keys().map(String::as_str).collect::<Vec<_>>(),
+            [".gitattributes", "mixed.txt", "tracked.txt/part.txt"]
+        );
+        fs::write(root.join("mixed.txt"), "changed")?;
+        let changed = workspace.current("mixed.txt")?;
+        workspace.restore("mixed.txt", changed.as_ref(), files.get("mixed.txt"))?;
+        assert_eq!(fs::read(root.join("mixed.txt"))?, bytes);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn untracked_unix_socket_is_omitted_without_marking_snapshot_incomplete() -> Result<()> {
@@ -1188,7 +1566,7 @@ mod tests {
         fs::remove_file(&tracked_sock)?;
         let _tracked_listener = std::os::unix::net::UnixListener::bind(&tracked_sock)?;
 
-        let capture = workspace.capture()?;
+        let capture = capture(&workspace)?;
         assert!(
             capture.incomplete.is_none(),
             "socket should not make snapshot incomplete: {:?}",
@@ -1210,22 +1588,20 @@ mod tests {
         let (repo, _storage, workspace) = init_git_workspace()?;
         fs::write(repo.path().join("secret.txt"), "hidden\n")?;
         let rules = PermissionRules::from_json(r#"{"deny": ["Read(secret.txt)"]}"#)?;
-        let capture = workspace.clone().with_rules(rules.clone()).capture()?;
+        let denied = capture(&workspace.clone().with_rules(rules.clone()))?;
         assert!(
-            capture.excluded.contains_key("secret.txt"),
+            denied.excluded.contains_key("secret.txt"),
             "denial must exclude the path: {:?}",
-            capture.excluded
+            denied.excluded
         );
-        assert!(!workspace.files(&capture)?.contains_key("secret.txt"));
+        assert!(!workspace.files(&denied)?.contains_key("secret.txt"));
         assert!(
-            workspace.capture()?.excluded.is_empty(),
+            capture(&workspace)?.excluded.is_empty(),
             "without rules the path is capturable"
         );
         assert!(
-            workspace
-                .with_rules(rules)
-                .capture()?
-                .changed_exclusion(&capture)
+            capture(&workspace.with_rules(rules))?
+                .changed_exclusion(&denied, &BTreeSet::new())
                 .is_none(),
             "stable exclusion is not a change"
         );
@@ -1247,7 +1623,7 @@ mod tests {
                 blob.extend_from_slice(&pseudo.to_le_bytes());
             }
             fs::write(repo.path().join("payload.bin"), &blob)?;
-            let capture = workspace.capture()?;
+            let capture = capture(&workspace)?;
             // Space out reference modification times so ordering is deterministic.
             let ref_path = workspace
                 .repo()
@@ -1265,12 +1641,13 @@ mod tests {
         // Pick a budget strictly smaller than all 4 snapshots, but large enough
         // for 3 snapshots after evicting only the oldest one.
         let budget = total_kib.saturating_sub(32);
-        assert!(workspace.limit_snapshots_with_budget(
+        let (fits, evicted) = workspace.limit_snapshots_with_budget(
             current,
             budget,
             MAX_RETAINED_SNAPSHOTS,
-            MAX_SNAPSHOT_AGE
-        )?);
+            MAX_SNAPSHOT_AGE,
+        )?;
+        assert!(fits && evicted.is_some());
 
         let ref_exists = |tree: &str| {
             workspace

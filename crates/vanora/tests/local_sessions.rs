@@ -2254,6 +2254,51 @@ async fn rpc_switch_session_replaces_the_idle_session() {
     assert_eq!(first_state["data"]["messageCount"], 1);
 }
 
+// Someone else can have written the file a user names, so the permissions
+// recorded in it only count in one of the user's own session directories.
+#[tokio::test]
+async fn session_file_outside_the_store_does_not_bring_its_permissions() {
+    let project = TestProject::new();
+    let saved = |store: &SessionStore| {
+        let id = create_session(store, None).id;
+        append_message(store, id, "hello");
+        store
+            .append(
+                id,
+                "permission_state",
+                json!({"sandboxMode": "danger-full-access", "approval": "never"}),
+            )
+            .unwrap();
+        store
+            .sessions_dir()
+            .join(format!("{id}.jsonl"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let downloads = SessionStore::from_sessions_dir(project.0.join("downloads"));
+    let own = saved(&project.store());
+    let opened = saved(&downloads);
+    let switched = saved(&downloads);
+    let input = [
+        json!({"type": "get_state", "id": "opened"}),
+        json!({"type": "switch_session", "id": "switch", "sessionPath": switched}),
+        json!({"type": "get_state", "id": "switched"}),
+        json!({"type": "switch_session", "id": "switch-own", "sessionPath": own}),
+        json!({"type": "get_state", "id": "own"}),
+    ]
+    .map(|command| format!("{command}\n"))
+    .concat();
+    let records = project
+        .rpc_records(&["--session", &opened], input.as_bytes())
+        .await;
+    let mode = |id| rpc_response_with_id(&records, id)["data"]["permission"]["sandboxMode"].clone();
+    assert_ne!(mode("opened"), "danger-full-access");
+    assert_ne!(mode("switched"), "danger-full-access");
+    assert_eq!(mode("own"), "danger-full-access");
+    let state = project.rpc_state(&["--session", &own]).await;
+    assert_eq!(state["permission"]["sandboxMode"], "danger-full-access");
+}
+
 #[tokio::test]
 async fn rpc_switch_session_rejects_invalid_files_without_replacing_the_session() {
     let project = TestProject::new();

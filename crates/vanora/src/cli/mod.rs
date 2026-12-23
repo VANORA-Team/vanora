@@ -893,6 +893,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         Some(selection) => Some(resolve_session_selection(&session_store, selection)?),
         None => None,
     };
+    let configured_store = session_store.clone();
     if let Some(selection) = &selection {
         session_store = selection.store.clone();
     }
@@ -910,6 +911,12 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     let user_config_dir = user_config_dir()?;
     let (mut settings, workspace_trusted) =
         load_workspace_settings(&args.runtime.tool_dir(), &user_config_dir)?;
+    if selection
+        .as_ref()
+        .is_some_and(|selection| selection.opened_by_path)
+    {
+        session_store = store_opened_by_path(session_store, Some(configured_store), &settings)?;
+    }
     args.runtime.configure_action_review(&mut settings);
     let mut config = build_run_config(
         &args.runtime,
@@ -2451,6 +2458,25 @@ fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<Se
             matches.len()
         ),
     }
+}
+
+/// Prepare the store of a session file the user named to resume sessions.
+/// Permissions recorded in a file only count if it lies in one of the user's
+/// own session directories: the default one, the one configured for the folder
+/// Vanora started in, or the one `settings` name for the session's workspace.
+fn store_opened_by_path(
+    store: SessionStore,
+    configured: Option<SessionStore>,
+    settings: &VanoraSettings,
+) -> Result<SessionStore> {
+    // The first one keeps the checkpoints of such a session, so it has to be
+    // the same whichever way the file is opened.
+    let mut own = Vec::from_iter(SessionStore::user().ok());
+    own.extend(configured);
+    if settings.session_dir.is_some() {
+        own.push(settings.session_store()?);
+    }
+    Ok(store.opened_by_path(&own))
 }
 
 /// Adopt the resumed session's recorded working directory before project

@@ -72,6 +72,9 @@ portable-pty = "=0.9.0"
 pretty_assertions = "=1.4.1"
 rstest = { version = "=0.29.1", default-features = false }
 zstd = { version = "=0.13.6", default-features = false }
+# Writes the objects of workspace checkpoints without a Git process for each file. It was already in
+# the tree through image.
+flate2 = "=1.1.10"
 fs2 = "=0.4.3"
 gethostname = "=1.1.0"
 if-addrs = "=0.15.0"

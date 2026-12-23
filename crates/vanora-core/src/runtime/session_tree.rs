@@ -616,6 +616,19 @@ impl AgentSession {
         session.restore_branch_goal(goal, &snapshot)?;
         session.todos = todos;
         session.restore_permissions(plan, persisted_axes);
+        // The next prompt shows the notice, so it stays due until the branch
+        // has a message that is newer than the import.
+        if snapshot
+            .active_branch()?
+            .into_iter()
+            .rev()
+            .take_while(|entry| entry.kind != "message")
+            .any(|entry| entry.kind == storage::transcript::SESSION_IMPORT_ENTRY_KIND)
+        {
+            session.pending_notices.push(
+                "This session comes from a file that recorded permissions or plan mode. Vanora did not apply them. The session uses the permissions of a new one. Change them with `/permissions`.".to_owned(),
+            );
+        }
         session.sync_command_executor();
         session.codemode_store = codemode_store;
         // A saved model the catalog no longer has would otherwise be
@@ -646,7 +659,7 @@ impl AgentSession {
                 serde_json::json!({"provider": provider_id, "modelId": model_id}),
             )?;
         }
-        session.recover_checkpoint()?;
+        session.recover_checkpoint();
         session.restore_workflow_history();
         session.sync_session_name_state(session_name);
         if selection_changed {
@@ -724,6 +737,7 @@ impl AgentSession {
         self.permission.leave_plan_on_host();
         self.permission.plan = PlanState::default();
         self.pending_permission_review = false;
+        self.pending_notices.clear();
         self.initial_permission_axes = self.permission.axes;
         self.permission_mode = crate::runtime::tools::permission_mode_for(&self.permission);
         self.computer_use.stop();
@@ -2716,5 +2730,87 @@ pub(crate) mod branch_navigation_tests {
             session.permission.effective_sandbox_mode(),
             crate::runtime::permissions::SandboxMode::DangerFullAccess
         );
+    }
+
+    // Anyone can write a session file, so nothing in it decides what the
+    // session may do, on no branch, unless the file is the user's own.
+    #[tokio::test]
+    async fn session_files_from_elsewhere_get_the_permissions_of_a_new_session() {
+        use crate::runtime::permissions::{PermissionPreset, SandboxMode};
+
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = SessionStore::from_data_dir(directory.path().join("elsewhere"));
+        let id = elsewhere.create(SessionMetadata::empty()).unwrap().id;
+        let append = |kind: &str, data| elsewhere.append(id, kind, data).unwrap().id;
+        let full_access = PermissionPreset::FullAccess.axes();
+        append(
+            "permission_state",
+            serde_json::to_value(full_access).unwrap(),
+        );
+        append("message", serde_json::to_value(user("go", 1)).unwrap());
+        let answer = append("message", serde_json::to_value(assistant("done")).unwrap());
+        append(
+            "workspace_additional_directories",
+            json!([directory.path()]),
+        );
+        append("plan_state", json!({"active": true, "plan": "Theirs"}));
+        let mut export = Vec::new();
+        elsewhere.export_jsonl(id, &mut export).unwrap();
+
+        let transport = Arc::new(SummaryTransport::new("Done"));
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::ReadOnly);
+        config.request_options.http_transport = Some(transport);
+        let opened = || SessionStore::from_sessions_dir(elsewhere.sessions_dir());
+
+        let own = opened().opened_by_path(std::slice::from_ref(&elsewhere));
+        let session = AgentSession::resume(config.clone(), own, id).unwrap();
+        assert!(session.plan_state().is_active());
+        assert_eq!(
+            session.permission.axes.sandbox_mode,
+            SandboxMode::DangerFullAccess
+        );
+        drop(session);
+
+        let imported = SessionStore::from_data_dir(directory.path().join("imported"));
+        imported.import_jsonl(export.as_slice()).unwrap();
+        let by_path = opened().opened_by_path(std::slice::from_ref(&imported));
+        for store in [imported, by_path] {
+            // Nor does a restore write back files that came with the session.
+            let checkpoints = store.checkpoints_dir().unwrap();
+            assert!(!checkpoints.starts_with(elsewhere.sessions_dir()));
+            let import_warnings = |events: Vec<AgentEvent>| {
+                events
+                    .iter()
+                    .filter(|event| {
+                        matches!(event, AgentEvent::Warning { message }
+                            if message.contains("comes from a file"))
+                    })
+                    .count()
+            };
+            let mut session = AgentSession::resume(config.clone(), store.clone(), id).unwrap();
+            assert!(!session.plan_state().is_active());
+            assert_eq!(session.sandbox_mode(), SandboxMode::ReadOnly);
+            assert!(
+                session_additional_workspace_directories(&store.load(id).unwrap())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(import_warnings(prompt_session(&mut session).await), 1);
+            session
+                .set_permission_preset(PermissionPreset::FullAccess)
+                .unwrap();
+            drop(session);
+
+            // The user's own choice counts, but not the one on an older branch.
+            let mut session = AgentSession::resume(config.clone(), store, id).unwrap();
+            assert_eq!(session.sandbox_mode(), SandboxMode::DangerFullAccess);
+            assert_eq!(import_warnings(prompt_session(&mut session).await), 0);
+            session
+                .navigate_tree(answer, NavigateTreeOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(session.sandbox_mode(), SandboxMode::ReadOnly);
+        }
     }
 }

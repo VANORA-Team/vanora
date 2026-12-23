@@ -550,6 +550,9 @@ source. Rust helpers: `create_session_with_request_id` and
   recorded `cwd` must exist on the Core host; a tab on this computer's Core
   has it read the file instead, with no size limit), and [`/share`](session-sharing.md)
   uploads a snapshot using Core owner access and your local Vanora sign-in.
+  An imported session starts with the permissions of a new one. Permissions,
+  plan mode and additional directories recorded in the file stay out of force,
+  and the next prompt says so.
 - **Archive:** `PUT …/archive` persists `archivedAtMs`, closes WebSockets,
   cancels active work, and discards queued input (idempotent). Archived sessions
   return `409 session_archived` on snapshot/WS/fork/export until restored via

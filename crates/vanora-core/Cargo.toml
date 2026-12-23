@@ -21,6 +21,7 @@ axum-server.workspace = true
 base64.workspace = true
 data-encoding.workspace = true
 dunce.workspace = true
+flate2.workspace = true
 fs2.workspace = true
 futures-util.workspace = true
 gethostname.workspace = true

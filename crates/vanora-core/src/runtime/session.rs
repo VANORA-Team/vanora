@@ -49,6 +49,8 @@ pub struct AgentSession {
     pub(crate) session_search_enabled: bool,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) pending_permission_review: bool,
+    /// Warnings from opening the session, shown with the next prompt.
+    pub(crate) pending_notices: Vec<String>,
     pub(crate) initial_permission_axes: crate::runtime::permissions::PermissionAxes,
     pub(crate) permission: SessionPermissions,
     pub(crate) live_permissions: Option<SessionPermissionControl>,
@@ -785,6 +787,7 @@ impl AgentSession {
             session_search_enabled: false,
             permission_mode: legacy_permission_mode,
             pending_permission_review: false,
+            pending_notices: Vec::new(),
             initial_permission_axes: permission.axes,
             sandbox_capabilities: Arc::new(std::sync::RwLock::new(
                 permission.sandbox_capabilities(false),

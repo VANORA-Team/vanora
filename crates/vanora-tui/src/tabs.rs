@@ -719,6 +719,7 @@ pub(crate) fn place_remote_tab(
             history_anchor,
             managed_task_id,
             new_conversation,
+            imported,
         }) => {
             let mut tab = Tab::new_remote(
                 id,
@@ -728,8 +729,12 @@ pub(crate) fn place_remote_tab(
                 history_anchor,
                 event_tx.clone(),
             );
-            if new_conversation && let Some(local) = &remote.local {
-                local.overrides.apply(&tab);
+            if let Some(local) = &remote.local {
+                if new_conversation {
+                    local.overrides.apply(&tab);
+                } else if imported {
+                    local.overrides.apply_to_imported(&tab);
+                }
             }
             tab.app.host_tasks.managed_task_id = managed_task_id;
             if let Some(prefill) = prefill {

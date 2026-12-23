@@ -395,9 +395,9 @@ pub(crate) struct LaunchOverrides {
     model: Option<(String, String)>,
     thinking: Option<ThinkingSelection>,
     permissions: Option<LaunchPermissions>,
-    /// `--permission-mode` was given; it wins over the saved default
-    /// permissions, even when it asks for approval.
-    permission_mode_given: bool,
+    /// `--permission-mode`; it wins over the saved default permissions, even
+    /// when it asks for approval.
+    permission_mode: Option<PermissionMode>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -448,7 +448,7 @@ impl LaunchOverrides {
             model,
             thinking: args.thinking.map(ThinkingArg::selection),
             permissions,
-            permission_mode_given: args.permission_mode.is_some(),
+            permission_mode: args.permission_mode.map(Into::into),
         })
     }
 
@@ -458,7 +458,7 @@ impl LaunchOverrides {
     /// in `/settings` applies to the next tab.
     fn permissions(&self) -> Option<LaunchPermissions> {
         let mut permissions = self.permissions.clone();
-        if !self.permission_mode_given
+        if self.permission_mode.is_none()
             && permissions
                 .as_ref()
                 .is_none_or(|permissions| permissions.preset.is_none())
@@ -481,6 +481,31 @@ impl LaunchOverrides {
     /// conversation, which keeps the permissions it recorded otherwise.
     pub(crate) fn apply_to_resumed(&self, tab: &Tab) {
         self.apply_with(tab, self.permissions.clone());
+    }
+
+    /// Queue the permissions of a new conversation on a tab that shows an
+    /// imported one, which brings none of its own but keeps its model.
+    pub(crate) fn apply_to_imported(&self, tab: &Tab) {
+        use vanora_core::protocol::PermissionPreset;
+
+        let mut permissions = self.permissions();
+        // A new conversation takes `--permission-mode` from its launch options.
+        if let Some(mode) = self.permission_mode
+            && permissions
+                .as_ref()
+                .is_none_or(|permissions| permissions.preset.is_none())
+        {
+            permissions.get_or_insert_default().preset = Some(match mode {
+                PermissionMode::Allow => PermissionPreset::FullAccess,
+                PermissionMode::Ask => PermissionPreset::AskForApproval,
+                PermissionMode::ReadOnly => PermissionPreset::ReadOnly,
+            });
+        }
+        if let Some(permissions) = permissions {
+            let _ = tab
+                .setting_tx
+                .send(SessionSettingRequest::LaunchPermissions(permissions));
+        }
     }
 
     fn apply_with(&self, tab: &Tab, permissions: Option<LaunchPermissions>) {
@@ -507,5 +532,28 @@ impl LaunchOverrides {
                 .setting_tx
                 .send(SessionSettingRequest::LaunchPermissions(permissions));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_review_opens_the_terminal_and_reaches_its_core() {
+        let argv = ["vanora", "--action-review", "observe"];
+        assert!(is_interactive_invocation(argv.map(OsString::from)));
+        let args = Args::try_parse_from(argv).unwrap();
+        assert!(
+            whole_core_option(&args).is_some(),
+            "the shared Core gets the option with each conversation"
+        );
+        let launch = embedded_core_argv(&args, Path::new("/work"));
+        assert!(
+            launch
+                .windows(2)
+                .any(|option| option == ["--action-review", "observe"]),
+            "{launch:?}"
+        );
     }
 }

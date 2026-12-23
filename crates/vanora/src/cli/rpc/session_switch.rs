@@ -88,7 +88,14 @@ pub(super) async fn prepare_switched_agent(
     };
     config.tool_dir.clone_from(&trust.workspace);
     config.agent_project_dir = config.tool_dir.join(".vanora/agents");
-    let mut agent = AgentSession::resume_with_tool_dir(config, target.store.clone(), target.id)?;
+    let user_config_dir = &context.workspace_resources.user_config_dir;
+    let settings = if workspace_trusted {
+        VanoraSettings::read_for_workspace(&trust.workspace, user_config_dir)
+    } else {
+        VanoraSettings::read_for_user(user_config_dir)
+    };
+    let store = crate::cli::store_opened_by_path(target.store.clone(), None, &settings)?;
+    let mut agent = AgentSession::resume_with_tool_dir(config, store, target.id)?;
     agent.mark_opened_by_path();
     agent.enable_session_search();
     agent.enable_browser_control();
@@ -97,12 +104,6 @@ pub(super) async fn prepare_switched_agent(
         resources.install(&mut agent);
     } else {
         // Keep plugin registrations, but rediscover the files they and the workspace provide.
-        let user_config_dir = &context.workspace_resources.user_config_dir;
-        let settings = if workspace_trusted {
-            VanoraSettings::read_for_workspace(&trust.workspace, user_config_dir)
-        } else {
-            VanoraSettings::read_for_user(user_config_dir)
-        };
         agent.set_settings(Arc::new(settings));
         agent.set_plugins(Arc::clone(&context.plugins));
         agent.reload_workspace_resources().await?;

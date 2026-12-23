@@ -241,6 +241,18 @@ pub struct SessionEntry {
 
 const LABEL_ENTRY_KIND: &str = "label";
 
+/// Entries that decide what a session may do once its branch is opened.
+const PERMISSION_ENTRY_KINDS: [&str; 4] = [
+    "permission_state",
+    "plan_state",
+    "workspace_additional_directories",
+    "mcp_session_request",
+];
+
+/// Marks where a session from somewhere else was taken over, if its file
+/// recorded permissions.
+pub(crate) const SESSION_IMPORT_ENTRY_KIND: &str = "session_import";
+
 /// Session entry kind for a summary of an abandoned conversation branch.
 pub const BRANCH_SUMMARY_ENTRY_KIND: &str = "branch_summary";
 
@@ -686,6 +698,28 @@ impl SessionSnapshot {
             .clone())
     }
 
+    /// Disarm the permissions, plan mode and additional folders recorded in a
+    /// file that may not be the user's own. Returns whether there were any.
+    ///
+    /// The entries keep their place in the tree under a kind that nothing
+    /// reads, so no other branch and no fork can bring them into force.
+    fn set_permissions_aside(&mut self) -> bool {
+        let mut found = false;
+        for entry in &mut self.entries {
+            if PERMISSION_ENTRY_KINDS.contains(&entry.kind.as_str()) {
+                entry.kind.insert_str(0, "imported_");
+                found = true;
+            }
+        }
+        if found {
+            self.push_entry(
+                SESSION_IMPORT_ENTRY_KIND.to_owned(),
+                Value::Object(Default::default()),
+            );
+        }
+        found
+    }
+
     fn push_entry(&mut self, kind: String, data: Value) -> &SessionEntry {
         let entry = SessionEntry {
             id: EntryId::new(),
@@ -728,6 +762,11 @@ pub struct SessionStore {
     /// devices to reload their session list when it moves. See
     /// [`SessionStore::watch_list`].
     list_revision: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Set for a directory that is not the user's own: the sessions in it that
+    /// this process took over or wrote. See [`SessionStore::opened_by_path`].
+    taken_over: Option<Arc<Mutex<HashSet<SessionId>>>>,
+    /// See [`SessionStore::checkpoints_dir`].
+    checkpoints_dir: Option<PathBuf>,
 }
 
 /// File identity used to detect appends or atomic inode replacements.
@@ -914,7 +953,62 @@ impl SessionStore {
             list_revision: Arc::new(tokio::sync::watch::Sender::new(
                 Uuid::new_v4().as_u64_pair().0,
             )),
+            taken_over: None,
+            checkpoints_dir: Some(sessions_dir.as_ref().join(".checkpoints")),
         }
+    }
+
+    /// Mark a store whose directory the user named with a file path. Unless it
+    /// is the directory of one of their `own` stores, its files can come from
+    /// anyone, so the store sets the permissions recorded in a session aside
+    /// before it resumes or copies that session, and keeps its checkpoints in
+    /// the first of the `own` stores.
+    pub fn opened_by_path(mut self, own: &[SessionStore]) -> Self {
+        let directory = self.sessions_dir.canonicalize().ok();
+        let is_own = directory.is_some()
+            && own
+                .iter()
+                .any(|own| own.sessions_dir.canonicalize().ok() == directory);
+        if !is_own {
+            self.taken_over = Some(Arc::default());
+            let directory = directory.as_ref().unwrap_or(&self.sessions_dir);
+            let name =
+                crate::runtime::host_task_files::digest(directory.as_os_str().as_encoded_bytes());
+            self.checkpoints_dir = own
+                .first()
+                .and_then(SessionStore::checkpoints_dir)
+                .map(|checkpoints| checkpoints.join(&name[..16]));
+        }
+        self
+    }
+
+    fn take_over(&self, id: SessionId) -> Result<(), SessionError> {
+        let Some(taken_over) = &self.taken_over else {
+            return Ok(());
+        };
+        let mut taken_over = taken_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !taken_over.contains(&id) {
+            let _lock = self.lock(id, LockKind::Exclusive)?;
+            let mut snapshot = self.load_unlocked(id)?;
+            if snapshot.set_permissions_aside() {
+                self.persist(&snapshot)?;
+            }
+            taken_over.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Record a session that this store wrote itself.
+    fn note_created(&self, id: SessionId) {
+        if let Some(taken_over) = &self.taken_over {
+            taken_over
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id);
+        }
+        self.note_list_change();
     }
 
     /// Watch the session list revision. It moves after this store, or any
@@ -941,6 +1035,13 @@ impl SessionStore {
     /// Return the directory containing session JSONL files.
     pub fn sessions_dir(&self) -> &Path {
         &self.sessions_dir
+    }
+
+    /// The directory of the workspace checkpoints of these sessions, if they
+    /// can have any. A restore writes back what it finds there, and Git runs
+    /// with the configuration in it, so it is always one of the user's own.
+    pub(crate) fn checkpoints_dir(&self) -> Option<&Path> {
+        self.checkpoints_dir.as_deref()
     }
 
     /// Create and persist an empty session.
@@ -1022,6 +1123,7 @@ impl SessionStore {
         source_id: SessionId,
         at: Option<EntryId>,
     ) -> Result<(SessionMetadata, Vec<SessionEntry>), SessionError> {
+        self.take_over(source_id)?;
         let source = self.load(source_id)?;
         let source_path = match at {
             Some(entry_id) => source.branch_to(entry_id)?,
@@ -1120,7 +1222,7 @@ impl SessionStore {
                 snapshot.push_entry(kind, data);
             }
             self.persist(&snapshot)?;
-            self.note_list_change();
+            self.note_created(id);
             return Ok(snapshot);
         }
     }
@@ -1140,7 +1242,7 @@ impl SessionStore {
             Err(source) => return Err(SessionError::io(path, source)),
         }
         self.persist(snapshot)?;
-        self.note_list_change();
+        self.note_created(id);
         Ok(())
     }
 
@@ -1496,10 +1598,12 @@ impl SessionStore {
     /// Import a session written by [`SessionStore::export_jsonl`].
     ///
     /// The stream is validated exactly like a stored session file and then
-    /// written into this store unchanged, so the returned snapshot can be
-    /// loaded and resumed by its ID: the exported session ID, creation time,
-    /// metadata (including the `cwd` header), entries, and active leaf are all
-    /// preserved. An ID this store already contains fails with
+    /// written into this store, so the returned snapshot can be loaded and
+    /// resumed by its ID: the exported session ID, creation time, metadata
+    /// (including the `cwd` header), entries, and active leaf are all
+    /// preserved. Only recorded permissions, plan mode and additional folders
+    /// stay out of force, because the file can come from anyone. An ID this
+    /// store already contains fails with
     /// [`SessionError::SessionAlreadyExists`], matching
     /// [`SessionStore::create_with_id`].
     pub fn import_jsonl(&self, reader: impl Read) -> Result<SessionSnapshot, SessionError> {
@@ -1508,7 +1612,8 @@ impl SessionStore {
 
     /// Write an import that was already validated with [`SessionImport::read_jsonl`].
     pub fn import_session(&self, import: SessionImport) -> Result<SessionSnapshot, SessionError> {
-        let snapshot = import.0;
+        let mut snapshot = import.0;
+        snapshot.set_permissions_aside();
         let id = snapshot.id;
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let path = self.session_path(id);
@@ -1518,15 +1623,16 @@ impl SessionStore {
             Err(source) => return Err(SessionError::io(path, source)),
         }
         self.persist(&snapshot)?;
-        self.note_list_change();
+        self.note_created(id);
         Ok(snapshot)
     }
 
     /// Delete a persisted session file.
     ///
-    /// The session is held under an exclusive lock while `<id>.jsonl` and its
-    /// workflow records are removed. The lock file remains so concurrent callers
-    /// that opened it before the deletion still synchronize with new callers.
+    /// The session is held under an exclusive lock while `<id>.jsonl`, its
+    /// checkpoint records and its workflow records are removed. The lock file
+    /// remains so concurrent callers that opened it before the deletion still
+    /// synchronize with new callers.
     pub fn delete_session(&self, id: SessionId) -> Result<(), SessionError> {
         let _writer = self.try_session_writer(id)?;
         let _lock = self.lock(id, LockKind::Exclusive)?;
@@ -1549,6 +1655,13 @@ impl SessionStore {
             .take(id);
         drop(removed);
         if result.is_ok() || matches!(&result, Err(SessionError::SessionNotFound(_))) {
+            // The records name files of the project.
+            crate::runtime::session_checkpoint::remove_records(self, id).map_err(|error| {
+                SessionError::io(
+                    self.checkpoints_dir.clone().unwrap_or_default(),
+                    std::io::Error::other(error),
+                )
+            })?;
             let storage = self.workflow_storage(id);
             let remove = || -> anyhow::Result<()> {
                 if let Some(connection) = super::state::open_existing(&storage.database)? {
@@ -1882,9 +1995,11 @@ impl SessionStore {
         self.set_active_leaf(id, Some(leaf), true)
     }
 
-    /// Continue the currently selected branch by loading its snapshot. This is
-    /// a convenience for frontends that want an explicit continue operation.
+    /// Continue the currently selected branch by loading its snapshot. Every
+    /// session that runs again is opened through this call, so a file from
+    /// outside the user's stores is taken over here.
     pub fn continue_active(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
+        self.take_over(id)?;
         self.load(id)
     }
 

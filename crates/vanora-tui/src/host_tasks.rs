@@ -1457,6 +1457,7 @@ fn open_task_session(
                     history_anchor: None,
                     managed_task_id: Some(managed_task_id),
                     new_conversation: false,
+                    imported: false,
                 },
             ))
         }

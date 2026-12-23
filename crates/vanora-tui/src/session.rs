@@ -356,6 +356,7 @@ impl PendingRemoteTab {
             history_anchor: self.history_anchor,
             managed_task_id: None,
             new_conversation: self.new_conversation,
+            imported: self.importing,
         })
     }
 }
@@ -384,6 +385,8 @@ pub(crate) struct ConnectedRemoteTab {
     /// A conversation the tab created, which takes this terminal's launch
     /// options when its Core runs on this machine.
     pub(crate) new_conversation: bool,
+    /// An imported conversation, which only takes the permissions from them.
+    pub(crate) imported: bool,
 }
 
 pub(crate) struct BranchPrefill {

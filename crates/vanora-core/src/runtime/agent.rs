@@ -2668,12 +2668,16 @@ async fn run_prompt_body(
             && tool_calls
                 .iter()
                 .any(|call| super::session_checkpoint::may_write(&call.name, &call.input))
-            && let Err(error) = recorder.begin().await
         {
             // A missing file checkpoint cannot prevent the requested tools from running.
-            sink(AgentEvent::Warning {
-                message: format!("Workspace checkpoint unavailable for this tool batch: {error:#}"),
-            })?;
+            let warning = recorder.begin(cancellation).await.unwrap_or_else(|error| {
+                Some(format!(
+                    "Workspace checkpoint unavailable for this tool batch: {error:#}"
+                ))
+            });
+            if let Some(message) = warning {
+                sink(AgentEvent::Warning { message })?;
+            }
         }
         // The persisted assistant response retains the provider's original calls. Resolve
         // only the execution projection, before fork selection and batch scheduling.

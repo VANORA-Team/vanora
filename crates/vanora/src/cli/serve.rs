@@ -21,8 +21,8 @@ use crate::cli::{
     RunConfigMode, RuntimeArgs, apply_resumed_session_working_directory, build_run_config,
     daemon::DaemonEndpointFile, load_workspace_settings, refresh_model_catalog_for_run_config,
     remote_control, resolve_session_selection, restore_session_model_selection,
-    runtime_prompt_templates, runtime_skill_catalog, user_config_dir, validate_session_name,
-    workspace_resource_options,
+    runtime_prompt_templates, runtime_skill_catalog, store_opened_by_path, user_config_dir,
+    validate_session_name, workspace_resource_options,
 };
 
 #[derive(Debug, Parser)]
@@ -291,11 +291,14 @@ async fn prepare(
     let mut store = startup_settings
         .session_store()
         .context("locate the session store")?;
+    let configured_store = store.clone();
     let mut startup_session_id = None;
+    let mut opened_by_path = false;
     if let Some(selection) = args.runtime.session.as_deref() {
         let selection = resolve_session_selection(&store, selection)?;
         store = selection.store;
         startup_session_id = Some(selection.id);
+        opened_by_path = selection.opened_by_path;
     }
     let explicit_model_selection = args.runtime.provider.is_some()
         || args.runtime.model.is_some()
@@ -311,6 +314,9 @@ async fn prepare(
         .with_context(|| format!("create Vanora data directory {}", user_config_dir.display()))?;
     let (mut settings, workspace_trusted) =
         load_workspace_settings(&args.runtime.tool_dir(), &user_config_dir)?;
+    if opened_by_path {
+        store = store_opened_by_path(store, Some(configured_store), &settings)?;
+    }
     args.runtime.configure_action_review(&mut settings);
     let mut plugin_manager = PluginManager::empty();
     if !args.runtime.no_plugins {
