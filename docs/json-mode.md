@@ -347,7 +347,9 @@ directory for configuration, credentials, and sessions.
   or `null` to restore reserve-based calculation; configurable in `/settings` →
   **Auto-compact threshold**). `compaction.modelOverrides` overrides
   `reserveTokens` and/or `keepRecentTokens` per `provider/modelId` (merged per
-  field across user and project layers).
+  field across user and project layers). In a small context window the defaults
+  for both are limited to a quarter of the window each. The same limit applies
+  to your own values when they add up to the whole window or more.
 - **Native compaction** saves encrypted checkpoints for GPT models on Vanora
   Responses and, with an `sk-` API key at `https://api.openai.com/v1`, for
   GPT-5 models starting at GPT-5.2 and the GPT-6 family. Models that accept
@@ -426,7 +428,9 @@ directory for configuration, credentials, and sessions.
   [task notifications](remote-devices.md#task-notifications).
 - **`retry.provider`:** HTTP-level retries and timeouts (`maxRetries >= 0`,
   `maxRetryDelayMs >= 0` where `0` disables the 60,000 ms cap,
-  `timeoutMs > 0`), independent of agent-level `retry.enabled`.
+  `timeoutMs > 0`), independent of agent-level `retry.enabled`. `timeoutMs`
+  limits the wait until the provider starts to answer. An answer that stops
+  arriving ends after `httpIdleTimeoutMs` (default 300,000, `0` disables it).
 - **`enabledModels`:** restricts `Ctrl+P` cycling (`provider/model`,
   `provider/*`, bare model/provider, optional `:thinking` suffix). Resolved in
   order against authenticated models (first duplicate wins; unmatched patterns

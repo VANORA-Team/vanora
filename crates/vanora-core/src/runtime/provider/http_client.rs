@@ -10,10 +10,13 @@
 //! `#[tokio::test]` builds its own) could hand a request a connection whose
 //! driver is gone, so the shared clients are kept per runtime.
 
-use std::sync::{Mutex, PoisonError};
+use std::{
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
 use reqwest::{
-    Client,
+    Client, Response,
     header::{Entry, HeaderMap},
 };
 
@@ -112,6 +115,32 @@ fn cached_client(
         .iter()
         .find(|cached| cached.runtime == runtime && cached.settings == settings)
         .map(|cached| cached.client.clone())
+}
+
+/// Wait at most `timeout` for the response headers of a request whose answer
+/// is streamed.
+///
+/// reqwest's own request timeout runs until the body ends, so it would cut off
+/// an answer that is still arriving. A body that stalls is left to the client's
+/// idle timeout. The flag beside the error tells whether to try again.
+pub(super) async fn await_streaming_response(
+    send: impl Future<Output = reqwest::Result<Response>>,
+    timeout: Option<Duration>,
+    label: &str,
+) -> Result<Response, (anyhow::Error, bool)> {
+    let sent = match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, send)
+            .await
+            .map_err(|_| (anyhow::anyhow!("{label} request timed out"), true))?,
+        None => send.await,
+    };
+    sent.map_err(|error| {
+        let retryable = !error.is_builder();
+        (
+            anyhow::Error::new(error).context(format!("send {label} request")),
+            retryable,
+        )
+    })
 }
 
 /// Add `defaults` to a request's headers the way reqwest applies a client's

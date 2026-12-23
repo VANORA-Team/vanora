@@ -1342,12 +1342,9 @@ fn restore_model_catalogs_at(path: &Path) -> Result<()> {
         "SELECT provider, payload FROM model_catalogs WHERE credential_scope = '' ORDER BY provider",
     )?;
     let mut rows = query.query([])?;
-    let local_generated_at_ms = RemoteCatalogRefreshOptions::default().local_generated_at_ms;
     while let Some(row) = rows.next()? {
         let provider_id: String = row.get(0)?;
-        if provider_id == crate::runtime::provider::VANORA_PROVIDER_ID
-            || provider_spec(&provider_id).is_none()
-        {
+        if !has_shared_catalog(&provider_id) {
             continue;
         }
         let payload: String = row.get(1)?;
@@ -1357,39 +1354,65 @@ fn restore_model_catalogs_at(path: &Path) -> Result<()> {
         else {
             continue;
         };
-        if provider_id == crate::runtime::provider::llama_cpp::ID {
-            replace_account_catalog(
-                &provider_id,
-                stored.models,
-                stored.images,
-                stored.classifiers,
-                true,
-            );
-            continue;
-        }
-        if provider_id == "radius" {
-            if stored.last_modified.is_none() && stored.etag.is_none() {
-                replace_account_catalog(
-                    &provider_id,
-                    stored.models,
-                    stored.images,
-                    stored.classifiers,
-                    true,
-                );
-            }
-            continue;
-        }
+        publish_cached_catalog(&provider_id, stored, None);
+    }
+    Ok(())
+}
+
+/// Read a provider's cached catalog again for a chat model that is not in the published one, and
+/// return whether it is there now.
+///
+/// Every Vanora process refreshes catalogs for itself. A terminal can offer a model that the Core
+/// has not read about yet, because the Core started before the terminal saved its catalog.
+pub(crate) fn reload_cached_model(provider_id: &str, model_id: &str) -> bool {
+    if !has_shared_catalog(provider_id) {
+        return false;
+    }
+    let Ok(data_dir) = crate::runtime::resolve_agent_dir() else {
+        return false;
+    };
+    let mut report_warning = |warning: String| log::warn!("vanora: {warning}");
+    cached_catalog(&cache::path(&data_dir), provider_id, &mut report_warning)
+        .is_some_and(|stored| publish_cached_catalog(provider_id, stored, Some(model_id)))
+}
+
+/// Whether the cache holds one catalog of this provider for all accounts. The Vanora API keeps
+/// one for each account and reads them itself.
+fn has_shared_catalog(provider_id: &str) -> bool {
+    provider_id != crate::runtime::provider::VANORA_PROVIDER_ID
+        && provider_spec(provider_id).is_some()
+}
+
+/// Publish a cached catalog as its refresh would, and return whether that happened. With
+/// `required_model`, a catalog without that chat model leaves the published one alone.
+fn publish_cached_catalog(
+    provider_id: &str,
+    stored: crate::runtime::model_catalog::RemoteModelCatalogCache,
+    required_model: Option<&str>,
+) -> bool {
+    let is_radius = provider_id == "radius";
+    // The catalog of a local router or a gateway account replaces the bundled one.
+    let authoritative = provider_id == crate::runtime::provider::llama_cpp::ID
+        || (is_radius && stored.last_modified.is_none() && stored.etag.is_none());
+    let (models, images, classifiers) = if authoritative {
+        (stored.models, stored.images, stored.classifiers)
+    } else if is_radius {
+        return false;
+    } else {
+        let local_generated_at_ms = RemoteCatalogRefreshOptions::default().local_generated_at_ms;
         let catalog = stored.catalog_newer_than(local_generated_at_ms);
         let models = if provider_id == "openrouter" {
-            merge_provider_models(&provider_id, &catalog.models)
+            merge_provider_models(provider_id, &catalog.models)
         } else {
             catalog.models
         };
-        replace_dynamic_provider_models(&provider_id, models);
-        replace_dynamic_provider_image_models(&provider_id, catalog.images);
-        replace_dynamic_provider_classifier_models(&provider_id, catalog.classifiers);
+        (models, catalog.images, catalog.classifiers)
+    };
+    if required_model.is_some_and(|id| models.iter().all(|model| model.id != id)) {
+        return false;
     }
-    Ok(())
+    replace_account_catalog(provider_id, models, images, classifiers, authoritative);
+    true
 }
 
 pub(crate) async fn refresh_llama_catalog(
@@ -1660,6 +1683,50 @@ mod model_config_tests {
         assert!(found_image.is_none() && found_classifier.is_none());
         assert_eq!(available_images, images);
         assert_eq!(available_classifiers, classifiers);
+        Ok(())
+    }
+
+    // A terminal refreshes catalogs while the Core that it talks to keeps running. Published
+    // catalogs are process-wide, so this test needs a process and a user directory of its own.
+    #[tokio::test]
+    async fn a_model_saved_by_another_process_can_be_selected() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        if env::var_os("VANORA_TEST_SAVED_MODEL").is_none() {
+            let result = std::process::Command::new(env::current_exe()?)
+                .arg("a_model_saved_by_another_process_can_be_selected")
+                .env("VANORA_TEST_SAVED_MODEL", "1")
+                .env("VANORA_AGENT_DIR", directory.path())
+                .output()?;
+            assert!(result.status.success(), "{result:?}");
+            return Ok(());
+        }
+
+        let config = ModelConfig::load_default_shared()?;
+        let select = || {
+            crate::runtime::model_selection::configured_model_for_selection(
+                &config,
+                "openai",
+                "gpt-saved-later",
+                Some("test-key".to_owned()),
+                None,
+                true,
+            )
+        };
+        assert!(select().await.is_err());
+
+        let mut model = chat_models("openai")
+            .pop()
+            .context("bundled OpenAI models")?;
+        model.id = "gpt-saved-later".to_owned();
+        let saved = crate::runtime::model_catalog::RemoteModelCatalogCache {
+            models: vec![model],
+            last_modified: Some(RemoteCatalogRefreshOptions::default().local_generated_at_ms + 1),
+            ..Default::default()
+        };
+        let path = cache::path(&crate::runtime::resolve_agent_dir()?);
+        cache::put_catalog(&cache::open(&path)?, "openai", "", &saved)?;
+        let (_, selected, _) = select().await?;
+        assert_eq!(selected.id, "gpt-saved-later");
         Ok(())
     }
 

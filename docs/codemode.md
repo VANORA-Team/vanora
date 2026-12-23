@@ -118,9 +118,11 @@ rejects, `allow` executes).
 - **Worker pools:** CodeMode and Workflow each have a process-wide pool
   (default `2`, range `1–16`), configured via `codemode.workers` /
   `VANORA_CODEMODE_WORKERS` and `workflow.workers` / `VANORA_WORKFLOW_WORKERS`
-  (`settings.json` overrides env vars). Admission waits up to 60 seconds; on
-  timeout, the call fails without starting and reports
-  `failureStage: "worker_admission"`.
+  (`settings.json` overrides env vars). All sessions of a Core share the pools,
+  so only the user settings can change them. Core applies the limits when it
+  starts and when one of the apps saves the user settings. Restart Core after
+  removing a limit. Admission waits up to 60 seconds; on timeout, the call
+  fails without starting and reports `failureStage: "worker_admission"`.
 - **Timeouts:** no default deadline. A first-line directive
   `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}` sets a
   deadline up to `2,147,483,647` ms. Continuous synchronous JS without yielding

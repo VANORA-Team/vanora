@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::ServerCompaction;
 use super::callbacks::{StreamEventCallback, TextCallback};
+use super::http_client::await_streaming_response;
 use super::responses_common::{
     prepare_responses_messages, request_effort_baseline, request_service_tier, responses_reasoning,
 };
@@ -765,10 +766,7 @@ const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 
 enum OpenAiResponsesResponse {
     Reqwest(Response),
-    Injected {
-        response: ProviderHttpResponse,
-        deadline: Option<tokio::time::Instant>,
-    },
+    Injected(ProviderHttpResponse),
 }
 
 enum ResponsesRetryDelay {
@@ -783,7 +781,7 @@ impl OpenAiResponsesResponse {
     fn status(&self) -> u16 {
         match self {
             Self::Reqwest(response) => response.status().as_u16(),
-            Self::Injected { response, .. } => response.metadata.status,
+            Self::Injected(response) => response.metadata.status,
         }
     }
 
@@ -807,7 +805,7 @@ impl OpenAiResponsesResponse {
                     })
                     .collect(),
             },
-            Self::Injected { response, .. } => ProviderResponse {
+            Self::Injected(response) => ProviderResponse {
                 status: response.metadata.status,
                 status_text: response.metadata.status_text.clone(),
                 headers: response
@@ -827,7 +825,7 @@ impl OpenAiResponsesResponse {
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            Self::Injected { response, .. } => response
+            Self::Injected(response) => response
                 .metadata
                 .headers
                 .iter()
@@ -847,19 +845,8 @@ impl OpenAiResponsesResponse {
                     .await
                     .context("read OpenAI Responses stream")
                     .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-                Self::Injected { response, deadline } => {
-                    let next_chunk = response.body.next_chunk();
-                    let chunk = match deadline {
-                        Some(deadline) => tokio::time::timeout_at(*deadline, next_chunk)
-                            .await
-                            .context(
-                                "OpenAI Responses request timed out while reading the stream",
-                            )?,
-                        None => next_chunk.await,
-                    };
-                    chunk
-                        .transpose()
-                        .context("read injected OpenAI Responses stream")
+                Self::Injected(response) => {
+                    response.body.next_streamed_chunk("OpenAI Responses").await
                 }
             }
         };
@@ -930,7 +917,6 @@ async fn send_responses_request(
 
         let (attempt, retryable_send_error) =
             if let Some(transport) = options.http_transport.as_ref() {
-                let started_at = tokio::time::Instant::now();
                 let send = transport.send(ProviderHttpRequest {
                     method: ProviderHttpMethod::Post,
                     url: url.to_owned(),
@@ -952,20 +938,14 @@ async fn send_responses_request(
                         Err(_) => Err(anyhow::anyhow!("OpenAI Responses request timed out")),
                     },
                 };
-                (
-                    send_result.map(|response| OpenAiResponsesResponse::Injected {
-                        response,
-                        deadline: started_at.checked_add(timeout),
-                    }),
-                    true,
-                )
+                (send_result.map(OpenAiResponsesResponse::Injected), true)
             } else {
                 let send = client
                     .post(url)
                     .headers(request_headers.clone())
                     .body(body.to_vec())
-                    .timeout(timeout)
                     .send();
+                let send = await_streaming_response(send, Some(timeout), "OpenAI Responses");
                 let send_result = match options.signal.as_ref() {
                     Some(signal) => tokio::select! {
                         biased;
@@ -974,16 +954,10 @@ async fn send_responses_request(
                     },
                     None => send.await,
                 };
-                let retryable = match send_result.as_ref() {
-                    Err(error) => !error.is_builder(),
-                    Ok(_) => false,
-                };
-                (
-                    send_result
-                        .context("send OpenAI Responses request")
-                        .map(OpenAiResponsesResponse::Reqwest),
-                    retryable,
-                )
+                match send_result {
+                    Ok(response) => (Ok(OpenAiResponsesResponse::Reqwest(response)), false),
+                    Err((error, retryable)) => (Err(error), retryable),
+                }
             };
 
         match attempt {

@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::callbacks::{StreamEventCallback, TextCallback};
+use super::http_client::await_streaming_response;
 use super::retry;
 use super::sse::{self, SseFramer, SseFraming};
 
@@ -201,6 +202,19 @@ fn set_anthropic_thread_state(session_id: &str, state: AnthropicThreadState) {
     states.insert(session_id.to_owned(), state);
     if states.len() > MAX_THREAD_STATE_ENTRIES {
         states.shift_remove_index(0);
+    }
+}
+
+/// The versioned root of the Anthropic API below a configured base URL.
+///
+/// Anthropic's SDKs and the model catalog name the base without a version. The Vanora gateway
+/// and custom providers can name one that already ends in `/v1`, as OpenAI's SDKs expect it.
+pub(super) fn versioned_api_root(base_url: &str) -> String {
+    let base_url = base_url.trim_end_matches('/');
+    if base_url.ends_with("/v1") {
+        base_url.to_owned()
+    } else {
+        format!("{base_url}/v1")
     }
 }
 
@@ -748,7 +762,6 @@ async fn send_anthropic_body(
         let wire_headers = anthropic_wire_headers(&attempt_headers)?;
 
         let attempt = if let Some(transport) = options.http_transport.as_ref() {
-            let deadline = tokio::time::Instant::now() + timeout;
             let send = transport.send(ProviderHttpRequest {
                 method: ProviderHttpMethod::Post,
                 url: endpoint.to_owned(),
@@ -760,12 +773,12 @@ async fn send_anthropic_body(
                 Some(signal) => tokio::select! {
                     biased;
                     _ = signal.cancelled() => bail!("Anthropic request was aborted"),
-                    result = tokio::time::timeout_at(deadline, send) => result,
+                    result = tokio::time::timeout(timeout, send) => result,
                 },
-                None => tokio::time::timeout_at(deadline, send).await,
+                None => tokio::time::timeout(timeout, send).await,
             };
             match result {
-                Ok(Ok(response)) => Ok(AnthropicResponse::Injected { response, deadline }),
+                Ok(Ok(response)) => Ok(AnthropicResponse::Injected(response)),
                 Ok(Err(error)) => Err((error, true)),
                 Err(_) => Err((anyhow::anyhow!("Anthropic request timed out"), true)),
             }
@@ -774,8 +787,8 @@ async fn send_anthropic_body(
                 .post(endpoint)
                 .headers(attempt_headers)
                 .body(body.clone())
-                .timeout(timeout)
                 .send();
+            let send = await_streaming_response(send, Some(timeout), "Anthropic");
             let result = match options.signal.as_ref() {
                 Some(signal) => tokio::select! {
                     biased;
@@ -784,16 +797,7 @@ async fn send_anthropic_body(
                 },
                 None => send.await,
             };
-            match result {
-                Ok(response) => Ok(AnthropicResponse::Reqwest(response)),
-                Err(error) => {
-                    let retryable = !error.is_builder();
-                    Err((
-                        anyhow::Error::new(error).context("send Anthropic request"),
-                        retryable,
-                    ))
-                }
-            }
+            result.map(AnthropicResponse::Reqwest)
         };
 
         match attempt {
@@ -1180,7 +1184,10 @@ impl AnthropicProvider {
 
         let endpoint = format!(
             "{}/messages",
-            super::resolve_cloudflare_placeholders(&self.base_url, options.env.as_ref())
+            versioned_api_root(&super::resolve_cloudflare_placeholders(
+                &self.base_url,
+                options.env.as_ref()
+            ))
         );
         let thread_session_id = (cache_control.is_some()
             && anthropic_supports_message_threads(&self.base_url, self.compat.as_ref()))
@@ -3213,17 +3220,14 @@ fn has_explicit_authorization_header(
 
 enum AnthropicResponse {
     Reqwest(Response),
-    Injected {
-        response: ProviderHttpResponse,
-        deadline: tokio::time::Instant,
-    },
+    Injected(ProviderHttpResponse),
 }
 
 impl AnthropicResponse {
     fn status(&self) -> u16 {
         match self {
             Self::Reqwest(response) => response.status().as_u16(),
-            Self::Injected { response, .. } => response.metadata.status,
+            Self::Injected(response) => response.metadata.status,
         }
     }
 
@@ -3243,7 +3247,7 @@ impl AnthropicResponse {
                     })
                     .collect(),
             },
-            Self::Injected { response, .. } => ProviderResponse {
+            Self::Injected(response) => ProviderResponse {
                 status: response.metadata.status,
                 status_text: response.metadata.status_text.clone(),
                 headers: response
@@ -3263,7 +3267,7 @@ impl AnthropicResponse {
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            Self::Injected { response, .. } => response
+            Self::Injected(response) => response
                 .metadata
                 .headers
                 .iter()
@@ -3291,12 +3295,7 @@ impl AnthropicResponse {
                     .await
                     .context("read Anthropic stream")
                     .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-                Self::Injected { response, deadline } => {
-                    match tokio::time::timeout_at(*deadline, response.body.next_chunk()).await {
-                        Ok(chunk) => chunk.transpose().context("read injected Anthropic stream"),
-                        Err(_) => bail!("Anthropic request timed out"),
-                    }
-                }
+                Self::Injected(response) => response.body.next_streamed_chunk("Anthropic").await,
             }
         };
         match signal {
@@ -4368,34 +4367,8 @@ mod tests {
         assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
     }
 
-    #[tokio::test]
-    async fn injected_stream_honors_timeout_and_skips_orphaned_tool_results() {
-        struct HangingBodyTransport;
-
-        impl ProviderTransport for HangingBodyTransport {
-            fn send<'a>(
-                &'a self,
-                _request: ProviderHttpRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
-            {
-                Box::pin(async {
-                    let (sender, body) = ProviderResponseBody::channel(1);
-                    tokio::spawn(async move {
-                        std::future::pending::<()>().await;
-                        drop(sender);
-                    });
-                    Ok(ProviderHttpResponse {
-                        metadata: ProviderResponse {
-                            status: 200,
-                            status_text: Some("OK".to_owned()),
-                            headers: BTreeMap::new(),
-                        },
-                        body,
-                    })
-                })
-            }
-        }
-
+    #[test]
+    fn orphaned_tool_results_are_skipped() {
         let messages = vec![
             Message::User("hi".to_owned()),
             Message::Assistant {
@@ -4428,35 +4401,5 @@ mod tests {
             None,
         );
         assert_eq!(encoded.len(), 1, "orphaned tool result must be skipped");
-
-        let completion = tokio::time::timeout(
-            Duration::from_secs(2),
-            provider().complete_with_stream_events(
-                &[Message::User("hi".to_owned())],
-                "",
-                &[],
-                &ProviderRequestOptions {
-                    http_transport: Some(Arc::new(HangingBodyTransport)),
-                    timeout_ms: Some(40),
-                    ..Default::default()
-                },
-                &mut |_| Ok(()),
-                &mut |_| Ok(()),
-            ),
-        )
-        .await
-        .expect("injected body read must time out promptly");
-        match completion {
-            Ok(done) => {
-                assert_eq!(done.stop_reason.as_deref(), Some("error"));
-                assert!(
-                    done.error_message
-                        .as_deref()
-                        .is_some_and(|m| m.contains("timed out")),
-                    "{done:?}"
-                );
-            }
-            Err(err) => assert!(format!("{err:#}").contains("timed out"), "{err:#}"),
-        }
     }
 }

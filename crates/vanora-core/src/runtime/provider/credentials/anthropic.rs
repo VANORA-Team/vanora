@@ -26,7 +26,7 @@ use super::endpoints::{anthropic_client_id, anthropic_token_url};
 
 const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const FEDERATION_TOKEN_ENDPOINT: &str = "/v1/oauth/token";
+const FEDERATION_TOKEN_ENDPOINT: &str = "/oauth/token";
 const FEDERATION_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const OAUTH_API_BETA: &str = "oauth-2025-04-20";
 const FEDERATION_BETA: &str = "oidc-federation-2026-04-01";
@@ -578,7 +578,7 @@ fn federation_token_endpoint(base_url: &str) -> Result<String> {
     }
     Ok(format!(
         "{}{}",
-        base_url.trim_end_matches('/'),
+        crate::runtime::provider::anthropic::versioned_api_root(base_url),
         FEDERATION_TOKEN_ENDPOINT
     ))
 }
@@ -780,7 +780,7 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
         format!("Anthropic token refresh returned invalid JSON. url={token_url}")
     })?;
     let access = require_string(&payload, "access_token")?;
-    let refresh = require_string(&payload, "refresh_token")?;
+    let refresh = super::rotated_refresh_token(&payload)?;
     let expires_in = payload
         .get("expires_in")
         .and_then(Value::as_f64)

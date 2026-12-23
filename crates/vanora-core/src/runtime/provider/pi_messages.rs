@@ -13,6 +13,7 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use super::callbacks::{StreamEventCallback, TextCallback};
+use super::http_client::await_streaming_response;
 use super::sse::{SseFramer, SseFraming};
 use crate::runtime::{
     AssistantStreamEvent, CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext,
@@ -157,6 +158,7 @@ impl PiMessagesProvider {
             api_key,
         )?;
         let body = serde_json::to_vec(&request_body).context("encode Pi Messages request")?;
+        let timeout = request_options.timeout_ms.map(Duration::from_millis);
         let mut response = if let Some(transport) = request_options.http_transport.as_ref() {
             let mut wire_headers = BTreeMap::new();
             for (name, value) in &headers {
@@ -168,11 +170,6 @@ impl PiMessagesProvider {
                         .to_owned(),
                 );
             }
-            let started_at = tokio::time::Instant::now();
-            let deadline = request_options
-                .timeout_ms
-                .map(Duration::from_millis)
-                .and_then(|timeout| started_at.checked_add(timeout));
             let send = transport.send(ProviderHttpRequest {
                 method: ProviderHttpMethod::Post,
                 url: endpoint.clone(),
@@ -181,8 +178,8 @@ impl PiMessagesProvider {
                 timeout_ms: request_options.timeout_ms,
             });
             let send = async {
-                if let Some(deadline) = deadline {
-                    tokio::time::timeout_at(deadline, send)
+                if let Some(timeout) = timeout {
+                    tokio::time::timeout(timeout, send)
                         .await
                         .context("Pi Messages request timed out")?
                 } else {
@@ -198,23 +195,20 @@ impl PiMessagesProvider {
             } else {
                 send.await?
             };
-            PiMessagesResponse::Injected { response, deadline }
+            PiMessagesResponse::Injected(response)
         } else {
-            let mut request = self.client.post(&endpoint).headers(headers).body(body);
-            if let Some(timeout_ms) = request_options.timeout_ms {
-                request = request.timeout(Duration::from_millis(timeout_ms));
-            }
-            let send = request.send();
+            let request = self.client.post(&endpoint).headers(headers).body(body);
+            let send = await_streaming_response(request.send(), timeout, "Pi Messages");
             let response = if let Some(signal) = request_options.signal.as_ref() {
                 tokio::select! {
                     biased;
-                    response = send => response.context("send Pi Messages request")?,
+                    response = send => response,
                     _ = signal.cancelled() => bail!("Pi Messages request was cancelled"),
                 }
             } else {
-                send.await.context("send Pi Messages request")?
+                send.await
             };
-            PiMessagesResponse::Reqwest(response)
+            PiMessagesResponse::Reqwest(response.map_err(|(error, _)| error)?)
         };
         let response_metadata = response.metadata();
         if let Some(hook) = request_options.on_response.as_ref() {
@@ -704,16 +698,13 @@ fn finish_partial_tool_calls(
 
 enum PiMessagesResponse {
     Reqwest(Response),
-    Injected {
-        response: ProviderHttpResponse,
-        deadline: Option<tokio::time::Instant>,
-    },
+    Injected(ProviderHttpResponse),
 }
 
 impl PiMessagesResponse {
     fn metadata(&self) -> ProviderResponse {
         match self {
-            Self::Injected { response, .. } => response.metadata.clone(),
+            Self::Injected(response) => response.metadata.clone(),
             Self::Reqwest(response) => {
                 let mut headers: BTreeMap<String, String> = BTreeMap::new();
                 for (name, value) in response.headers() {
@@ -748,17 +739,7 @@ impl PiMessagesResponse {
                     .await
                     .context("read Pi Messages stream")
                     .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-                Self::Injected { response, deadline } => {
-                    let next = response.body.next_chunk();
-                    let chunk = if let Some(deadline) = deadline {
-                        tokio::time::timeout_at(*deadline, next)
-                            .await
-                            .context("Pi Messages request timed out")?
-                    } else {
-                        next.await
-                    };
-                    chunk.transpose().context("read Pi Messages stream")
-                }
+                Self::Injected(response) => response.body.next_streamed_chunk("Pi Messages").await,
             }
         };
         if let Some(signal) = signal {

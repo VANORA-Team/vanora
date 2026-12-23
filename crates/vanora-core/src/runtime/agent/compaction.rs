@@ -10,7 +10,9 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
 use crate::runtime::{
-    CancellationToken, CompactionActivityGuard, CompactionReason, ProviderRequestOptions,
+    CancellationToken, CompactionActivityGuard, CompactionReason,
+    DEFAULT_COMPACTION_KEEP_RECENT_TOKENS, DEFAULT_COMPACTION_RESERVE_TOKENS,
+    ProviderRequestOptions,
     model::{
         COMPACTION_CHECKPOINT_STOP_REASON, Message, PiAssistantContent, PiInputContent,
         PiTextContent, ResponsesCompactionOutput, SERVER_COMPACTION_STOP_REASON,
@@ -20,14 +22,13 @@ use crate::runtime::{
     plugins::{PluginActions, PluginEventName, PluginManager},
     provider::{
         ProviderClient,
-        estimate::{self, context_safety_margin},
+        estimate::{self, ESTIMATED_IMAGE_CHARS, context_safety_margin},
     },
 };
 use serde::{Deserialize, Serialize};
 
 use super::append_message;
 
-const IMAGE_TOKEN_ESTIMATE: u64 = 1_200;
 /// Pi serializes at most the first 2000 characters of each tool result.
 const SUMMARY_TOOL_RESULT_MAX_CHARS: usize = 2_000;
 
@@ -266,6 +267,37 @@ where
     }
 }
 
+/// Fit the reserve and the kept tail into a small context window.
+///
+/// Pi's defaults assume a large window. In a small one they add up to more than the window, so
+/// every turn would reach the trigger and find nothing to summarize. A default takes at most a
+/// quarter of the window. Other values were configured and stay as they are, unless they leave
+/// nothing to summarize either.
+fn settings_for_window(
+    settings: super::CompactionSettings,
+    context_window: u64,
+) -> super::CompactionSettings {
+    let limit = context_window / 4;
+    let super::CompactionSettings {
+        mut reserve_tokens,
+        mut keep_recent_tokens,
+    } = settings;
+    if reserve_tokens == DEFAULT_COMPACTION_RESERVE_TOKENS {
+        reserve_tokens = reserve_tokens.min(limit);
+    }
+    if keep_recent_tokens == DEFAULT_COMPACTION_KEEP_RECENT_TOKENS {
+        keep_recent_tokens = keep_recent_tokens.min(limit);
+    }
+    if reserve_tokens.saturating_add(keep_recent_tokens) >= context_window {
+        reserve_tokens = reserve_tokens.min(limit);
+        keep_recent_tokens = keep_recent_tokens.min(limit);
+    }
+    super::CompactionSettings {
+        reserve_tokens,
+        keep_recent_tokens,
+    }
+}
+
 /// The largest token count below the trigger. A percentage triggers as soon
 /// as the model reaches it, while the reserve rule uses Pi's strict comparison.
 ///
@@ -281,7 +313,8 @@ fn compaction_threshold(
 ) -> u64 {
     let Some(percent @ 1..=100) = trigger_percent else {
         let safety_margin = context_safety_margin(context_window);
-        return context_window.saturating_sub(settings.reserve_tokens.max(safety_margin));
+        let reserve_tokens = settings_for_window(settings, context_window).reserve_tokens;
+        return context_window.saturating_sub(reserve_tokens.max(safety_margin));
     };
     (u128::from(context_window) * u128::from(percent))
         .div_ceil(100)
@@ -374,6 +407,7 @@ where
         custom_instructions.filter(|instructions| !instructions.trim().is_empty());
     let identity = provider.history_identity();
     let context_window = provider.context_window();
+    let keep_recent_tokens = settings_for_window(settings, context_window).keep_recent_tokens;
     let force = threshold.is_none();
     if context_window == 0 {
         if force {
@@ -459,7 +493,7 @@ where
             // locally selected prefix would put that old input back on the wire.
             context.len()
         } else {
-            compaction_cut(&context, settings.keep_recent_tokens, 0, false).first_kept
+            compaction_cut(&context, keep_recent_tokens, 0, false).first_kept
         };
         let mut retained_messages = if cut == 0 || cut == context.len() {
             0
@@ -545,7 +579,7 @@ where
         });
     let mut cut = compaction_cut(
         &local_context,
-        settings.keep_recent_tokens,
+        keep_recent_tokens,
         context_start,
         has_omitted_attempt_suffix,
     );
@@ -1682,8 +1716,9 @@ fn combine_summary_usage(
 pub(super) fn estimate_message_tokens(message: &Message) -> u64 {
     let chars = match message {
         Message::User(text) | Message::UserAt { text, .. } => text.chars().count() as u64,
-        Message::UserWithImages { text, images, .. } => (text.chars().count() as u64)
-            .saturating_add((images.len() as u64).saturating_mul(IMAGE_TOKEN_ESTIMATE)),
+        Message::UserWithImages { text, images, .. } => {
+            (text.chars().count() as u64).saturating_add(image_chars(images.len()))
+        }
         Message::Developer { text, .. } => text.chars().count() as u64,
         Message::Notification { text, .. } => {
             message.text_for_provider(text).chars().count() as u64
@@ -1699,9 +1734,25 @@ pub(super) fn estimate_message_tokens(message: &Message) -> u64 {
                         serde_json::to_string(&call.input).map_or(0, |value| value.len() as u64),
                     )
             }),
-        Message::ToolResult { content, .. } => content.chars().count() as u64,
+        Message::ToolResult {
+            content, replay, ..
+        } => {
+            // The images of a result are only in its replay record.
+            let images = replay.as_ref().map_or(0, |result| {
+                result
+                    .content
+                    .iter()
+                    .filter(|part| matches!(part, PiInputContent::Image(_)))
+                    .count()
+            });
+            (content.chars().count() as u64).saturating_add(image_chars(images))
+        }
     };
     chars.saturating_add(3) / 4
+}
+
+fn image_chars(images: usize) -> u64 {
+    (images as u64).saturating_mul(ESTIMATED_IMAGE_CHARS)
 }
 
 /// Keep the beginning of long tool output and note how much was omitted,

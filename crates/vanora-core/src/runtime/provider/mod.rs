@@ -2525,6 +2525,100 @@ mod tests {
         }
     }
 
+    /// Never answers, or answers at once and then streams for longer than the request timeout.
+    struct SlowTransport {
+        answers: bool,
+        delivered: Arc<AtomicBool>,
+    }
+
+    impl ProviderTransport for SlowTransport {
+        fn send<'a>(
+            &'a self,
+            _request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            Box::pin(async move {
+                if !self.answers {
+                    std::future::pending::<()>().await;
+                }
+                let (sender, body) = ProviderResponseBody::channel(1);
+                let delivered = self.delivered.clone();
+                tokio::spawn(async move {
+                    for _ in 0..3 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if sender
+                            .send(Ok(b": still working\n\n".to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    delivered.store(true, Ordering::Relaxed);
+                });
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: BTreeMap::new(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    // A long answer streams for longer than the request timeout. Cutting it off discards what
+    // arrived, and the retry starts from the beginning and is cut off again.
+    #[tokio::test(start_paused = true)]
+    async fn the_request_timeout_ends_when_the_answer_starts() {
+        for api in all_chat_apis() {
+            // Bedrock requests go through the AWS SDK instead of the injected transport.
+            if api == ChatApi::BedrockConverseStream {
+                continue;
+            }
+            for answers in [false, true] {
+                let (client, _) = configured_client(api);
+                let delivered = Arc::new(AtomicBool::new(false));
+                let options = ProviderRequestOptions {
+                    api_key: (api == ChatApi::OpenAiCodexResponses)
+                        .then(|| SecretString::from(codex_jwt("acct-1", "timeout"))),
+                    http_transport: Some(Arc::new(SlowTransport {
+                        answers,
+                        delivered: delivered.clone(),
+                    })),
+                    transport: Some(PreferredTransport::Sse),
+                    timeout_ms: Some(500),
+                    max_retries: Some(0),
+                    ..Default::default()
+                };
+                let mut on_text = |_: &str| Ok(());
+                let result = client
+                    .complete(
+                        &[Message::User("go".into())],
+                        "",
+                        &[],
+                        &options,
+                        &mut on_text,
+                    )
+                    .await;
+                let failure = match result {
+                    Ok(completion) => completion.error_message.unwrap_or_default(),
+                    Err(error) => format!("{error:#}"),
+                };
+                assert_eq!(
+                    delivered.load(Ordering::Relaxed),
+                    answers,
+                    "{api:?} cut off an answer that was still arriving: {failure}"
+                );
+                assert_eq!(
+                    failure.contains("timed out"),
+                    !answers,
+                    "{api:?}: {failure}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_request_without_continuation_keeps_the_conversation_options() {
         let conversation = ProviderRequestOptions {
@@ -3461,6 +3555,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // The catalog names Anthropic endpoints without a version, like Anthropic's own SDKs. The
+    // Vanora gateway and custom providers can name a base that already ends in it.
+    #[tokio::test]
+    async fn anthropic_requests_go_to_the_versioned_endpoint() {
+        for (base_url, endpoint) in [
+            (
+                "https://api.anthropic.com",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "https://example.test/anthropic/",
+                "https://example.test/anthropic/v1/messages",
+            ),
+            (
+                "https://example.test/gateway/v1/",
+                "https://example.test/gateway/v1/messages",
+            ),
+        ] {
+            let (client, transport) =
+                configured_client_at(ChatApi::AnthropicMessages, base_url, json!({}));
+            capture_client_history(
+                &client,
+                transport.clone(),
+                &[],
+                ProviderRequestOptions::default(),
+                &[Message::User("go".into())],
+            )
+            .await;
+            assert_eq!(transport.requests.lock().unwrap()[0].url, endpoint);
         }
     }
 

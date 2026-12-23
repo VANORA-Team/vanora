@@ -68,7 +68,7 @@ pub(super) async fn request_refresh(
         serde_json::from_str(&body).context("parse Pi Radius OAuth refresh response JSON")?;
 
     let access = require_string(&payload, "access_token")?;
-    let refresh = require_string(&payload, "refresh_token")?;
+    let refresh = super::rotated_refresh_token(&payload)?;
     let expires_in = payload
         .get("expires_in")
         .and_then(Value::as_f64)

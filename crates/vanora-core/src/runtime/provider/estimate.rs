@@ -9,7 +9,7 @@ use crate::runtime::{
 };
 
 /// Pi's `ESTIMATED_IMAGE_CHARS`: the placeholder size of one image block.
-const ESTIMATED_IMAGE_CHARS: u64 = 4_800;
+pub(crate) const ESTIMATED_IMAGE_CHARS: u64 = 4_800;
 
 /// Pi uses `String.length`, which counts UTF-16 code units rather than chars.
 fn ecmascript_string_length(text: &str) -> u64 {
@@ -262,23 +262,18 @@ pub(crate) fn estimate_context_tokens(
     system: &str,
     tools: &[ToolSpec],
 ) -> u64 {
-    let prefix_tokens = estimate_text_tokens(system).saturating_add(estimate_tools_tokens(tools));
-    if let Some((index, tokens)) = last_assistant_usage(messages) {
-        // Pi counts the current system instruction and tool loadout after the
-        // last assistant usage. In Pi they are transcript messages; this API
-        // receives them separately, so add them to the same trailing estimate.
-        return messages
-            .iter()
-            .skip(index + 1)
-            .fold(tokens.saturating_add(prefix_tokens), |total, message| {
-                total.saturating_add(estimate_message_tokens(message))
-            });
-    }
-
-    let message_tokens = messages.iter().fold(0_u64, |total, message| {
-        total.saturating_add(estimate_message_tokens(message))
-    });
-    prefix_tokens.saturating_add(message_tokens)
+    // Reported usage already contains the system prompt and the tools of its request.
+    let (counted, tokens) = last_assistant_usage(messages).map_or_else(
+        || {
+            let prefix = estimate_text_tokens(system).saturating_add(estimate_tools_tokens(tools));
+            (0, prefix)
+        },
+        |(index, tokens)| (index + 1, tokens),
+    );
+    messages[counted..]
+        .iter()
+        .map(estimate_message_tokens)
+        .fold(tokens, u64::saturating_add)
 }
 
 /// Pi's `CONTEXT_SAFETY_TOKENS`, the fixed room kept free below the context window.
@@ -357,6 +352,40 @@ pub(crate) fn resolve_base_max_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // An estimate that counts the prompt twice shortens the answers of long conversations.
+    #[test]
+    fn reported_usage_already_contains_the_prompt_and_tools() {
+        let system = "s".repeat(70_000);
+        let tools = [ToolSpec {
+            name: "read".to_owned(),
+            description: "d".repeat(35_000),
+            input_schema: serde_json::json!({"type": "object"}),
+            constrained_sampling: None,
+            execution_mode: None,
+        }];
+        let question = Message::User("question".to_owned());
+        let answer = Message::Assistant {
+            text: "answer".to_owned(),
+            tool_calls: Vec::new(),
+            usage: Some(ProviderUsage {
+                total_tokens: 31_000,
+                ..Default::default()
+            }),
+            stop_reason: Some("stop".to_owned()),
+            response_id: None,
+            replay: None,
+        };
+        let follow_up = Message::User("f".repeat(3_500));
+        let first_request = [question.clone()];
+        let next_request = [question, answer, follow_up.clone()];
+
+        assert!(estimate_context_tokens(&first_request, &system, &tools) > 30_000);
+        assert_eq!(
+            estimate_context_tokens(&next_request, &system, &tools),
+            31_000 + estimate_message_tokens(&follow_up)
+        );
+    }
 
     #[test]
     fn clamp_max_tokens_reserves_the_context_safety_margin() {

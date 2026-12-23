@@ -7,7 +7,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -18,6 +18,7 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use super::callbacks::{StreamEventCallback, TextCallback};
+use super::http_client::await_streaming_response;
 use super::responses_common::{
     PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
     is_client_tool_call, merge_partial_tool_call, prepare_responses_messages, response_tool_call,
@@ -780,17 +781,14 @@ impl AzureOpenAiResponsesProvider {
 
 enum AzureResponsesResponse {
     Reqwest(Response),
-    Injected {
-        response: ProviderHttpResponse,
-        deadline: Option<Instant>,
-    },
+    Injected(ProviderHttpResponse),
 }
 
 impl AzureResponsesResponse {
     fn status(&self) -> u16 {
         match self {
             Self::Reqwest(response) => response.status().as_u16(),
-            Self::Injected { response, .. } => response.metadata.status,
+            Self::Injected(response) => response.metadata.status,
         }
     }
 
@@ -810,7 +808,7 @@ impl AzureResponsesResponse {
                     })
                     .collect(),
             },
-            Self::Injected { response, .. } => response.metadata.clone(),
+            Self::Injected(response) => response.metadata.clone(),
         }
     }
 
@@ -821,7 +819,7 @@ impl AzureResponsesResponse {
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            Self::Injected { response, .. } => response
+            Self::Injected(response) => response
                 .metadata
                 .headers
                 .iter()
@@ -852,18 +850,11 @@ impl AzureResponsesResponse {
                     .await
                     .context("read Azure OpenAI Responses stream")
                     .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-                Self::Injected { response, deadline } => {
-                    let next = response.body.next_chunk();
-                    let chunk = if let Some(deadline) = deadline {
-                        tokio::time::timeout_at((*deadline).into(), next)
-                            .await
-                            .context("Azure OpenAI Responses stream timed out")?
-                    } else {
-                        next.await
-                    };
-                    chunk
-                        .transpose()
-                        .context("read injected Azure OpenAI Responses stream")
+                Self::Injected(response) => {
+                    response
+                        .body
+                        .next_streamed_chunk("Azure OpenAI Responses")
+                        .await
                 }
             }
         };
@@ -915,9 +906,9 @@ async fn send_azure_responses_request(
             bail!("Request aborted");
         }
 
-        let mut request_builder = client.post(endpoint.clone()).body(body.to_vec());
-        request_builder = request_builder.timeout(timeout);
-        let mut request = request_builder
+        let mut request = client
+            .post(endpoint.clone())
+            .body(body.to_vec())
             .build()
             .context("build Azure OpenAI Responses request")?;
         apply_azure_request_headers(
@@ -925,7 +916,6 @@ async fn send_azure_responses_request(
             defaults.clone(),
             options.headers.as_ref(),
         )?;
-        let started_at = Instant::now();
         let (attempt, retryable_send_error) = if let Some(transport) =
             options.http_transport.as_ref()
         {
@@ -960,19 +950,17 @@ async fn send_azure_responses_request(
                 },
                 None => send.await,
             };
-            (
-                send_result.map(|response| AzureResponsesResponse::Injected {
-                    response,
-                    deadline: started_at.checked_add(timeout),
-                }),
-                true,
-            )
+            (send_result.map(AzureResponsesResponse::Injected), true)
         } else {
             // Model headers used to be the client's default headers, which
             // reqwest adds at send time only for names the request lacks, and
             // never on the injected transport path above.
             super::http_client::apply_default_headers(request.headers_mut(), model_headers);
-            let send = client.execute(request);
+            let send = await_streaming_response(
+                client.execute(request),
+                Some(timeout),
+                "Azure OpenAI Responses",
+            );
             let send_result = match options.signal.as_ref() {
                 Some(signal) => tokio::select! {
                     biased;
@@ -981,13 +969,10 @@ async fn send_azure_responses_request(
                 },
                 None => send.await,
             };
-            let retryable = send_result.as_ref().is_err_and(|error| !error.is_builder());
-            (
-                send_result
-                    .context("send Azure OpenAI Responses request")
-                    .map(AzureResponsesResponse::Reqwest),
-                retryable,
-            )
+            match send_result {
+                Ok(response) => (Ok(AzureResponsesResponse::Reqwest(response)), false),
+                Err((error, retryable)) => (Err(error), retryable),
+            }
         };
 
         match attempt {
@@ -1834,20 +1819,17 @@ mod retry_delay_tests {
 
     fn injected(headers: &[(&str, &str)]) -> AzureResponsesResponse {
         let (_, body) = ProviderResponseBody::channel(1);
-        AzureResponsesResponse::Injected {
-            response: ProviderHttpResponse {
-                metadata: ProviderResponse {
-                    status: 429,
-                    status_text: Some("Too Many Requests".to_owned()),
-                    headers: headers
-                        .iter()
-                        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                        .collect(),
-                },
-                body,
+        AzureResponsesResponse::Injected(ProviderHttpResponse {
+            metadata: ProviderResponse {
+                status: 429,
+                status_text: Some("Too Many Requests".to_owned()),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
             },
-            deadline: None,
-        }
+            body,
+        })
     }
 
     #[test]

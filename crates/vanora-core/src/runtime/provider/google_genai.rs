@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -239,6 +239,7 @@ impl GoogleGenAiProvider {
                     .and_then(Value::as_array)
                     .and_then(|candidates| candidates.first())
                 else {
+                    check_google_prompt_block(&payload)?;
                     continue;
                 };
 
@@ -694,6 +695,19 @@ pub(super) fn check_google_stream_error(payload: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Fail a response whose prompt Google blocked. It has no candidate, only the reason. The error
+/// names that reason and nothing the agent takes for a failure worth retrying, because the same
+/// prompt is blocked again.
+pub(super) fn check_google_prompt_block(payload: &Value) -> Result<()> {
+    let reason = payload
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str);
+    if let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
+        bail!("Google blocked the prompt: {reason}");
+    }
+    Ok(())
+}
+
 fn google_js_string(value: &Value) -> String {
     match value {
         Value::Null => "null".to_owned(),
@@ -910,7 +924,6 @@ pub(super) async fn send_google_request(
                     .map(|value| (name.as_str().to_owned(), value.to_owned()))
             })
             .collect::<BTreeMap<_, _>>();
-        let started_at = Instant::now();
         let sent = if let Some(transport) = options.http_transport.as_ref() {
             let request = ProviderHttpRequest {
                 method: ProviderHttpMethod::Post,
@@ -923,20 +936,13 @@ pub(super) async fn send_google_request(
             let response = await_google_send(send, options, provider_label).await;
             response.map(|response| GoogleResponse::Injected {
                 response,
-                deadline: options
-                    .timeout_ms
-                    .map(Duration::from_millis)
-                    .and_then(|timeout| started_at.checked_add(timeout)),
                 provider_label: provider_label.to_owned(),
             })
         } else {
-            let mut request = client
+            let request = client
                 .post(endpoint.clone())
                 .headers(headers)
                 .body(body.clone());
-            if let Some(timeout_ms) = options.timeout_ms {
-                request = request.timeout(Duration::from_millis(timeout_ms));
-            }
             let send = async move { request.send().await.map_err(anyhow::Error::from) };
             await_google_send(send, options, provider_label)
                 .await
@@ -969,6 +975,8 @@ pub(super) async fn send_google_request(
     }
 }
 
+/// Wait for the response headers. The configured timeout ends with them, because the answer that
+/// follows can stream for longer; the HTTP idle timeout covers a stream that stalls.
 async fn await_google_send<F, T>(
     send: F,
     options: &ProviderRequestOptions,
@@ -1005,7 +1013,6 @@ pub(super) enum GoogleResponse {
     Reqwest(Response),
     Injected {
         response: ProviderHttpResponse,
-        deadline: Option<Instant>,
         provider_label: String,
     },
 }
@@ -1039,21 +1046,8 @@ impl GoogleResponse {
                 .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
             Self::Injected {
                 response,
-                deadline,
                 provider_label,
-            } => {
-                let next = response.body.next_chunk();
-                let chunk = if let Some(deadline) = *deadline {
-                    tokio::time::timeout_at(deadline.into(), next)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("{provider_label} response body timed out"))?
-                } else {
-                    next.await
-                };
-                chunk
-                    .transpose()
-                    .with_context(|| format!("read {provider_label} streaming response"))
-            }
+            } => response.body.next_streamed_chunk(provider_label).await,
         }
     }
 

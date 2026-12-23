@@ -320,12 +320,7 @@ impl MistralProvider {
                 timeout_ms: Some(timeout_ms),
             });
             let response = await_mistral_headers(send, options, timeout_ms).await?;
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            MistralResponse::Injected {
-                response,
-                deadline,
-                timeout_ms,
-            }
+            MistralResponse::Injected(response)
         } else {
             let send = self
                 .client
@@ -596,17 +591,13 @@ impl MistralProvider {
 /// `data:` fields, and stops consuming the response once it sees `[DONE]`.
 enum MistralResponse {
     Reqwest(Response),
-    Injected {
-        response: ProviderHttpResponse,
-        deadline: tokio::time::Instant,
-        timeout_ms: u64,
-    },
+    Injected(ProviderHttpResponse),
 }
 
 impl MistralResponse {
     fn metadata(&self) -> ProviderResponse {
         match self {
-            Self::Injected { response, .. } => response.metadata.clone(),
+            Self::Injected(response) => response.metadata.clone(),
             Self::Reqwest(response) => ProviderResponse {
                 status: response.status().as_u16(),
                 status_text: response.status().canonical_reason().map(str::to_owned),
@@ -627,14 +618,7 @@ impl MistralResponse {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
         match self {
             Self::Reqwest(response) => Ok(response.chunk().await?.map(|chunk| chunk.to_vec())),
-            Self::Injected {
-                response,
-                deadline,
-                timeout_ms,
-            } => match tokio::time::timeout_at(*deadline, response.body.next_chunk()).await {
-                Ok(chunk) => chunk.transpose().map_err(anyhow::Error::new),
-                Err(_) => bail!("Mistral request timed out after {timeout_ms}ms"),
-            },
+            Self::Injected(response) => response.body.next_streamed_chunk("Mistral").await,
         }
     }
 

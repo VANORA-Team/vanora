@@ -853,10 +853,7 @@ impl OpenAiCodexResponsesProvider {
 
 enum CodexHttpResponse {
     Reqwest(Response),
-    Injected {
-        response: ProviderHttpResponse,
-        deadline: Option<(tokio::time::Instant, u64)>,
-    },
+    Injected(ProviderHttpResponse),
 }
 
 impl CodexHttpResponse {
@@ -876,7 +873,7 @@ impl CodexHttpResponse {
                     })
                     .collect(),
             },
-            Self::Injected { response, .. } => response.metadata.clone(),
+            Self::Injected(response) => response.metadata.clone(),
         }
     }
 
@@ -887,25 +884,7 @@ impl CodexHttpResponse {
                 .await
                 .context("read OpenAI Codex SSE stream")
                 .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-            Self::Injected { response, deadline } => {
-                if let Some((deadline, timeout_ms)) = *deadline {
-                    match tokio::time::timeout_at(deadline, response.body.next_chunk()).await {
-                        Ok(chunk) => chunk
-                            .transpose()
-                            .context("read injected OpenAI Codex SSE stream"),
-                        Err(_) => {
-                            bail!("OpenAI Codex SSE stream timed out after {timeout_ms}ms")
-                        }
-                    }
-                } else {
-                    response
-                        .body
-                        .next_chunk()
-                        .await
-                        .transpose()
-                        .context("read injected OpenAI Codex SSE stream")
-                }
-            }
+            Self::Injected(response) => response.body.next_streamed_chunk("OpenAI Codex SSE").await,
         }
     }
 
@@ -1024,16 +1003,7 @@ async fn send_codex_request(
             timeout_message.as_deref(),
         )
         .await?;
-        let deadline = options
-            .timeout_ms
-            .filter(|timeout_ms| *timeout_ms > 0)
-            .map(|timeout_ms| {
-                (
-                    tokio::time::Instant::now() + Duration::from_millis(timeout_ms),
-                    timeout_ms,
-                )
-            });
-        return Ok(CodexHttpResponse::Injected { response, deadline });
+        return Ok(CodexHttpResponse::Injected(response));
     }
 
     // Build a client without model defaults: explicit `None` request headers
@@ -2364,7 +2334,7 @@ mod tests {
                 .websockets
                 .reserve(endpoint.as_str(), &headers, options.session_id.as_deref())
                 .context("missing socket reservation")?
-                .keep(socket, Instant::now(), None);
+                .keep(socket, SystemTime::now(), None);
             let capture = async {
                 let frame = server.next().await.context("missing response.create")??;
                 let request: Value = serde_json::from_str(frame.to_text()?)?;

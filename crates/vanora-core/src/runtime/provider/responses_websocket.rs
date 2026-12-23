@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use super::{
@@ -21,7 +21,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::{Url, header::HeaderMap};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{net::TcpStream, sync::Notify, time::Instant};
+use tokio::{net::TcpStream, sync::Notify};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
@@ -31,6 +31,9 @@ const CONNECT_TIMEOUT_MS: u64 = 15_000;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 // Retire connections before the service's one-hour limit can interrupt a turn.
 const MAX_AGE: Duration = Duration::from_secs(45 * 60);
+// After a pause of this length, check a connection before it carries a request.
+const PROBE_AFTER: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT_MS: u64 = 5_000;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -150,9 +153,15 @@ enum Slot {
 
 struct Connection {
     socket: Socket,
-    connected: Instant,
-    last_used: Instant,
+    connected: SystemTime,
+    last_used: SystemTime,
     continuation: Option<Continuation>,
+}
+
+/// Whether less than `limit` has passed since `start`. The wall clock also counts the time that a
+/// computer slept, which a monotonic clock can leave out. A clock that was set back says nothing.
+fn is_recent(start: SystemTime, limit: Duration) -> bool {
+    start.elapsed().is_ok_and(|elapsed| elapsed < limit)
 }
 
 pub(super) struct Reservation<'a> {
@@ -204,8 +213,8 @@ impl WebSocketPool {
         }
         reservation.key = Some(key);
         if let Some(Slot::Idle(previous)) = sessions.insert(key, Slot::Busy)
-            && previous.last_used.elapsed() < IDLE_TIMEOUT
-            && previous.connected.elapsed() < MAX_AGE
+            && is_recent(previous.last_used, IDLE_TIMEOUT)
+            && is_recent(previous.connected, MAX_AGE)
         {
             reservation.cached = Some(previous);
         }
@@ -238,9 +247,14 @@ impl Reservation<'_> {
         }
     }
 
-    pub fn keep(mut self, socket: Socket, connected: Instant, continuation: Option<Continuation>) {
+    pub fn keep(
+        mut self,
+        socket: Socket,
+        connected: SystemTime,
+        continuation: Option<Continuation>,
+    ) {
         let Some(key) = self.key.take() else { return };
-        let last_used = Instant::now();
+        let last_used = SystemTime::now();
         self.pool
             .sessions
             .lock()
@@ -353,7 +367,40 @@ impl WebSocketRequest<'_> {
         Ok((socket, metadata))
     }
 
-    async fn read(&self, socket: &mut Socket) -> Result<Message> {
+    /// Check a pooled connection after a pause, before it carries the request. A computer that
+    /// slept or changed networks can keep a socket that takes the request and never answers it.
+    /// Sending the request a second time after a silence could get it answered and billed twice.
+    async fn still_connected(&self, connection: &mut Connection) -> Result<bool> {
+        if is_recent(connection.last_used, PROBE_AFTER) {
+            return Ok(true);
+        }
+        let socket = &mut connection.socket;
+        let probe = async {
+            socket.send(Message::Ping(Default::default())).await?;
+            while let Some(message) = socket.next().await {
+                match message? {
+                    Message::Pong(_) => return Ok(true),
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            Ok(false)
+        };
+        match self.wait(probe, Some(PROBE_TIMEOUT_MS)).await {
+            Err(error) if self.cancelled() => Err(error),
+            answer => Ok(answer.unwrap_or(false)),
+        }
+    }
+
+    /// Wait for the next message. The request timeout covers the wait for the first event, like
+    /// the wait for the response headers over HTTP. An answer that has started ends when nothing
+    /// arrives within the HTTP idle timeout.
+    async fn read(&self, socket: &mut Socket, started: bool) -> Result<Message> {
+        let timeout_ms = if started {
+            Some(super::http_idle_timeout_ms())
+        } else {
+            self.io_timeout_ms
+        };
         self.wait(
             async {
                 socket
@@ -362,7 +409,7 @@ impl WebSocketRequest<'_> {
                     .context("Responses WebSocket closed before completion")?
                     .context("read Responses WebSocket stream")
             },
-            self.io_timeout_ms,
+            timeout_ms,
         )
         .await
     }
@@ -458,7 +505,12 @@ impl WebSocketRequest<'_> {
             && self.options.transport != Some(PreferredTransport::Websocket);
         let mut retried_limit = false;
         'attempt: loop {
-            let (mut socket, connected, continuation) = match reservation.cached.take() {
+            let mut cached = reservation.cached.take();
+            let usable = match &mut cached {
+                Some(prior) => self.still_connected(prior).await?,
+                None => false,
+            };
+            let (mut socket, connected, continuation) = match cached.filter(|_| usable) {
                 Some(prior) => (prior.socket, prior.connected, prior.continuation),
                 None => {
                     let (socket, metadata) = match self.connect().await {
@@ -474,7 +526,7 @@ impl WebSocketRequest<'_> {
                             .await
                             .context("Responses WebSocket handshake hook")?;
                     }
-                    (socket, Instant::now(), None)
+                    (socket, SystemTime::now(), None)
                 }
             };
             let incremental = continuation
@@ -507,7 +559,8 @@ impl WebSocketRequest<'_> {
             let mut saw_event = false;
             while !stream.terminal {
                 let id = stream.response_id.as_deref().filter(|_| !stream.draining);
-                let Some(next) = self.interrupt.receive(id, self.read(&mut socket)).await else {
+                let read = self.read(&mut socket, saw_event);
+                let Some(next) = self.interrupt.receive(id, read).await else {
                     let id = id.context("missing response ID for steering")?;
                     stream.draining = true;
                     // Only Codex Lite or a custom endpoint can receive the
@@ -633,5 +686,69 @@ impl WebSocketRequest<'_> {
             }
             return Ok(Some(completion));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Services close idle connections, and a computer that slept has lost them. The next request
+    // has to open a new one first. If it runs into the closed one, the session stays on HTTP.
+    #[tokio::test]
+    async fn a_connection_lost_while_idle_is_replaced() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let options = ProviderRequestOptions::default();
+        let context = ProviderCallContext {
+            provider: "openai".into(),
+            api: "openai-responses".into(),
+            model: "gpt-fixture".into(),
+        };
+        let request = WebSocketRequest {
+            endpoint: &endpoint,
+            headers: HeaderMap::new(),
+            body: &json!({"model": "gpt-fixture", "input": []}),
+            session_id: Some("idle"),
+            allow_continuation: true,
+            options: &options,
+            context: &context,
+            interrupt: &ResponseInterrupt::default(),
+            grammar: &BTreeMap::new(),
+            message_index: 0,
+            prepare_frame: None,
+            send_interrupt: false,
+            io_timeout_ms: Some(10_000),
+        };
+        let pool = WebSocketPool::default();
+        let client = async {
+            for _ in 0..2 {
+                let completion = request
+                    .complete(&pool, &mut |_| Ok(()), &mut |_| Ok(()))
+                    .await?;
+                assert!(completion.is_some(), "the request must not move to HTTP");
+                for slot in pool.sessions.lock().unwrap().values_mut() {
+                    if let Slot::Idle(connection) = slot {
+                        connection.last_used -= Duration::from_secs(60);
+                    }
+                }
+            }
+            anyhow::Ok(())
+        };
+        let server = async {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await?;
+                let mut socket = tokio_tungstenite::accept_async(stream).await?;
+                socket.next().await.context("missing request")??;
+                let answer = json!({
+                    "type": "response.completed", "response": {"id": "done", "status": "completed"}
+                });
+                socket.send(Message::text(answer.to_string())).await?;
+                socket.close(None).await?;
+            }
+            anyhow::Ok(())
+        };
+        tokio::try_join!(client, server)?;
+        Ok(())
     }
 }

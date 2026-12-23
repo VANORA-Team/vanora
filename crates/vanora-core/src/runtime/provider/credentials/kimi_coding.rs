@@ -99,20 +99,17 @@ fn parse_token(payload: Option<&Value>) -> Result<RefreshedToken> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty());
     let refresh = payload
-        .and_then(|payload| payload.get("refresh_token"))
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty());
+        .map(super::rotated_refresh_token)
+        .transpose()?
+        .flatten();
     let expires_in = payload
         .and_then(|payload| payload.get("expires_in"))
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite() && *value > 0.0);
-    let (Some(access), Some(refresh), Some(expires_in)) = (access, refresh, expires_in) else {
+    let (Some(access), Some(expires_in)) = (access, expires_in) else {
         let mut missing = Vec::new();
         if access.is_none() {
             missing.push("access_token");
-        }
-        if refresh.is_none() {
-            missing.push("refresh_token");
         }
         if expires_in.is_none() {
             missing.push("expires_in");
@@ -129,11 +126,7 @@ fn parse_token(payload: Option<&Value>) -> Result<RefreshedToken> {
         .saturating_add((expires_in * 1000.0) as u128)
         .try_into()
         .context("Kimi Code OAuth refresh expiry is out of range")?;
-    Ok(RefreshedToken::new(
-        access.to_owned(),
-        refresh.to_owned(),
-        expires,
-    ))
+    Ok(RefreshedToken::new(access.to_owned(), refresh, expires))
 }
 
 fn safe_error_detail(payload: Option<&Value>, refresh_token: &str) -> String {

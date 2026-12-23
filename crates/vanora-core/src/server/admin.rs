@@ -37,6 +37,9 @@ use crate::server::access::{AuthenticatedPrincipal, authenticate_host};
 use crate::server::http::session_http_error_response;
 
 const REDACTED: &str = "<redacted>";
+/// Stands for a hidden value in the query of an address, where angle brackets
+/// would be escaped.
+const REDACTED_IN_URL: &str = "REDACTED";
 
 #[derive(Debug)]
 pub(crate) struct AdminError {
@@ -549,7 +552,7 @@ fn configured_mcp_servers(
     for (name, value) in &project {
         let combined = match global.get(name) {
             Some(global_value) => {
-                merge_mcp_config(&Method::PATCH, Some(global_value), value.clone())
+                merge_mcp_config(&Method::PATCH, Some(global_value), value.clone())?
             }
             None => value.clone(),
         };
@@ -1411,7 +1414,7 @@ fn redact_url(raw: &str) -> String {
                 .map(|(key, value)| {
                     if is_sensitive_key(&key) {
                         changed = true;
-                        (key.into_owned(), "REDACTED".to_owned())
+                        (key.into_owned(), REDACTED_IN_URL.to_owned())
                     } else {
                         (key.into_owned(), value.into_owned())
                     }
@@ -1479,10 +1482,106 @@ fn redact_mcp_servers(servers: &Map<String, Value>) -> Map<String, Value> {
         .collect()
 }
 
-fn restore_redacted_mcp_fields(incoming: &mut Value, existing: &Value) {
-    let (Some(incoming), Some(existing)) = (incoming.as_object_mut(), existing.as_object()) else {
-        return;
+/// Whether an edit sends the requests of a server to another scheme, host or
+/// port. An address that cannot be read counts as another one.
+fn moves_mcp_server(incoming: &Map<String, Value>, existing: &Map<String, Value>) -> bool {
+    let origin = |server: &Map<String, Value>| {
+        let url = server.get("url")?.as_str()?;
+        Some(reqwest::Url::parse(url).ok().map(|url| url.origin()))
     };
+    match (origin(incoming), origin(existing)) {
+        (Some(new), Some(old)) => new.is_none() || new != old,
+        _ => false,
+    }
+}
+
+fn header_for_another_host(name: &str) -> AdminError {
+    bad_request(
+        "mcp_server_invalid",
+        format!(
+            "The MCP server address now points to another host. Enter the value of header {name:?} again, so that the stored one is not sent there"
+        ),
+    )
+}
+
+/// Put hidden query values back into an address that a client edited.
+///
+/// A mark stands for the stored value of the same parameter, and the rest of
+/// the address counts as it was sent. A client that leaves the address alone
+/// may send the bare mark for all of it.
+fn restore_redacted_url(incoming: &str, stored: Option<&str>) -> Result<String, AdminError> {
+    let parameters = |url: &reqwest::Url| {
+        url.query()
+            .unwrap_or_default()
+            .split('&')
+            .map(|raw| {
+                let (name, value) = url::form_urlencoded::parse(raw.as_bytes())
+                    .next()
+                    .unwrap_or_default();
+                (raw.to_owned(), name.into_owned(), value.into_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    if incoming == REDACTED_IN_URL
+        && let Some(stored) = stored
+    {
+        return Ok(stored.to_owned());
+    }
+    let Ok(mut url) = reqwest::Url::parse(incoming) else {
+        // The validation that follows says what is wrong with it.
+        return Ok(incoming.to_owned());
+    };
+    let sent = parameters(&url);
+    let Some((_, hidden, _)) = sent
+        .iter()
+        .find(|(_, _, value)| value.contains(REDACTED_IN_URL))
+    else {
+        return Ok(incoming.to_owned());
+    };
+    let Some(stored) = stored
+        .and_then(|stored| reqwest::Url::parse(stored).ok())
+        .filter(|stored| stored.origin() == url.origin())
+    else {
+        return Err(bad_request(
+            "mcp_server_invalid",
+            format!(
+                "The MCP server address now points to another host. Enter the value of {hidden:?} in it again, so that the stored one is not sent there"
+            ),
+        ));
+    };
+    let kept = parameters(&stored);
+    let mut query = Vec::with_capacity(sent.len());
+    for (index, (raw, name, value)) in sent.iter().enumerate() {
+        if !value.contains(REDACTED_IN_URL) {
+            query.push(raw.as_str());
+            continue;
+        }
+        let same_name = |parameter: &&(String, String, String)| parameter.1 == *name;
+        let candidates = kept.iter().filter(same_name).collect::<Vec<_>>();
+        if value != REDACTED_IN_URL || candidates.len() != sent.iter().filter(same_name).count() {
+            return Err(bad_request(
+                "mcp_server_invalid",
+                format!(
+                    "It is not clear which stored value {REDACTED_IN_URL} stands for in the MCP server address. Enter the value of {name:?} again"
+                ),
+            ));
+        }
+        let position = sent[..index].iter().filter(same_name).count();
+        query.push(candidates[position].0.as_str());
+    }
+    url.set_query(Some(&query.join("&")));
+    Ok(url.to_string())
+}
+
+fn restore_redacted_mcp_fields(incoming: &mut Value, existing: &Value) -> Result<(), AdminError> {
+    let (Some(incoming), Some(existing)) = (incoming.as_object_mut(), existing.as_object()) else {
+        return Ok(());
+    };
+    if let Some(url) = incoming.get("url").and_then(Value::as_str) {
+        let url = restore_redacted_url(url, existing.get("url").and_then(Value::as_str))?;
+        incoming.insert("url".to_owned(), Value::String(url));
+    }
+    let moves = moves_mcp_server(incoming, existing);
     for field in ["env", "headers"] {
         let (Some(Value::Object(incoming_map)), Some(Value::Object(existing_map))) =
             (incoming.get_mut(field), existing.get(field))
@@ -1493,18 +1592,14 @@ fn restore_redacted_mcp_fields(incoming: &mut Value, existing: &Value) {
             if value.as_str() == Some(REDACTED)
                 && let Some(previous) = existing_map.get(key)
             {
+                if moves && field == "headers" {
+                    return Err(header_for_another_host(key));
+                }
                 *value = previous.clone();
             }
         }
     }
-    if incoming
-        .get("url")
-        .and_then(Value::as_str)
-        .is_some_and(|url| url.contains("REDACTED"))
-        && let Some(previous) = existing.get("url")
-    {
-        incoming.insert("url".to_owned(), previous.clone());
-    }
+    Ok(())
 }
 
 fn extract_mcp_upsert(
@@ -1585,15 +1680,35 @@ fn extract_mcp_upsert(
     Ok((name, scope, workspace, config))
 }
 
-fn merge_mcp_config(method: &Method, existing: Option<&Value>, incoming: Value) -> Value {
+fn merge_mcp_config(
+    method: &Method,
+    existing: Option<&Value>,
+    incoming: Value,
+) -> Result<Value, AdminError> {
     let mut incoming = incoming;
     if let Some(existing) = existing {
-        restore_redacted_mcp_fields(&mut incoming, existing);
+        restore_redacted_mcp_fields(&mut incoming, existing)?;
     }
     if method == Method::PATCH
         && let Some(existing) = existing.and_then(Value::as_object)
         && let Some(incoming) = incoming.as_object()
     {
+        // A change keeps the headers that it does not name.
+        let kept_header = existing
+            .get("headers")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(Map::keys)
+            .find(|name| match incoming.get("headers") {
+                Some(Value::Object(headers)) => !headers.contains_key(name.as_str()),
+                Some(_) => false,
+                None => true,
+            });
+        if let Some(name) = kept_header
+            && moves_mcp_server(incoming, existing)
+        {
+            return Err(header_for_another_host(name));
+        }
         let mut merged = existing.clone();
         for (key, value) in incoming {
             if matches!(key.as_str(), "env" | "headers") && value.is_object() {
@@ -1614,9 +1729,9 @@ fn merge_mcp_config(method: &Method, existing: Option<&Value>, incoming: Value) 
                 merged.insert(key.clone(), value.clone());
             }
         }
-        return Value::Object(merged);
+        return Ok(Value::Object(merged));
     }
-    incoming
+    Ok(incoming)
 }
 
 fn check_mcp_project_conflict(
@@ -1703,7 +1818,7 @@ pub(crate) async fn test_mcp(
             let defined = validate_mcp_server_entry(&name_for_lookup, &inline, scope)?;
             let value = if scope == ConfigScope::Project && !defined {
                 let global = read_mcp_file(&user_config_dir.join("mcp.json"))?;
-                merge_mcp_config(&Method::PATCH, global.get(&name_for_lookup), inline)
+                merge_mcp_config(&Method::PATCH, global.get(&name_for_lookup), inline)?
             } else {
                 inline
             };
@@ -1748,7 +1863,7 @@ pub(crate) async fn test_mcp(
                     } else {
                         // Project overrides inherit transport and credentials
                         // from the global entry, matching runtime loading.
-                        merge_mcp_config(&Method::PATCH, global.get(&name_for_lookup), raw_entry)
+                        merge_mcp_config(&Method::PATCH, global.get(&name_for_lookup), raw_entry)?
                     };
                     (entry, defined)
                 }
@@ -1851,7 +1966,7 @@ pub(crate) async fn upsert_mcp(
         };
         let existing_servers = read_mcp_file(&path)?;
         let existing = existing_servers.get(&name).cloned();
-        let merged = merge_mcp_config(&method, existing.as_ref(), incoming);
+        let merged = merge_mcp_config(&method, existing.as_ref(), incoming)?;
         let defined = validate_mcp_server_entry(&name, &merged, scope)?;
         if scope == ConfigScope::Project {
             let global = read_mcp_file(&user_config_dir.join("mcp.json"))?;
@@ -2145,32 +2260,41 @@ fn redacted_model_providers(providers: &Map<String, Value>) -> Result<Vec<Value>
 }
 
 fn restore_redacted_model_fields(new: &mut Value, old: &Value) {
+    if new.as_str() == Some(REDACTED) {
+        *new = old.clone();
+        return;
+    }
     match (new, old) {
         (Value::Object(new_map), Value::Object(old_map)) => {
             for (key, new_value) in new_map.iter_mut() {
-                if key == "headers" {
-                    if let (Value::Object(new_headers), Some(Value::Object(old_headers))) =
-                        (&mut *new_value, old_map.get(key))
-                    {
-                        for (header_key, header_value) in new_headers.iter_mut() {
-                            if header_value.as_str() == Some(REDACTED)
-                                && let Some(previous) = old_headers.get(header_key)
-                            {
-                                *header_value = previous.clone();
-                            }
-                        }
-                    }
-                } else if let Some(old_value) = old_map.get(key) {
+                if let Some(old_value) = old_map.get(key) {
                     restore_redacted_model_fields(new_value, old_value);
                 }
             }
         }
         (Value::Array(new_items), Value::Array(old_items)) => {
-            for (new_item, old_item) in new_items.iter_mut().zip(old_items) {
-                restore_redacted_model_fields(new_item, old_item);
+            // Models are known by their ID. Their place in the list changes when
+            // others are moved or removed.
+            for new_item in new_items {
+                let Some(id) = new_item.get("id").cloned() else {
+                    continue;
+                };
+                let mut same_id = old_items.iter().filter(|old| old.get("id") == Some(&id));
+                if let (Some(old_item), None) = (same_id.next(), same_id.next()) {
+                    restore_redacted_model_fields(new_item, old_item);
+                }
             }
         }
         _ => {}
+    }
+}
+
+fn has_redacted_field(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text == REDACTED,
+        Value::Array(items) => items.iter().any(has_redacted_field),
+        Value::Object(map) => map.values().any(has_redacted_field),
+        _ => false,
     }
 }
 
@@ -2318,6 +2442,14 @@ fn merge_model_provider(
             ));
         }
         None => {}
+    }
+    if incoming.values().any(has_redacted_field) {
+        return Err(bad_request(
+            "model_provider_invalid",
+            format!(
+                "The provider still contains {REDACTED:?} for a value that is not stored under that model ID or header name. Enter the value again"
+            ),
+        ));
     }
     for (key, value) in incoming {
         if key == "apiKey" {
@@ -2814,6 +2946,68 @@ mod tests {
         assert_eq!(value["redacted"], true);
         assert_eq!(value["servers"].as_array().unwrap().len(), 2);
 
+        // An edit sends the marks back. Each stands for its own stored value,
+        // and the other parts of the address count as they were sent.
+        let save = |method: Method, server: Value| {
+            upsert_mcp(
+                State(test.state.clone()),
+                Query(McpQuery::default()),
+                headers.clone(),
+                method,
+                Bytes::from(
+                    json!({"name": "search", "scope": "global", "server": server}).to_string(),
+                ),
+            )
+        };
+        let stored = || {
+            let path = test.state.sessions.user_config_dir().join("mcp.json");
+            read_mcp_file(&path).unwrap()["search"].clone()
+        };
+        save(
+            Method::POST,
+            json!({
+                "url": "https://search.test/mcp?team=a&api_key=query%2Fsecret",
+                "headers": {"Authorization": header_secret},
+            }),
+        )
+        .await
+        .unwrap();
+        save(
+            Method::PATCH,
+            json!({"url": "https://search.test/v2/mcp?team=b&api_key=REDACTED"}),
+        )
+        .await
+        .unwrap();
+        save(
+            Method::POST,
+            json!({"url": "REDACTED", "headers": {"Authorization": REDACTED}, "timeout": 5}),
+        )
+        .await
+        .unwrap();
+        let edited = json!({
+            "url": "https://search.test/v2/mcp?team=b&api_key=query%2Fsecret",
+            "headers": {"Authorization": header_secret},
+            "timeout": 5,
+        });
+        assert_eq!(stored(), edited);
+        // No stored value goes to another host or port, or to a parameter that
+        // it does not belong to.
+        for refused in [
+            json!({
+                "url": "https://search.test:8443/v2/mcp?api_key=REDACTED",
+                "headers": {"Authorization": "new"},
+            }),
+            json!({"url": "https://other.test/mcp", "headers": {"Authorization": REDACTED}}),
+            json!({"url": "https://other.test/mcp"}),
+            json!({"url": "https://search.test/v2/mcp?token=REDACTED"}),
+        ] {
+            let error = save(Method::PATCH, refused.clone()).await.unwrap_err();
+            let (status, value) = error_response(error).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(value["error"]["code"], "mcp_server_invalid", "{refused}");
+        }
+        assert_eq!(stored(), edited);
+
         let project = upsert_mcp(
             State(test.state.clone()),
             Query(McpQuery::default()),
@@ -2942,6 +3136,39 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(value["provider"]["name"], "Local AI Updated");
         assert_eq!(value["provider"]["hasApiKey"], true);
+
+        // Hidden headers belong to the ID of a model, wherever the list puts it.
+        let model = |id: &str, key: &str| json!({"id": id, "headers": {"X-Key": key}});
+        let save_models = |models: Value| {
+            save_custom_model(
+                State(test.state.clone()),
+                headers.clone(),
+                Bytes::from(json!({"id": "local-ai", "models": models}).to_string()),
+            )
+        };
+        let stored_models = || {
+            let path = models_config_path(test.state.sessions.user_config_dir());
+            read_models_providers(&path).unwrap()["local-ai"]["models"].clone()
+        };
+        save_models(json!([
+            model("a", "key-a"),
+            model("b", "key-b"),
+            model("c", "key-c")
+        ]))
+        .await
+        .unwrap();
+        save_models(json!([model("c", REDACTED), model("b", REDACTED)]))
+            .await
+            .unwrap();
+        let kept = json!([model("c", "key-c"), model("b", "key-b")]);
+        assert_eq!(stored_models(), kept);
+        let unknown = save_models(json!([model("d", REDACTED)]))
+            .await
+            .unwrap_err();
+        let (status, value) = error_response(unknown).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"]["code"], "model_provider_invalid");
+        assert_eq!(stored_models(), kept);
 
         let invalid = save_custom_model(
             State(test.state.clone()),

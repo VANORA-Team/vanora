@@ -1,8 +1,8 @@
 //! Injectable HTTP transport contract for provider adapters.
 
-use std::{collections::BTreeMap, fmt, future::Future, pin::Pin};
+use std::{collections::BTreeMap, fmt, future::Future, pin::Pin, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 
 use super::request::ProviderResponse;
@@ -30,7 +30,8 @@ pub struct ProviderHttpRequest {
     pub headers: BTreeMap<String, String>,
     /// Serialized request payload, if any.
     pub body: Option<Vec<u8>>,
-    /// Request timeout in milliseconds.
+    /// Request timeout in milliseconds. For a streamed answer it ends when the response headers
+    /// arrive.
     pub timeout_ms: Option<u64>,
 }
 
@@ -67,6 +68,23 @@ impl ProviderResponseBody {
         &mut self,
     ) -> Option<std::result::Result<Vec<u8>, ProviderTransportError>> {
         self.chunks.recv().await
+    }
+
+    /// Receive the next chunk of a streamed answer. It is an error when none arrives within the
+    /// HTTP idle timeout, which the built-in client applies to its own responses.
+    pub(super) async fn next_streamed_chunk(&mut self, label: &str) -> Result<Option<Vec<u8>>> {
+        let next = self.next_chunk();
+        let chunk = match super::http_idle_timeout_ms() {
+            0 => next.await,
+            timeout_ms => tokio::time::timeout(Duration::from_millis(timeout_ms), next)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("{label} response timed out after {timeout_ms}ms without data")
+                })?,
+        };
+        chunk
+            .transpose()
+            .with_context(|| format!("read injected {label} stream"))
     }
 }
 

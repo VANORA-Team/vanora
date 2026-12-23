@@ -13,6 +13,7 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use super::callbacks::{StreamEventCallback, TextCallback};
+use super::http_client::await_streaming_response;
 use super::retry;
 use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
 
@@ -1211,17 +1212,14 @@ const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 
 enum CompletionsResponse {
     Reqwest(Response),
-    Injected {
-        response: ProviderHttpResponse,
-        deadline: tokio::time::Instant,
-    },
+    Injected(ProviderHttpResponse),
 }
 
 impl CompletionsResponse {
     fn status(&self) -> u16 {
         match self {
             Self::Reqwest(response) => response.status().as_u16(),
-            Self::Injected { response, .. } => response.metadata.status,
+            Self::Injected(response) => response.metadata.status,
         }
     }
 
@@ -1241,7 +1239,7 @@ impl CompletionsResponse {
                     })
                     .collect(),
             },
-            Self::Injected { response, .. } => ProviderResponse {
+            Self::Injected(response) => ProviderResponse {
                 status: response.metadata.status,
                 status_text: response.metadata.status_text.clone(),
                 headers: response
@@ -1261,7 +1259,7 @@ impl CompletionsResponse {
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            Self::Injected { response, .. } => response
+            Self::Injected(response) => response
                 .metadata
                 .headers
                 .iter()
@@ -1281,13 +1279,11 @@ impl CompletionsResponse {
                     .await
                     .context("read OpenAI Chat Completions stream")
                     .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-                Self::Injected { response, deadline } => {
-                    match tokio::time::timeout_at(*deadline, response.body.next_chunk()).await {
-                        Ok(chunk) => chunk
-                            .transpose()
-                            .context("read injected OpenAI Chat Completions stream"),
-                        Err(_) => bail!("OpenAI Chat Completions request timed out"),
-                    }
+                Self::Injected(response) => {
+                    response
+                        .body
+                        .next_streamed_chunk("OpenAI Chat Completions")
+                        .await
                 }
             }
         };
@@ -1364,33 +1360,29 @@ async fn send_completions_request(
                 body: Some(body.to_vec()),
                 timeout_ms: Some(timeout_ms),
             };
-            let deadline = tokio::time::Instant::now() + timeout;
             let send = transport.send(request);
             let send_result = match options.signal.as_ref() {
                 Some(signal) => tokio::select! {
                     biased;
                     _ = signal.cancelled() => bail!("OpenAI Chat Completions request was aborted"),
-                    result = tokio::time::timeout_at(deadline, send) => match result {
+                    result = tokio::time::timeout(timeout, send) => match result {
                         Ok(result) => result,
                         Err(_) => Err(anyhow::anyhow!("OpenAI Chat Completions request timed out")),
                     },
                 },
-                None => match tokio::time::timeout_at(deadline, send).await {
+                None => match tokio::time::timeout(timeout, send).await {
                     Ok(result) => result,
                     Err(_) => Err(anyhow::anyhow!("OpenAI Chat Completions request timed out")),
                 },
             };
-            (
-                send_result.map(|response| CompletionsResponse::Injected { response, deadline }),
-                true,
-            )
+            (send_result.map(CompletionsResponse::Injected), true)
         } else {
             let send = client
                 .post(url)
                 .headers(headers.clone())
                 .body(body.to_vec())
-                .timeout(timeout)
                 .send();
+            let send = await_streaming_response(send, Some(timeout), "OpenAI Chat Completions");
             let send_result = match options.signal.as_ref() {
                 Some(signal) => tokio::select! {
                     biased;
@@ -1399,16 +1391,10 @@ async fn send_completions_request(
                 },
                 None => send.await,
             };
-            let retryable = match send_result.as_ref() {
-                Err(error) => !error.is_builder(),
-                Ok(_) => false,
-            };
-            (
-                send_result
-                    .context("send OpenAI Chat Completions request")
-                    .map(CompletionsResponse::Reqwest),
-                retryable,
-            )
+            match send_result {
+                Ok(response) => (Ok(CompletionsResponse::Reqwest(response)), false),
+                Err((error, retryable)) => (Err(error), retryable),
+            }
         };
 
         match attempt {
@@ -3760,34 +3746,8 @@ mod tests {
         (text, signature, bodies[1]["messages"][1].clone())
     }
 
-    #[tokio::test]
-    async fn injected_stream_honors_timeout_and_skips_orphaned_tool_results() {
-        struct HangingBodyTransport;
-
-        impl ProviderTransport for HangingBodyTransport {
-            fn send<'a>(
-                &'a self,
-                _request: ProviderHttpRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
-            {
-                Box::pin(async {
-                    let (sender, body) = ProviderResponseBody::channel(1);
-                    tokio::spawn(async move {
-                        std::future::pending::<()>().await;
-                        drop(sender);
-                    });
-                    Ok(ProviderHttpResponse {
-                        metadata: ProviderResponse {
-                            status: 200,
-                            status_text: Some("OK".to_owned()),
-                            headers: BTreeMap::new(),
-                        },
-                        body,
-                    })
-                })
-            }
-        }
-
+    #[test]
+    fn orphaned_tool_results_are_skipped() {
         let transformed = transform_transcript(
             &[
                 Message::User("hi".to_owned()),
@@ -3815,45 +3775,5 @@ mod tests {
             "gpt-4o",
         );
         assert_eq!(transformed.len(), 1, "orphaned tool result must be skipped");
-
-        let provider = OpenAiCompletionsProvider {
-            client: Client::new(),
-            provider: "openai".to_owned(),
-            model: "gpt-4o".to_owned(),
-            base_url: "https://api.openai.com/v1".to_owned(),
-            api_key: "test-key".to_owned(),
-            model_headers: HeaderMap::new(),
-            compat: None,
-            model_record: None,
-        };
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
-            provider.complete_with_stream_events(
-                &[Message::User("hi".to_owned())],
-                "",
-                &[],
-                &ProviderRequestOptions {
-                    http_transport: Some(Arc::new(HangingBodyTransport)),
-                    timeout_ms: Some(40),
-                    ..Default::default()
-                },
-                &mut |_| Ok(()),
-                &mut |_| Ok(()),
-            ),
-        )
-        .await
-        .expect("injected completions body read must time out promptly");
-        match outcome {
-            Ok(done) => {
-                assert_eq!(done.stop_reason.as_deref(), Some("error"));
-                assert!(
-                    done.error_message
-                        .as_deref()
-                        .is_some_and(|m| m.contains("timed out")),
-                    "{done:?}"
-                );
-            }
-            Err(err) => assert!(format!("{err:#}").contains("timed out"), "{err:#}"),
-        }
     }
 }

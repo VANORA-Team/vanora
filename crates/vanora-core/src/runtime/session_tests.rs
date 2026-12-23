@@ -1568,29 +1568,112 @@ mod session_initialization_tests {
         .into_bytes()
     }
 
-    #[tokio::test]
-    async fn compaction_uses_the_request_models_window_outside_the_global_catalog() -> Result<()> {
-        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
-        use crate::runtime::model::Message;
-
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("models.json");
+    /// Run a model from `models.json` that has the given context window.
+    fn private_model_config(directory: &Path, context_window: u64) -> Result<RunConfig> {
+        let provider = format!("window-{context_window}");
+        let path = directory.join("models.json");
         std::fs::write(
             &path,
             serde_json::to_vec(&json!({
-                "providers": { "private-fixture": {
+                "providers": { &provider: {
                     "api": "anthropic-messages",
                     "baseUrl": "http://127.0.0.1:9",
-                    "models": [{ "id": "private-model", "contextWindow": 512, "maxTokens": 64 }]
+                    "models": [{
+                        "id": "private-model", "contextWindow": context_window, "maxTokens": 64
+                    }]
                 }}
             }))?,
         )?;
-        let mut config = run_config(directory.path());
+        let mut config = run_config(directory);
         config.provider = ModelConfig::load(Some(path))?
-            .provider_kind("private-fixture")?
+            .provider_kind(&provider)?
             .expect("private fixture provider");
         config.api = None;
         config.model = "private-model".to_owned();
+        Ok(config)
+    }
+
+    // The default reserve and the default tail are larger together than a small window, and a
+    // screenshot takes more of it than the text of its turn.
+    #[tokio::test]
+    async fn compaction_makes_room_in_a_small_context_window() -> Result<()> {
+        use crate::runtime::model::{Message, ToolCall};
+
+        // Each turn takes about 1,000 tokens.
+        let text = |turns: usize| vec![Message::User("word ".repeat(800)); turns];
+        let screenshots = (0..12)
+            .map(|turn| {
+                let id = format!("screenshot_{turn}");
+                Ok([
+                    Message::Assistant {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: id.clone(),
+                            name: "read".to_owned(),
+                            input: json!({"path": "screen.png"}),
+                            arguments_error: None,
+                        }],
+                        usage: None,
+                        stop_reason: Some("toolUse".to_owned()),
+                        response_id: None,
+                        replay: None,
+                    },
+                    Message::ToolResult {
+                        id: id.clone(),
+                        content: String::new(),
+                        is_error: false,
+                        replay: Some(serde_json::from_value(json!({
+                            "toolCallId": id, "toolName": "read", "isError": false, "timestamp": 0,
+                            "content": [{"type": "image", "data": "aW1hZ2U=", "mimeType": "image/png"}],
+                        }))?),
+                    },
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?
+            .concat();
+        // The tail that stays outside the summary, in tokens. Nothing happens below the trigger.
+        for (history, configured_tail, tail) in [
+            (text(4), None, None),
+            (text(14), None, Some(4_096..6_000)),
+            (text(14), Some(8_000), Some(8_000..10_000)),
+            ([text(1), screenshots].concat(), None, Some(2_000..6_000)),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let mut config = private_model_config(directory.path(), 16_384)?;
+            config.request_options.http_transport = Some(MockTransport::with_handler(|_| {
+                MockResponse::new(200, anthropic_text_response("Checkpoint"))
+            }));
+            let mut session = AgentSession::new(config)?;
+            if let Some(tokens) = configured_tail {
+                session.compaction_settings.keep_recent_tokens = tokens;
+            }
+            session.messages = history;
+            let mut compactions = Vec::new();
+            session
+                .prompt("Continue.".to_owned(), &mut |event| {
+                    if let AgentEvent::CompactionEnd { result, .. } = event {
+                        compactions.push(result.map(|result| result.estimated_tokens_after));
+                    }
+                    Ok(())
+                })
+                .await?;
+            match tail {
+                None => assert!(compactions.is_empty(), "{compactions:?}"),
+                Some(tail) => assert!(
+                    matches!(compactions[..], [Some(after)] if tail.contains(&after)),
+                    "{compactions:?} is not within {tail:?}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compaction_uses_the_request_models_window_outside_the_global_catalog() -> Result<()> {
+        use crate::runtime::model::Message;
+
+        let directory = tempfile::tempdir()?;
+        let mut config = private_model_config(directory.path(), 512)?;
         let transport = MockTransport::with_responses(
             ["Manual checkpoint", "Automatic checkpoint", "Done"]
                 .map(|text| MockResponse::new(200, anthropic_text_response(text)))
@@ -2260,6 +2343,43 @@ mod session_initialization_tests {
         };
         assert_eq!(*reported_window, context_window);
         assert!(*tokens > 0, "the prompt and the instructions count");
+    }
+
+    // Google answers a prompt that it blocks with the reason alone. It blocks the same prompt
+    // again, so the turn has to end with that reason instead of a retry.
+    #[tokio::test]
+    async fn a_prompt_that_google_blocks_fails_once_with_the_reason() -> Result<()> {
+        for provider in ["google", "google-vertex"] {
+            let directory = tempfile::tempdir()?;
+            let transport = MockTransport::with_handler(|_| {
+                let blocked = json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}});
+                MockResponse::new(200, format!("data: {blocked}\n\n"))
+            });
+            let mut config = run_config(directory.path());
+            config.provider = provider.parse()?;
+            config.api = None;
+            config.model = crate::runtime::model_catalog::default_chat_model_id(provider)
+                .context("bundled default model")?
+                .to_owned();
+            config.request_options.http_transport = Some(transport.clone());
+            let mut session = AgentSession::new(config)?;
+            let mut failure = None;
+            session
+                .prompt("Hi".to_owned(), &mut |event| {
+                    if let AgentEvent::TurnEnd { error_message, .. } = event {
+                        failure = error_message;
+                    }
+                    Ok(())
+                })
+                .await?;
+            let failure = failure.context("the turn must fail")?;
+            assert!(
+                failure.contains("PROHIBITED_CONTENT"),
+                "{provider}: {failure}"
+            );
+            assert_eq!(transport.request_count(), 1, "{provider}");
+        }
+        Ok(())
     }
 
     // Native backend tests do not exercise the session's initial executor

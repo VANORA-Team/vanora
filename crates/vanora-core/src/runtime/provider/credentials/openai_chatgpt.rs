@@ -14,7 +14,7 @@ const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct RefreshedCredential {
     pub(super) access: String,
-    pub(super) refresh: String,
+    pub(super) refresh: Option<String>,
     pub(super) expires: u64,
     pub(super) scopes: Vec<String>,
 }
@@ -61,7 +61,7 @@ pub(super) async fn request_refresh(
     }
 
     let access = require_token_string(&payload, "access_token")?;
-    let refresh = require_token_string(&payload, "refresh_token")?;
+    let refresh = super::rotated_refresh_token(&payload)?;
     let scope = require_token_string(&payload, "scope")?;
     let expires_in = payload
         .get("expires_in")
@@ -90,7 +90,7 @@ pub(super) async fn request_refresh(
 
     Ok(RefreshedCredential {
         access: access.to_owned(),
-        refresh: refresh.to_owned(),
+        refresh,
         expires,
         scopes,
     })

@@ -197,6 +197,12 @@ impl BedrockProvider {
             thinking_adjustment.as_ref(),
         )?;
         let request_metadata = bedrock_request_metadata(options);
+        let supports_reasoning_replay = model_record
+            .as_ref()
+            .and_then(|record| record.compat.as_ref())
+            .and_then(|compat| compat.get("supportsReasoningReplay"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let request_messages = bedrock_messages(
             messages,
             cache_prompt,
@@ -204,6 +210,7 @@ impl BedrockProvider {
             supports_images,
             &self.model,
             is_claude_model,
+            supports_reasoning_replay,
         )?;
         let mut request_system = Vec::new();
         if !system.is_empty() {
@@ -773,11 +780,12 @@ async fn build_client(
         // AWS SDK's default Rust chain checks environment credentials before
         // the profile provider. Pi's explicit profile selection takes priority
         // over ambient AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY values.
-        // A standalone provider gets no HTTP client from the shared config, and SSO or
-        // assume-role profiles need one.
+        // A standalone provider gets no HTTP client or region from the shared config. SSO and
+        // assume-role profiles need the client, and assume-role also calls STS in the region.
         let credentials = aws_config::profile::ProfileFileCredentialsProvider::builder()
             .configure(
                 &aws_config::provider_config::ProviderConfig::without_region()
+                    .with_region(shared_config.region().cloned())
                     .with_http_client(http_client.clone()),
             )
             .profile_name(profile)
@@ -935,6 +943,7 @@ fn bedrock_messages(
     supports_images: bool,
     model: &str,
     is_claude_model: bool,
+    supports_reasoning_replay: bool,
 ) -> Result<Vec<BedrockMessage>> {
     let replay_messages = transform_bedrock_transcript(messages);
     let messages = replay_messages.as_slice();
@@ -1029,7 +1038,9 @@ fn bedrock_messages(
                                     content.push(ContentBlock::Text(block.text.clone()));
                                 }
                             }
-                            PiAssistantContent::Thinking(block) if is_same_source => {
+                            PiAssistantContent::Thinking(block)
+                                if is_same_source && supports_reasoning_replay =>
+                            {
                                 if block.redacted == Some(true) {
                                     if let Some(payload) = block.thinking_signature.as_deref()
                                         && let Ok(bytes) = STANDARD.decode(payload)
@@ -1075,6 +1086,7 @@ fn bedrock_messages(
                             }
                             PiAssistantContent::Thinking(_) => {
                                 // Pi drops foreign internal reasoning before provider serialization.
+                                // Some models also reject their own when it is sent back.
                             }
                             PiAssistantContent::ToolCall(call) => {
                                 let tool_call_id = if is_same_source {
@@ -3035,6 +3047,7 @@ mod tests {
             false,
             "anthropic.claude-3-5-sonnet-20241022-v2:0",
             true,
+            true,
         )
         .expect("bedrock messages");
         let value = bedrock_message_value(&built[0]).expect("message value");
@@ -3288,16 +3301,34 @@ mod tests {
             Message::User("second".to_owned()),
         ];
 
-        let built = bedrock_messages(
-            &messages,
-            false,
-            false,
-            false,
-            "us.moonshotai.kimi-k3.1",
-            false,
-        )
-        .expect("bedrock messages");
-        let assistant_value = bedrock_message_value(&built[1]).expect("assistant value");
-        assert_eq!(assistant_value["content"], json!([{"text": "answer"}]));
+        let assistant_content = |model: &str, supports_reasoning_replay: bool| {
+            let built = bedrock_messages(
+                &messages,
+                false,
+                false,
+                false,
+                model,
+                false,
+                supports_reasoning_replay,
+            )
+            .expect("bedrock messages");
+            let content = built[1].content().iter().map(|block| match block {
+                ContentBlock::Text(text) => text.clone(),
+                ContentBlock::ReasoningContent(_) => "(thinking)".to_owned(),
+                other => panic!("unexpected content: {other:?}"),
+            });
+            content.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            assistant_content("us.moonshotai.kimi-k3.1", true),
+            ["answer"]
+        );
+
+        // A model gets its own thinking back, unless the catalog says that it rejects it.
+        assert_eq!(
+            assistant_content("us.zai.glm-5.3", true),
+            ["(thinking)", "answer"]
+        );
+        assert_eq!(assistant_content("us.zai.glm-5.3", false), ["answer"]);
     }
 }

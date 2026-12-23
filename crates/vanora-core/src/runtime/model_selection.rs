@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::runtime::model_catalog::{self, ModelRecord};
+use crate::runtime::model_config::reload_cached_model;
 use crate::runtime::provider;
 use crate::runtime::{
     AgentEvent, ConfiguredProviderModels, EntryId, ModelConfig, ModelCycleDirection, ModelSpeed,
@@ -347,14 +348,17 @@ pub(crate) fn model_record_for_identity(
     model_id: &str,
 ) -> Result<Option<ModelRecord>> {
     let model_config = ModelConfig::load_default_shared()?;
-    if let Some(model) = model_config
-        .chat_models(provider_id)?
-        .into_iter()
-        .find(|model| model.id == model_id)
-    {
-        return Ok(Some(model));
+    let find = || -> Result<Option<ModelRecord>> {
+        let configured = model_config
+            .chat_models(provider_id)?
+            .into_iter()
+            .find(|model| model.id == model_id);
+        Ok(configured.or_else(|| model_catalog::find_model(provider_id, model_id)))
+    };
+    match find()? {
+        None if reload_cached_model(provider_id, model_id) => find(),
+        model => Ok(model),
     }
-    Ok(model_catalog::find_model(provider_id, model_id))
 }
 
 pub(crate) fn provider_env_value(
@@ -392,6 +396,34 @@ pub(crate) struct UnavailableModel {
 }
 
 pub(crate) async fn configured_model_for_selection(
+    model_config: &ModelConfig,
+    provider_id: &str,
+    model_id: &str,
+    explicit_api_key: Option<String>,
+    base_url: Option<&str>,
+    allow_generic_api_key: bool,
+) -> Result<(ProviderKind, ModelRecord, ResolvedProviderAuth)> {
+    let find = || {
+        find_configured_model(
+            model_config,
+            provider_id,
+            model_id,
+            explicit_api_key.clone(),
+            base_url,
+            allow_generic_api_key,
+        )
+    };
+    match find().await {
+        Err(error)
+            if error.is::<UnavailableModel>() && reload_cached_model(provider_id, model_id) =>
+        {
+            find().await
+        }
+        result => result,
+    }
+}
+
+async fn find_configured_model(
     model_config: &ModelConfig,
     provider_id: &str,
     model_id: &str,

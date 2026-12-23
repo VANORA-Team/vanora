@@ -1538,6 +1538,11 @@ async fn build_run_config(
     workspace_trusted: bool,
     mode: RunConfigMode,
 ) -> Result<RunConfig> {
+    // The saved default model or the one of a resumed session can be newer than the bundled
+    // catalog. A Core builds many configurations, and later ones keep what it refreshed since.
+    static RESTORE_CATALOGS: std::sync::Once = std::sync::Once::new();
+    RESTORE_CATALOGS.call_once(crate::runtime::restore_cached_model_catalogs);
+
     let tool_dir = args.tool_dir();
     let (model_config, model_config_warnings) = ModelConfig::load_default_lenient();
     for warning in &model_config_warnings {

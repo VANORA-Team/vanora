@@ -48,7 +48,7 @@ pub struct ProviderRetrySettings {
     pub max_retries: Option<u32>,
     /// Maximum server-requested retry delay in milliseconds; zero disables the cap.
     pub max_retry_delay_ms: Option<u64>,
-    /// Provider HTTP request timeout in milliseconds.
+    /// Time to wait until a provider starts to answer, in milliseconds.
     pub timeout_ms: Option<u64>,
 }
 
@@ -123,11 +123,13 @@ pub struct VanoraSettings {
     /// Whether Core tells the account's other devices that a session waits for
     /// the user (`notifications.inputRequest`). Only `off` stops the reports.
     pub input_request_notification_mode: TaskCompletionNotificationMode,
-    /// Process-wide CodeMode worker limit from `codemode.workers`, bounded to
-    /// 1..=16. `VANORA_CODEMODE_WORKERS` supplies the default when unset.
+    /// Process-wide CodeMode worker limit from the user's `codemode.workers`,
+    /// bounded to 1..=16. `VANORA_CODEMODE_WORKERS` supplies the default when
+    /// unset.
     pub codemode_workers: Option<usize>,
-    /// Process-wide Workflow worker limit from `workflow.workers`, bounded to
-    /// 1..=16. `VANORA_WORKFLOW_WORKERS` supplies the default when unset.
+    /// Process-wide Workflow worker limit from the user's `workflow.workers`,
+    /// bounded to 1..=16. `VANORA_WORKFLOW_WORKERS` supplies the default when
+    /// unset.
     pub workflow_workers: Option<usize>,
     /// Expose the full built-in tool catalog in every request.
     pub full_tool_catalog: bool,
@@ -248,6 +250,7 @@ impl VanoraSettings {
     pub fn load(workspace: &Path, user_config_dir: &Path) -> Self {
         let settings = Self::read_for_workspace(workspace, user_config_dir);
         crate::runtime::provider::configure_http_idle_timeout(settings.http_idle_timeout_ms);
+        settings.apply_worker_limits();
         settings
     }
 
@@ -269,7 +272,18 @@ impl VanoraSettings {
     pub fn load_user(user_config_dir: &Path) -> Self {
         let settings = Self::read_for_user(user_config_dir);
         crate::runtime::provider::configure_http_idle_timeout(settings.http_idle_timeout_ms);
+        settings.apply_worker_limits();
         settings
+    }
+
+    /// Apply the user's script worker limits to this process.
+    pub(crate) fn apply_worker_limits(&self) {
+        if let Some(workers) = self.codemode_workers {
+            crate::runtime::codemode::set_codemode_worker_limit(workers);
+        }
+        if let Some(workers) = self.workflow_workers {
+            crate::runtime::workflow::set_workflow_worker_limit(workers);
+        }
     }
 
     pub(crate) fn project_plugin_paths(workspace: &Path) -> Vec<String> {
@@ -850,16 +864,17 @@ impl VanoraSettings {
             ) {
                 self.session_defaults.codemode_inline_budget = Some(budget);
             }
-            if let Some(workers) = read_script_workers(path, "codemode.workers", codemode) {
+            if let Some(workers) =
+                read_script_workers(path, "codemode.workers", codemode, workspace.is_some())
+            {
                 self.codemode_workers = Some(workers);
-                crate::runtime::codemode::set_codemode_worker_limit(workers);
             }
         }
         if let Some(workflow) = fields.get("workflow").and_then(Value::as_object)
-            && let Some(workers) = read_script_workers(path, "workflow.workers", workflow)
+            && let Some(workers) =
+                read_script_workers(path, "workflow.workers", workflow, workspace.is_some())
         {
             self.workflow_workers = Some(workers);
-            crate::runtime::workflow::set_workflow_worker_limit(workers);
         }
     }
 }
@@ -897,11 +912,26 @@ fn read_notification_mode(
     )
 }
 
-fn read_script_workers(path: &Path, key: &str, section: &Map<String, Value>) -> Option<usize> {
-    read_setting(path, key, section.get("workers"), "an integer", |value| {
+fn read_script_workers(
+    path: &Path,
+    key: &str,
+    section: &Map<String, Value>,
+    project: bool,
+) -> Option<usize> {
+    let workers = read_setting(path, key, section.get("workers"), "an integer", |value| {
         value.as_u64()
-    })
-    .map(crate::runtime::js_sandbox::normalize_script_workers)
+    })?;
+    if project {
+        // Every session of a Core shares the pool, so one project does not decide its size.
+        log::warn!(
+            "vanora: ignoring setting {key} in {}. Set it in the user settings.",
+            path.display()
+        );
+        return None;
+    }
+    Some(crate::runtime::js_sandbox::normalize_script_workers(
+        workers,
+    ))
 }
 
 fn model_key(provider_id: &str, model_id: &str) -> String {
@@ -1699,7 +1729,7 @@ fn validate_settings_patch(patch: &Map<String, Value>) -> Result<()> {
 fn merge_settings_patch(target: &mut Map<String, Value>, patch: &Map<String, Value>) -> Result<()> {
     for (key, value) in patch {
         if value.is_null() {
-            target.remove(key);
+            target.shift_remove(key);
         } else if let Some(incoming) = value.as_object() {
             let had_keys = !incoming.is_empty();
             let entry = target
@@ -1712,7 +1742,7 @@ fn merge_settings_patch(target: &mut Map<String, Value>, patch: &Map<String, Val
             merge_settings_patch(existing, incoming)?;
             let empty = existing.is_empty();
             if had_keys && empty {
-                target.remove(key);
+                target.shift_remove(key);
             }
         } else {
             target.insert(key.clone(), value.clone());
@@ -1721,9 +1751,66 @@ fn merge_settings_patch(target: &mut Map<String, Value>, patch: &Map<String, Val
     Ok(())
 }
 
+/// Follow links to a settings file once, before it is locked, so that saving replaces the file
+/// they lead to and keeps the links.
+///
+/// The user's own files can link to any place. Every other file is taken as
+/// `<workspace>/.vanora/<file>` and has to stay inside its workspace, like the project settings
+/// that are read.
+fn resolve_settings_link(path: &Path) -> Result<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let is_link =
+        |path: &Path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink());
+    let directory = settings_parent(path);
+    if !is_link(path) && !is_link(directory) {
+        return Ok(path.to_owned());
+    }
+
+    // `canonicalize` cannot follow a link to a file that has yet to be created.
+    let mut target = path.to_owned();
+    for _ in 0..MAX_LINKS {
+        if !is_link(&target) {
+            break;
+        }
+        let next = fs::read_link(&target).with_context(|| format!("read {}", target.display()))?;
+        target = settings_parent(&target).join(next);
+    }
+    ensure!(!is_link(&target), "{} has too many links", path.display());
+    let name = target
+        .file_name()
+        .context("settings path has no file name")?;
+    let target = dunce::canonicalize(settings_parent(&target))
+        .with_context(|| format!("resolve {}", path.display()))?
+        .join(name);
+
+    let is_user_file = crate::runtime::resolve_agent_dir().is_ok_and(|user| user == directory);
+    if !is_user_file {
+        let workspace = dunce::canonicalize(settings_parent(directory))
+            .context("resolve workspace directory")?;
+        ensure!(
+            target.starts_with(workspace),
+            "project settings resolve outside the workspace"
+        );
+    }
+    Ok(target)
+}
+
+/// Check an edited settings document and replace the file with it.
+fn save_edited_settings(path: &Path, content: &str) -> Result<()> {
+    parse_settings_object(split_settings_bom(content).1, path)
+        .context("validate updated settings")?;
+    ensure!(
+        content.len() as u64 <= MAX_SETTINGS_BYTES,
+        "{} exceeds the 1 MiB settings limit",
+        path.display()
+    );
+    write_settings_file(path, content)
+}
+
 /// Atomically merge a user-settings patch under the shared settings lock.
-/// Unknown existing keys are preserved. A supplied `expected_revision` must
-/// equal the file revision the client last read, otherwise the write is
+/// Unknown existing keys are preserved, and so are the comments and formatting
+/// outside the top-level members that change. A supplied `expected_revision`
+/// must equal the file revision the client last read, otherwise the write is
 /// rejected with a `settings_revision_conflict` error.
 pub fn patch_user_settings_at(
     path: &Path,
@@ -1734,6 +1821,7 @@ pub fn patch_user_settings_at(
         .as_object()
         .context("settings patch must be a JSON object")?;
     validate_settings_patch(patch)?;
+    let path = &resolve_settings_link(path)?;
     let _lock = lock_settings_file(path)?;
     let existing_text = read_settings_text(path)?.unwrap_or_default();
     let revision = settings_revision_from_text(&existing_text);
@@ -1743,21 +1831,31 @@ pub fn patch_user_settings_at(
         bail!("settings_revision_conflict: settings changed since revision {expected}");
     }
     let (bom, body) = split_settings_bom(&existing_text);
-    let json = if existing_text.trim().is_empty() {
-        "{}".to_owned()
-    } else {
-        crate::runtime::strip_json_comments(body)
-    };
-    let mut fields = if existing_text.trim().is_empty() {
-        Map::new()
-    } else {
-        parse_settings_object(&json, path)?
-    };
+    let mut body = match body.trim() {
+        "" => "{\n}\n",
+        _ => body,
+    }
+    .to_owned();
+    let original = parse_settings_object(&body, path)?;
+    let mut fields = original.clone();
     merge_settings_patch(&mut fields, patch)?;
-    let serialized = serde_json::to_string_pretty(&Value::Object(fields.clone()))
-        .context("serialize patched settings")?;
-    let content = format!("{bom}{serialized}\n");
-    write_settings_file(path, &content)?;
+    if fields == original {
+        return Ok((revision, Value::Object(fields)));
+    }
+    for key in patch.keys() {
+        let value = fields.get(key);
+        if value == original.get(key) {
+            continue;
+        }
+        let json = crate::runtime::strip_json_comments(&body);
+        body = match value {
+            Some(value) => set_top_level_member(&body, &json, key, &serde_json::to_string(value)?)?,
+            None => remove_top_level_member(&body, &json, key)?
+                .context("find settings member to remove")?,
+        };
+    }
+    let content = format!("{bom}{body}");
+    save_edited_settings(path, &content)?;
     Ok((settings_revision_from_text(&content), Value::Object(fields)))
 }
 
@@ -1797,6 +1895,7 @@ pub fn edit_settings_value_at<T>(
     key: &str,
     edit: impl FnOnce(&mut Option<Value>) -> Result<T>,
 ) -> Result<T> {
+    let path = &resolve_settings_link(path)?;
     let _lock = lock_settings_file(path)?;
     let existing = read_settings_text(path)?;
     let (bom, body) = split_settings_bom(existing.as_deref().unwrap_or("{\n}\n"));
@@ -1814,13 +1913,7 @@ pub fn edit_settings_value_at<T>(
             remove_top_level_member(body, &json, key)?.context("find settings member to remove")?
         }
     };
-    parse_settings_object(&edited, path).context("validate updated settings")?;
-    ensure!(
-        (bom.len() + edited.len()) as u64 <= MAX_SETTINGS_BYTES,
-        "{} exceeds the 1 MiB settings limit",
-        path.display()
-    );
-    write_settings_file(path, &(bom.to_owned() + &edited))?;
+    save_edited_settings(path, &(bom.to_owned() + &edited))?;
     Ok(result)
 }
 
@@ -2781,7 +2874,8 @@ mod tests {
                 "steeringMode": "all",
                 "followUpMode": "one-at-a-time",
                 "compaction": {"enabled": false},
-                "retry": {"enabled": false}
+                "retry": {"enabled": false},
+                "codemode": {"workers": 16}
             }"#,
         )?;
         write_settings(
@@ -2794,7 +2888,9 @@ mod tests {
                     "steeringMode": "one-at-a-time",
                     "followUpMode": "all",
                     "compaction": {"reserveTokens": 16384},
-                    "retry": {"enabled": true}
+                    "retry": {"enabled": true},
+                    "codemode": {"workers": 1},
+                    "workflow": {"workers": 1}
                 }"#
             ),
         )?;
@@ -2816,6 +2912,9 @@ mod tests {
         assert_eq!(settings.session_defaults.follow_up_mode, QueueMode::All);
         assert!(!settings.session_defaults.auto_compaction_enabled);
         assert!(settings.session_defaults.auto_retry_enabled);
+        // The other projects of a Core use the same worker pools.
+        assert_eq!(settings.codemode_workers, Some(16));
+        assert_eq!(settings.workflow_workers, None);
         Ok(())
     }
 
@@ -2907,18 +3006,80 @@ mod tests {
         write_settings(outside.clone(), r#"{"defaultModel":"outside-model"}"#)?;
         let project = workspace.join(".vanora/settings.json");
         fs::create_dir_all(project.parent().unwrap())?;
-        symlink(outside, &project)?;
+        symlink(&outside, &project)?;
 
         let settings = VanoraSettings::load(&workspace, &user);
         assert_eq!(settings.default_model.as_deref(), Some("user-model"));
+        let patch = serde_json::json!({"defaultModel": "patched-model"});
+        let save = |path: &Path| {
+            patch_user_settings_at(path, &patch, None)?;
+            set_settings_value_at(path, "theme", Some(serde_json::json!("light")))
+        };
+        assert!(save(&project).is_err());
+        assert_eq!(
+            fs::read_to_string(outside)?,
+            r#"{"defaultModel":"outside-model"}"#
+        );
 
         fs::remove_file(&project)?;
         let inside = workspace.join("shared-settings.json");
         write_settings(inside.clone(), r#"{"defaultModel":"project-model"}"#)?;
-        symlink(inside, project)?;
+        symlink(&inside, &project)?;
 
         let settings = VanoraSettings::load(&workspace, &user);
         assert_eq!(settings.default_model.as_deref(), Some("project-model"));
+        // Saving changes the shared file. A new file in place of the link would hide it.
+        save(&project)?;
+        assert_eq!(fs::read_link(&project)?, inside);
+        assert_eq!(
+            read_settings_value_at(&inside)?,
+            serde_json::json!({"defaultModel": "patched-model", "theme": "light"})
+        );
+        Ok(())
+    }
+
+    // The apps save every settings change as a patch.
+    #[test]
+    fn a_patch_changes_only_the_members_it_names() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        let head = "\u{feff}{\n  // Shared by the team.\n  \"theme\":\"dark\", // easy to read\n";
+        write_settings(
+            path.clone(),
+            &format!(
+                "{head}  \"defaultModel\": \"old\",\n  \"images\": {{\"autoResize\": true, \"extra\": 1}}\n}}\n"
+            ),
+        )?;
+        let patch = serde_json::json!({
+            "defaultModel": null,
+            "images": {"autoResize": false},
+            "enabledModels": ["work/*"],
+        });
+        let (revision, values) = patch_user_settings_at(&path, &patch, None)?;
+        assert_eq!(
+            values,
+            serde_json::json!({
+                "theme": "dark",
+                "images": {"autoResize": false, "extra": 1},
+                "enabledModels": ["work/*"],
+            })
+        );
+        assert_eq!(read_settings_value_at(&path)?, values);
+        assert_eq!(settings_revision_at(&path)?, revision);
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.starts_with(head), "{saved}");
+
+        // A file above the limit could not be read again.
+        let patch = serde_json::json!({"theme": "x".repeat(MAX_SETTINGS_BYTES as usize)});
+        assert!(patch_user_settings_at(&path, &patch, None).is_err());
+        assert_eq!(fs::read_to_string(&path)?, saved);
+
+        for blank in ["", "\u{feff}"] {
+            write_settings(path.clone(), blank)?;
+            let patch = serde_json::json!({"theme": "light"});
+            patch_user_settings_at(&path, &patch, None)?;
+            assert_eq!(read_settings_value_at(&path)?, patch);
+        }
         Ok(())
     }
 

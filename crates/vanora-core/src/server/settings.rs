@@ -10,7 +10,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::protocol::PROTOCOL_VERSION;
-use crate::runtime::{patch_user_settings_at, read_settings_value_at, settings_revision_at};
+use crate::runtime::{
+    VanoraSettings, patch_user_settings_at, read_settings_value_at, settings_revision_at,
+};
 use crate::server::access::{AuthenticatedPrincipal, authenticate_host};
 use crate::server::http::session_http_error_response;
 use crate::server::{ServerState, SessionHttpError};
@@ -184,11 +186,17 @@ pub(crate) async fn patch_settings(
     };
     let expected = request.expected_revision;
     let patch = request.patch;
+    let user_scope = workspace.is_none();
     let result = tokio::task::spawn_blocking(move || {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        patch_user_settings_at(&path, &patch, expected.as_deref())
+        let saved = patch_user_settings_at(&path, &patch, expected.as_deref())?;
+        // The script worker pools belong to the whole Core, so their limits apply at once.
+        if user_scope && let Some(directory) = path.parent() {
+            VanoraSettings::read_for_user(directory).apply_worker_limits();
+        }
+        anyhow::Ok(saved)
     })
     .await;
     let result = match result {
@@ -227,6 +235,7 @@ pub(crate) async fn patch_settings(
                 ))
             } else if message.contains("settings patch")
                 || message.contains("settings limit")
+                || message.contains("outside the workspace")
                 || message.contains("must contain a JSON object")
                 || message.contains("parse ")
             {

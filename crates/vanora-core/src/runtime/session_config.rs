@@ -86,11 +86,10 @@ pub struct SessionDefaults {
     #[serde(default = "default_retry_max_agent_delay_ms")]
     pub retry_max_agent_delay_ms: u64,
     /// Tokens reserved below the model context window before auto-compaction.
-    /// Used directly, without Vanora's former half-window clamp.
+    /// Compaction fits this and the kept tail into a small window when it runs.
     #[serde(default = "default_compaction_reserve_tokens")]
     pub compaction_reserve_tokens: u64,
-    /// Approximate recent-token tail retained after compaction. Used directly,
-    /// without Vanora's former half-window clamp.
+    /// Approximate recent-token tail retained after compaction.
     #[serde(default = "default_compaction_keep_recent_tokens")]
     pub compaction_keep_recent_tokens: u64,
 }

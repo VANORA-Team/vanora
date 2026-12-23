@@ -508,7 +508,7 @@ pub struct ProviderRequestOptions {
     pub headers: Option<ProviderHeaders>,
     /// Calling client identity for User-Agent and provider attribution headers.
     pub identity: Option<ClientIdentity>,
-    /// HTTP timeout in milliseconds.
+    /// HTTP timeout in milliseconds. A streamed answer may take longer once it has started.
     pub timeout_ms: Option<u64>,
     /// Maximum retry attempts for adapters that support automatic retries.
     pub max_retries: Option<u32>,

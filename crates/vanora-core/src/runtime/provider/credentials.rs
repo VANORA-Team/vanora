@@ -1432,7 +1432,41 @@ fn read_auth_data(path: &Path) -> Result<Option<Value>> {
     Ok(Some(data))
 }
 
+/// Refresh a stored OAuth credential in a task of its own and return the new access token.
+///
+/// A provider that rotates refresh tokens has already invalidated the stored one when it answers.
+/// The caller can stop waiting at any moment, for example because its turn was cancelled, so the
+/// task goes on holding the file lock until the answer is saved.
 async fn refresh_provider_credential(
+    source_path: &Path,
+    target_path: &Path,
+    provider_id: &str,
+    observed_refresh_token: &str,
+    observed_client_id: Option<&str>,
+    radius_gateway: Option<&str>,
+) -> Result<String> {
+    let source_path = source_path.to_owned();
+    let target_path = target_path.to_owned();
+    let provider_id = provider_id.to_owned();
+    let observed_refresh_token = observed_refresh_token.to_owned();
+    let observed_client_id = observed_client_id.map(str::to_owned);
+    let radius_gateway = radius_gateway.map(str::to_owned);
+    tokio::spawn(async move {
+        refresh_and_save_credential(
+            &source_path,
+            &target_path,
+            &provider_id,
+            &observed_refresh_token,
+            observed_client_id.as_deref(),
+            radius_gateway.as_deref(),
+        )
+        .await
+    })
+    .await
+    .context("OAuth token refresh task failed")?
+}
+
+async fn refresh_and_save_credential(
     source_path: &Path,
     target_path: &Path,
     provider_id: &str,
@@ -1784,10 +1818,10 @@ pub(super) struct RefreshedToken {
 }
 
 impl RefreshedToken {
-    pub(super) fn new(access: String, refresh: String, expires: u64) -> Self {
+    pub(super) fn new(access: String, refresh: impl Into<Option<String>>, expires: u64) -> Self {
         Self {
             access,
-            refresh: Some(refresh),
+            refresh: refresh.into(),
             expires,
             fields: Map::new(),
             remove_fields: Vec::new(),
@@ -1802,6 +1836,20 @@ impl RefreshedToken {
             fields: Map::new(),
             remove_fields: Vec::new(),
         }
+    }
+}
+
+/// The new refresh token in a provider's answer. An answer may leave it out, and then the token
+/// used for the request stays valid. A value that is present but unusable is an error, because
+/// the provider may have replaced the old token.
+fn rotated_refresh_token(payload: &Value) -> Result<Option<String>> {
+    match payload.get("refresh_token") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .filter(|token| !token.trim().is_empty())
+            .map(|token| Some(token.to_owned()))
+            .context("OAuth refresh response has an invalid refresh token"),
     }
 }
 
@@ -1845,11 +1893,7 @@ async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedTok
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .context("Codex OAuth refresh response has no access token")?;
-    let refresh = payload
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .context("Codex OAuth refresh response has no refresh token")?;
+    let refresh = rotated_refresh_token(&payload)?;
     let expires_in = payload
         .get("expires_in")
         .and_then(Value::as_f64)
@@ -1859,11 +1903,7 @@ async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedTok
         .saturating_add((expires_in * 1000.0).round() as u128)
         .try_into()
         .context("Codex OAuth refresh expiry is out of range")?;
-    Ok(RefreshedToken::new(
-        access.to_owned(),
-        refresh.to_owned(),
-        expires,
-    ))
+    Ok(RefreshedToken::new(access.to_owned(), refresh, expires))
 }
 
 pub(super) fn now_millis() -> Result<u128> {
@@ -1885,7 +1925,7 @@ impl AuthFileLock {
         let deadline = Instant::now() + AUTH_LOCK_WAIT_LIMIT;
 
         loop {
-            match fs::create_dir(&path) {
+            let denied = match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     if lock_is_stale(&path) {
@@ -1896,28 +1936,45 @@ impl AuthFileLock {
                             {
                                 continue;
                             }
+                            Err(remove_error) if may_be_a_lock_in_removal(&remove_error) => {
+                                Some(remove_error)
+                            }
                             Err(remove_error) => {
                                 return Err(remove_error).with_context(|| {
                                     format!("remove stale credential lock at {}", path.display())
                                 });
                             }
                         }
+                    } else {
+                        None
                     }
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "timed out waiting for credential lock at {}",
-                            path.display()
-                        );
-                    }
-                    sleep(Duration::from_millis(100)).await;
                 }
+                Err(error) if may_be_a_lock_in_removal(&error) => Some(error),
                 Err(error) => {
                     return Err(error)
                         .with_context(|| format!("acquire credential lock at {}", path.display()));
                 }
+            };
+            if Instant::now() >= deadline {
+                // Access that is still denied after the whole wait is a real permission problem.
+                if let Some(error) = denied {
+                    return Err(error)
+                        .with_context(|| format!("acquire credential lock at {}", path.display()));
+                }
+                bail!(
+                    "timed out waiting for credential lock at {}",
+                    path.display()
+                );
             }
+            sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// Windows denies access to the name of a lock folder that another process has just removed,
+/// until the last handle to it is closed.
+fn may_be_a_lock_in_removal(error: &std::io::Error) -> bool {
+    cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied
 }
 
 impl Drop for AuthFileLock {
@@ -2539,6 +2596,87 @@ mod tests {
         assert!(error.to_string().contains("invalid_grant"), "{error:#}");
         assert!(request.is_some(), "the refresh endpoint must be called");
         assert_eq!(read_auth_data(&path)?.unwrap(), original);
+        Ok(())
+    }
+
+    // Cancelling a turn drops its request. The provider may have replaced the refresh token by
+    // then, so its answer has to reach the file, and the next caller must not refresh again.
+    #[tokio::test]
+    async fn a_refresh_is_saved_after_its_caller_stopped_waiting() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("auth.json");
+        write(
+            &path,
+            json!({"radius": {
+                "type": "oauth", "access": "old-access", "refresh": "old-refresh", "expires": 1
+            }}),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let gateway = format!("http://{}", listener.local_addr()?);
+        let refresh = || {
+            refresh_provider_credential(&path, &path, "radius", "old-refresh", None, Some(&gateway))
+        };
+
+        let (mut stream, _) = tokio::select! {
+            result = refresh() => panic!("the provider has not answered yet: {result:?}"),
+            accepted = listener.accept() => accepted?,
+        };
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !String::from_utf8_lossy(&request).contains("refresh_token=old-refresh") {
+            let count = stream.read(&mut chunk).await?;
+            assert!(count > 0, "the refresh ended together with its caller");
+            request.extend_from_slice(&chunk[..count]);
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{REFRESH_SUCCESS}",
+            REFRESH_SUCCESS.len()
+        );
+        stream.write_all(response.as_bytes()).await?;
+        stream.shutdown().await?;
+
+        // Nobody answers a second request.
+        assert_eq!(refresh().await?, "refreshed-access");
+        let stored = read_auth_data(&path)?.unwrap();
+        assert_eq!(stored["radius"]["refresh"], "rotated-refresh");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_refresh_token_keeps_the_stored_one() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("auth.json");
+        write(
+            &path,
+            json!({"radius": {
+                "type": "oauth", "access": "old-access", "refresh": "old-refresh", "expires": 1
+            }}),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let gateway = format!("http://{}", listener.local_addr()?);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(serve_token_once(
+            listener,
+            200,
+            r#"{"access_token":"refreshed-access","expires_in":3600}"#,
+            shutdown_rx,
+        ));
+
+        let access = refresh_provider_credential(
+            &path,
+            &path,
+            "radius",
+            "old-refresh",
+            None,
+            Some(&gateway),
+        )
+        .await?;
+        server.await?;
+
+        assert_eq!(access, "refreshed-access");
+        let stored = read_auth_data(&path)?.unwrap();
+        assert_eq!(stored["radius"]["access"], "refreshed-access");
+        assert_eq!(stored["radius"]["refresh"], "old-refresh");
         Ok(())
     }
 
