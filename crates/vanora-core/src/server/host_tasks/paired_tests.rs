@@ -302,6 +302,7 @@ async fn task_session_history_and_lifecycle_are_private_to_the_submitting_device
         let saved = crate::server::session_export::download_jsonl(
             State(state.clone()),
             AxumPath(session_text.clone()),
+            None,
             headers.clone(),
         )
         .await;

@@ -48,7 +48,7 @@ use tool_catalog::search_and_load_tools;
 use turn_output::{
     append_message, append_tool_result_message, emit_message_start_end, finish_cancelled,
     finish_cancelled_after_tool_turn, finish_cancelled_tool_batch, finish_plugin_reply,
-    tool_result_message, tool_result_message_with_details, unix_timestamp_ms,
+    record_room_chatter, tool_result_message, tool_result_message_with_details, unix_timestamp_ms,
 };
 pub(crate) use turn_output::{
     assistant_message_from_completion, synthetic_interrupted_tool_result,
@@ -344,6 +344,7 @@ pub(crate) struct SessionRunPermissions<'a> {
     pub(crate) resource_turn: &'a mut Option<crate::runtime::sandbox::resources::ResourceTurn>,
     pub(crate) control: Option<&'a crate::runtime::SessionPermissionControl>,
     pub(crate) executor_settings: &'a mut crate::runtime::session::CommandSandboxSettings,
+    pub(crate) multi_user: &'a crate::runtime::multi_user::MultiUserContext,
 }
 
 impl SessionRunPermissions<'_> {
@@ -368,6 +369,20 @@ impl SessionRunPermissions<'_> {
         executor: &mut Arc<dyn ToolCommandExecutor>,
         plan_approved: bool,
     ) {
+        // Copied rather than shared, so that work which is already running
+        // keeps the permissions it started with.
+        permissions.collaborator_run |= self.multi_user.is_collaborator_run();
+        if !permissions.multi_user_privacy && self.multi_user.is_privacy_enforced() {
+            // The first guest joined after the run had started. What the owner
+            // approved for the session was not meant for guests. A new approval
+            // lifetime would also stop the work that is already running.
+            grants.clear();
+            permissions.resources.clear();
+            permissions.multi_user_privacy = true;
+            workspace.set_privacy_filter(true);
+            executor.set_strip_sensitive_env(true);
+            self.publish(permissions);
+        }
         let changed = self
             .control
             .is_some_and(|control| control.refresh(permissions, grants));
@@ -376,10 +391,10 @@ impl SessionRunPermissions<'_> {
         if !changed && !plan_approved {
             return;
         }
-        if crate::runtime::session::executor_needs_update(
+        if crate::runtime::session::run_executor_needs_update(
             executor.as_ref(),
             *self.executor_settings,
-            permissions.effective_axes().into(),
+            permissions,
         ) {
             *self.executor_settings = crate::runtime::session::rebuild_command_executor_for_session(
                 tool_dir,
@@ -390,7 +405,7 @@ impl SessionRunPermissions<'_> {
                 permissions,
                 *self.executor_settings,
             );
-            executor.set_strip_sensitive_env(permissions.multi_user_privacy);
+            executor.set_strip_sensitive_env(permissions.protects_host_secrets());
         }
         // Leaving a read-only plan can re-enable scoped requests even if the
         // configured sandbox is also read-only and the executor stays put.
@@ -856,11 +871,6 @@ async fn run_prompt_body(
         catalog.retain_super_agent_tools(&super_agent_tools);
     }
     let starting_from_queue = prompt.is_none();
-    let continuing_assistant_tail = starting_from_queue
-        && messages.last().is_some_and(|message| {
-            matches!(message, Message::Assistant { .. })
-                && !compaction::is_checkpoint_message(message)
-        });
     let mut pending_wire_messages = Vec::new();
     let mut queued_for_turn = Vec::new();
     let mut retry_attempt = 0_u32;
@@ -949,44 +959,12 @@ async fn run_prompt_body(
                 return Ok(RunPromptOutcome::NoResponse);
             }
         }
-        if let Some(settings) = session_permissions.as_mut() {
-            settings.refresh(
-                permissions,
-                session_allowed_tools,
-                tool_dir,
-                tool_workspace,
-                command_executor,
-                false,
-            );
-        }
         let request_goal_id = goal.active().map(|goal| goal.id);
         let request_goal_revision =
             live_goals.map_or(0, crate::runtime::SessionGoalControl::revision);
         if let Some(control) = live_goals {
             control.begin_request(goal);
         }
-        // The catalog outlives a turn. Rebuild the shell schema after a
-        // permission change and before rendering any nested declarations.
-        let access_review = AccessReview::new(
-            interaction,
-            reviewer.is_some() && permissions.effective_axes().auto_review,
-        );
-        catalog.apply_sandbox_tools(permissions, access_review);
-        if catalog_allowlist.is_none() {
-            catalog.collect_search_tools(mcp);
-        }
-        let mut catalog = catalog.for_turn(
-            tool_dir,
-            permissions,
-            !session_id.is_empty() && subagent_config.team.available(),
-        );
-        let mut tool_specs = catalog.for_provider(
-            messages,
-            mcp,
-            subagent_config.codemode_inline_budget,
-            provider,
-        );
-        let mut turn_tool_mask = None;
         // The team is read at every turn: the agent may have joined one during the run.
         if let Some(queue) = queue
             && !session_id.is_empty()
@@ -1025,7 +1003,9 @@ async fn run_prompt_body(
             && let Some(queue) = queue
         {
             if queued_for_turn.is_empty() {
-                let allow_follow_up = (turn == 1 && continuing_assistant_tail)
+                // A pass that starts from the queue has no other work that a
+                // follow-up would have to wait for.
+                let allow_follow_up = (turn == 1 && starting_from_queue)
                     || (turn == start_turn && start_with_follow_up);
                 queued_for_turn = queue
                     .take_inputs_for_turn(
@@ -1046,9 +1026,12 @@ async fn run_prompt_body(
             }
             if turn == 1
                 && starting_from_queue
-                && queued_for_turn.is_empty()
                 && pending_wire_messages.is_empty()
+                && queued_for_turn
+                    .iter()
+                    .all(|input| input.intent == crate::protocol::MessageIntent::ChatOnly)
             {
+                record_room_chatter(&mut queued_for_turn, messages, persist, sink)?;
                 if cancellation.is_cancelled() {
                     sink(AgentEvent::AgentCancelled)?;
                     return Ok(RunPromptOutcome::Cancelled);
@@ -1057,6 +1040,14 @@ async fn run_prompt_body(
             }
             if !queued_for_turn.is_empty() {
                 working_on_goal_alone = false;
+            }
+            if let Some(multi_user) = multi_user {
+                for input in &queued_for_turn {
+                    // Room chatter asks nothing of the agent.
+                    if input.intent != crate::protocol::MessageIntent::ChatOnly {
+                        multi_user.note_run_input(input.author.as_ref());
+                    }
+                }
             }
             if queued_for_turn
                 .iter()
@@ -1067,6 +1058,40 @@ async fn run_prompt_body(
                 settings.publish(permissions);
             }
         }
+        // Whose input this request answers decides what it may do, so the
+        // permissions and the tools that depend on them come after that input.
+        if let Some(settings) = session_permissions.as_mut() {
+            settings.refresh(
+                permissions,
+                session_allowed_tools,
+                tool_dir,
+                tool_workspace,
+                command_executor,
+                false,
+            );
+        }
+        // The catalog outlives a turn. Rebuild the shell schema after a
+        // permission change and before rendering any nested declarations.
+        let access_review = AccessReview::new(
+            interaction,
+            reviewer.is_some() && permissions.effective_axes().auto_review,
+        );
+        catalog.apply_sandbox_tools(permissions, access_review);
+        if catalog_allowlist.is_none() {
+            catalog.collect_search_tools(mcp);
+        }
+        let mut catalog = catalog.for_turn(
+            tool_dir,
+            permissions,
+            !session_id.is_empty() && subagent_config.team.available(),
+        );
+        let mut tool_specs = catalog.for_provider(
+            messages,
+            mcp,
+            subagent_config.codemode_inline_budget,
+            provider,
+        );
+        let mut turn_tool_mask = None;
         // A request follows from here on. The results of the previous calls
         // are all in place, and the input this turn adds comes after the notice.
         if plugin_takeover.is_none() {
@@ -2630,13 +2655,7 @@ async fn run_prompt_body(
                         .iter()
                         .all(|input| input.intent == crate::protocol::MessageIntent::ChatOnly)
                     {
-                        for input in queued_for_turn.drain(..) {
-                            let message = input.into_message_with_class(Some(
-                                crate::protocol::RoomMessageClass::Chitchat,
-                            ));
-                            append_message(messages, message.clone(), persist)?;
-                            emit_message_start_end(&message, sink)?;
-                        }
+                        record_room_chatter(&mut queued_for_turn, messages, persist, sink)?;
                         continue;
                     }
                     turn = turn.saturating_add(1);

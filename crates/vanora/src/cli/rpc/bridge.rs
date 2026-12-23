@@ -241,11 +241,24 @@ impl Bridge<'_> {
             self.outstanding += 1;
         }
         match &record {
-            RpcInputRecord::Command(RpcCommand::Prompt {
-                id: Some(id),
-                message,
-                ..
-            }) => {
+            // Without a run to join, the last two start one like a prompt.
+            RpcInputRecord::Command(
+                RpcCommand::Prompt {
+                    id: Some(id),
+                    message,
+                    ..
+                }
+                | RpcCommand::Steer {
+                    id: Some(id),
+                    message,
+                    ..
+                }
+                | RpcCommand::FollowUp {
+                    id: Some(id),
+                    message,
+                    ..
+                },
+            ) => {
                 self.prompts.insert(id.clone(), message.clone());
                 self.unanswered_prompts.insert(id.clone());
             }
@@ -290,10 +303,11 @@ impl Bridge<'_> {
                 {
                     return Ok(Signal::Internal(response));
                 }
-                let answered_prompt = (response.command == "prompt")
-                    .then(|| response.id.clone())
-                    .flatten();
-                if answered_prompt.is_some() {
+                let answered_prompt = response
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| self.unanswered_prompts.remove(id));
+                if response.command == "prompt" && response.id.is_some() {
                     // The Core names the run a prompt started; a stdio
                     // client's prompt reply never has.
                     strip_run_id(&mut response);
@@ -309,8 +323,7 @@ impl Bridge<'_> {
                 if let Some(event) = tree_event {
                     write_record(&self.output, &RpcOutputRecord::Event(event))?;
                 }
-                if let Some(id) = answered_prompt {
-                    self.unanswered_prompts.remove(&id);
+                if answered_prompt {
                     self.release_held_events(false)?;
                 }
             }

@@ -1066,7 +1066,7 @@ impl SessionPermissions {
             Some("Resource grants require an active sandbox.")
         } else if !host.workspace_trusted {
             Some("Resource grants require a trusted workspace.")
-        } else if self.host_task_checkout.is_some() || self.multi_user_privacy {
+        } else if self.host_task_checkout.is_some() || self.protects_host_secrets() {
             Some("This delegated or private session cannot request sandbox resources.")
         } else if self.plan.is_active() {
             Some("Resource grants are unavailable while planning.")

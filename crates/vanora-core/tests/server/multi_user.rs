@@ -799,6 +799,120 @@ async fn targeted_ask_and_owner_only_permission_enforce_author_permissions() {
 }
 
 #[tokio::test]
+async fn a_guest_who_steers_the_owners_run_limits_the_workers_it_starts() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    expose_full_tool_catalog(directory.path());
+    std::fs::write(directory.path().join("notes.txt"), "hello world").unwrap();
+    // A run with full access never asks, so there the rule refuses the read.
+    std::fs::write(
+        directory.path().join(".vanora").join("permissions.json"),
+        json!({ "ask": ["Read(notes.txt)"] }).to_string(),
+    )
+    .unwrap();
+
+    let final_reply = "The explorer finished.";
+    let env = TestEnv::start_with_reply(directory.path(), PermissionMode::Allow, move |request| {
+        let last = request["messages"].as_array().unwrap().last().unwrap();
+        match last["tool_call_id"].as_str() {
+            Some("call_delegate_explorer") => sse_text("I asked the explorer to read notes.txt."),
+            Some("call_read_notes") => sse_text("notes.txt says hello world."),
+            _ => match last["content"].as_str().unwrap_or_default() {
+                // The answer to the owner takes until somebody interrupts it.
+                text if text.contains("Look around") => {
+                    Body::from_stream(futures_util::stream::pending::<std::io::Result<String>>())
+                }
+                "Read notes.txt and summarize it." => {
+                    sse_tool_call("call_read_notes", "read", json!({"path":"notes.txt"}))
+                }
+                text if text.contains("notes.txt says hello world.") => sse_text(final_reply),
+                _ => sse_tool_call(
+                    "call_delegate_explorer",
+                    "agent",
+                    json!({"agent":"explorer", "task":"Read notes.txt and summarize it."}),
+                ),
+            },
+        }
+    })
+    .await;
+
+    let owner = env.owner();
+    let session = owner.create_session().await.unwrap();
+    let alice_grant = owner
+        .create_session_grant_with_options(
+            &session,
+            RemoteGrantPermission::Message,
+            None,
+            Some("Alice"),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut owner_ws = TestSocket::connect(&owner, &session).await;
+    let mut alice_ws = TestSocket::connect(&env.peer(&alice_grant.bearer_token), &session).await;
+
+    let started = owner_ws
+        .command(
+            "owner-prompt",
+            RpcCommand::Prompt {
+                id: Some("owner-prompt".to_owned()),
+                message: "Look around.".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: Some(MessageIntent::Command),
+            },
+        )
+        .await;
+    assert!(started.success, "{started:?}");
+    let steered = alice_ws
+        .command(
+            "alice-steer",
+            RpcCommand::Steer {
+                id: Some("alice-steer".to_owned()),
+                message: "Summarize the notes.".to_owned(),
+                images: Vec::new(),
+            },
+        )
+        .await;
+    assert!(steered.success, "{steered:?}");
+
+    let permission = owner_ws
+        .receive("approval of the read", |record| match record {
+            RpcOutputRecord::InteractionRequest(request) => Some(request),
+            _ => None,
+        })
+        .await;
+    let InteractionKind::Permission {
+        owner_only,
+        requested_by,
+        ..
+    } = &permission.kind
+    else {
+        panic!("expected Permission, got {:?}", permission.kind);
+    };
+    assert!(*owner_only);
+    assert_eq!(
+        requested_by.as_ref().map(|author| author.name.as_str()),
+        Some("Alice")
+    );
+    let approved = owner_ws
+        .command(
+            "owner-approve",
+            RpcCommand::ReplyInteraction {
+                id: Some("owner-approve".to_owned()),
+                interaction_id: permission.id,
+                response: InteractionResponse::Permission(PermissionDecision::AllowOnce),
+            },
+        )
+        .await;
+    assert!(approved.success, "{approved:?}");
+    owner_ws.wait_for_reply(final_reply).await;
+
+    alice_ws.close().await;
+    owner_ws.close().await;
+    env.shutdown().await;
+}
+
+#[tokio::test]
 async fn multi_user_privacy_denies_secret_files_and_redacts_host_secrets() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     expose_full_tool_catalog(directory.path());

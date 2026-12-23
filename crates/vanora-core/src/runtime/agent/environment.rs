@@ -351,7 +351,7 @@ impl Environment<'_> {
             .filter(|root| {
                 let path = ToolPath::new(root.to_string_lossy().into_owned());
                 self.workspace.file_system.local_path(&path).is_some()
-                    && !(self.permissions.multi_user_privacy
+                    && !(self.permissions.protects_host_secrets()
                         && crate::runtime::privacy::is_privacy_protected_path(root))
             })
             .cloned()

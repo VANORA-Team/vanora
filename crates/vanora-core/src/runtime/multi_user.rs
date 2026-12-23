@@ -50,6 +50,9 @@ struct MultiUserState {
     known_authors: HashMap<String, MessageAuthor>,
     has_collaborator_grants: bool,
     active_trigger_author: Option<MessageAuthor>,
+    /// Whether the active run is a collaborator's; see
+    /// [`MultiUserContext::note_run_input`].
+    collaborator_run: bool,
     /// Optional explicit override used by tests or callers to force multi-user
     /// coordination without opening extra sockets.
     forced_active: bool,
@@ -132,7 +135,52 @@ impl MultiUserContext {
                 .known_authors
                 .insert(author.id.clone(), author.clone());
         }
+        state.collaborator_run = author.as_ref().is_some_and(is_collaborator);
         state.active_trigger_author = author;
+    }
+
+    /// Record that the active run takes in something `author` wrote.
+    ///
+    /// Anybody but the owner makes it a collaborator's run, as if they had
+    /// started it: requests name them, and the permissions of the session no
+    /// longer apply in full. It stays one until it ends, because everything
+    /// the model does later builds on that input.
+    pub(crate) fn note_run_input(&self, author: Option<&MessageAuthor>) {
+        let Some(author) = author.filter(|author| is_collaborator(author)) else {
+            return;
+        };
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .known_authors
+            .insert(author.id.clone(), author.clone());
+        if !state
+            .active_trigger_author
+            .as_ref()
+            .is_some_and(is_collaborator)
+        {
+            state.active_trigger_author = Some(author.clone());
+        }
+        state.collaborator_run = true;
+    }
+
+    /// Make the active run a collaborator's from its start, because it goes on
+    /// with the results of one.
+    pub(crate) fn continue_collaborator_run(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .collaborator_run = true;
+    }
+
+    /// Whether somebody other than the owner takes part in the active run.
+    pub(crate) fn is_collaborator_run(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .collaborator_run
     }
 
     /// Participant whose message initiated the current turn, if known.
@@ -287,6 +335,12 @@ impl MultiUserContext {
             available.join(", ")
         );
     }
+}
+
+/// Whether what `author` writes makes a run a collaborator's. That is everybody
+/// but the owner, the owner's paired devices included.
+fn is_collaborator(author: &MessageAuthor) -> bool {
+    !author.role.is_owner()
 }
 
 /// Strip optional `/chat ` or `/advise ` shortcuts and combine them with any

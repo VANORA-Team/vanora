@@ -121,6 +121,7 @@ pub(crate) struct ServerState {
     pub(crate) provider_auth: Arc<tokio::sync::Semaphore>,
     pub(crate) grant_revocations: broadcast::Sender<SessionGrantId>,
     saved_sessions: Arc<Mutex<SavedSessionCache>>,
+    pub(crate) downloads: Arc<session_export::DownloadSlots>,
     pub(crate) local_plugins: LocalPluginRegistry,
     pub(crate) ws_queues: Arc<ConnectionQueueMetrics>,
 }
@@ -169,6 +170,7 @@ pub(crate) fn lan_state_for_test(
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
+        downloads: Arc::default(),
         local_plugins,
         ws_queues: Arc::new(ConnectionQueueMetrics::default()),
     })
@@ -446,6 +448,7 @@ pub async fn serve_inner(
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
+        downloads: Arc::default(),
         local_plugins,
         ws_queues: Arc::new(ConnectionQueueMetrics::default()),
     };

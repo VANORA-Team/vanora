@@ -291,15 +291,17 @@ fn withdraw_interaction(events: &SessionEventHub, pending: &PendingInteractions,
     ));
 }
 
+/// Drop the pending requests of a turn or conversation that ended. A question
+/// that can still be answered later, and a request of background work, outlive
+/// their turn but not their conversation.
 pub(super) fn close_pending_interactions(
     pending: &PendingInteractions,
     events: &SessionEventHub,
-    session_closing: bool,
+    conversation_ended: bool,
 ) {
     let mut pending = mutex_lock(pending);
-    pending.closed = session_closing;
     pending.requests.retain(|id, entry| {
-        if !session_closing
+        if !conversation_ended
             && (entry.request.is_deferred() || entry.request.is_background())
             && entry.request.is_pending()
         {

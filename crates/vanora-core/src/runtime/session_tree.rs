@@ -1126,6 +1126,18 @@ impl AgentSession {
         target: EntryId,
         options: NavigateTreeOptions,
     ) -> Result<NavigateTreeResult> {
+        self.navigate_tree_with_cancel(target, options, &CancellationToken::new())
+            .await
+    }
+
+    /// [`Self::navigate_tree`], which fails and leaves the tree where it was if
+    /// `cancellation` stops the summary.
+    pub async fn navigate_tree_with_cancel(
+        &mut self,
+        target: EntryId,
+        options: NavigateTreeOptions,
+        cancellation: &CancellationToken,
+    ) -> Result<NavigateTreeResult> {
         if self.queue.snapshot().running {
             anyhow::bail!(
                 "Wait for the current response to finish before navigating the session tree."
@@ -1162,14 +1174,14 @@ impl AgentSession {
                 &snapshot, old_leaf, new_leaf,
             )?;
         let generated = if options.summarize && !entries_to_summarize.is_empty() {
-            let cancellation = CancellationToken::new();
+            let _active = CompactionActivityGuard::enter(&self.compaction_active);
             Some(
                 agent::branch_summary::generate_branch_summary(
                     &self.provider,
                     &entries_to_summarize,
                     options.custom_instructions.as_deref(),
                     options.replace_instructions,
-                    &cancellation,
+                    cancellation,
                     &self.request_options,
                     self.auto_retry_enabled,
                     self.retry_policy,

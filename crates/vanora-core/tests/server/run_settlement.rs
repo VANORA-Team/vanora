@@ -22,8 +22,9 @@ use tokio::{
     time::timeout,
 };
 use vanora_core::protocol::{
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, SessionEventEnvelope,
-    SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse, StreamingBehavior,
+    NavigateTreeOptions, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
+    SessionEventEnvelope, SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse,
+    StreamingBehavior,
 };
 use vanora_core::remote::{
     RemoteGrantPermission, RemotePeer, RemoteSessionReader, RemoteSessionWriter,
@@ -925,6 +926,8 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
         completion("Steered answer.", Some(pause_steered)),
         completion(FINAL_TEXT, None),
         completion(PARTIAL_TEXT, Some(pause_aborted)),
+        completion(FINAL_TEXT, None),
+        completion(FINAL_TEXT, None),
     ])));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -1137,9 +1140,165 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     assert_eq!(cleared, json!({ "steering": [], "followUp": [retained] }));
     assert_queue_event(&mut view_reader, 0, 0, false).await;
     assert_queue_snapshot(&snapshot(&viewer, &session_id).await, 0, 0, false);
+
+    // Without a run to join, each message starts its own.
+    let idle = ["Steer the idle session.", "Follow up in the idle session."];
+    for command in [
+        RpcCommand::Steer {
+            id: Some("idle-steer".into()),
+            message: idle[0].into(),
+            images: Vec::new(),
+        },
+        RpcCommand::FollowUp {
+            id: Some("idle-follow-up".into()),
+            message: idle[1].into(),
+            images: Vec::new(),
+            intent: None,
+        },
+    ] {
+        let id = command.id().expect("command ID").to_owned();
+        let accepted = request_success(&mut writer, &mut reader, command).await;
+        assert_eq!(accepted["disposition"], "queued");
+        let run_id = accepted["runId"].as_str().expect("run of the message");
+        settlement(&mut view_reader, &id, run_id, SessionRunOutcome::Completed).await;
+    }
+    let settled = snapshot(&viewer, &session_id).await;
+    assert_queue_snapshot(&settled, 0, 0, false);
+    let user_messages = settled
+        .entries
+        .entries
+        .iter()
+        .filter(|entry| entry["data"]["type"] == "user_at")
+        .filter_map(|entry| entry["data"]["payload"]["text"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(user_messages[user_messages.len() - 2..], idle);
     assert!(replies.lock().expect("model replies").is_empty());
     writer.close().await.expect("close owner");
     view_writer.close().await.expect("close viewer");
+    server.stop().await;
+    model_task.abort();
+    let _ = model_task.await;
+}
+
+#[tokio::test]
+async fn aborting_a_branch_summary_leaves_the_session_tree_as_it_was() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let (hold_summary, pause) = oneshot::channel();
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        completion("The first answer.", None),
+        completion(PARTIAL_TEXT, Some(pause)),
+        completion(FINAL_TEXT, None),
+    ])));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind model stub");
+    let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (requests, mut model_requests) = mpsc::unbounded_channel();
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(capture_model_reply))
+        .with_state((Arc::clone(&replies), requests));
+    let model_task = tokio::spawn(async move { axum::serve(listener, routes).await });
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().expect("DeepSeek provider");
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+
+    let server = TestServer::start(directory.path(), config).await;
+    let owner = server.peer(OWNER_TOKEN);
+    let session_id = owner.create_session().await.expect("create session");
+    let (mut writer, mut reader) = owner
+        .connect_session(&session_id)
+        .await
+        .expect("connect client")
+        .into_parts();
+    let (mut watcher, mut events) = owner
+        .connect_session(&session_id)
+        .await
+        .expect("connect watcher")
+        .into_parts();
+    let first = prompt(&mut writer, &mut reader, "first").await;
+    settlement(&mut events, "first", &first, SessionRunOutcome::Completed).await;
+    model_requests.recv().await.expect("request of the prompt");
+    let before = snapshot(&owner, &session_id).await;
+    let target = before
+        .entries
+        .entries
+        .iter()
+        .find(|entry| entry["data"]["type"] == "user_at")
+        .and_then(|entry| entry["id"].as_str())
+        .expect("entry of the prompt");
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::NavigateTree {
+            id: Some("navigate".into()),
+            entry_id: target.into(),
+            options: NavigateTreeOptions {
+                summarize: true,
+                ..NavigateTreeOptions::default()
+            },
+        }))
+        .await
+        .expect("navigate");
+    model_requests.recv().await.expect("request of the summary");
+    // The session answers while the model writes, and keeps a prompt for later.
+    let during = snapshot(&owner, &session_id).await;
+    assert_eq!(during.entries, before.entries);
+    for command in [
+        RpcCommand::Prompt {
+            id: Some("next".into()),
+            message: "Go on.".into(),
+            images: Vec::new(),
+            streaming_behavior: None,
+            intent: None,
+        },
+        RpcCommand::Abort {
+            id: Some("stop".into()),
+        },
+    ] {
+        writer
+            .send_record(RpcInputRecord::Command(command))
+            .await
+            .expect("send RPC");
+    }
+    let mut answers = Vec::new();
+    receive(&mut reader, "three replies", |record| {
+        if let RpcOutputRecord::Response(response) = record {
+            answers.push(response);
+        }
+        (answers.len() == 3).then_some(())
+    })
+    .await;
+    let answer = |id: &str| {
+        answers
+            .iter()
+            .find(|answer| answer.id.as_deref() == Some(id))
+            .expect("reply")
+    };
+    assert!(!answer("navigate").success);
+    assert!(answer("stop").success);
+    let next = &answer("next").data.as_ref().expect("prompt result")["runId"];
+    settlement(
+        &mut events,
+        "next",
+        next.as_str().expect("prompt run ID"),
+        SessionRunOutcome::Completed,
+    )
+    .await;
+
+    // The next turn follows the old one, with nothing between them.
+    let after = snapshot(&owner, &session_id).await.entries.entries;
+    let (kept, added) = after.split_at(before.entries.entries.len());
+    assert_eq!(kept, before.entries.entries);
+    assert_eq!(
+        added[0]["parent_id"],
+        json!(before.entries.leaf_id),
+        "{added:?}"
+    );
+    drop(hold_summary);
+    assert!(replies.lock().expect("model replies").is_empty());
+    writer.close().await.expect("close client");
+    watcher.close().await.expect("close watcher");
     server.stop().await;
     model_task.abort();
     let _ = model_task.await;

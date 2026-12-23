@@ -99,6 +99,8 @@ pub struct AgentSession {
     /// Multi-user room coordination state shared with the interaction channel
     /// and server worker.
     pub(crate) multi_user: Arc<crate::runtime::multi_user::MultiUserContext>,
+    /// Whether background work of a collaborator's run can still report back.
+    pub(crate) collaborator_work: bool,
     /// Output and payload redactor seeded with host environment secrets and
     /// active credentials.
     pub(crate) redactor: Arc<crate::runtime::privacy::SecretRedactor>,
@@ -272,12 +274,16 @@ impl SessionPermissionControl {
         state: &mut ActivePermissionState,
         permission: &SessionPermissions,
     ) {
+        // Clients see, and the owner changes, what the session is set to. The
+        // limits of a collaborator's run are not part of that.
+        let mut permission = permission.clone();
+        permission.collaborator_run = false;
         *self
             .sandbox_capabilities
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             permission.sandbox_capabilities(self.sandbox_review);
-        state.permission = permission.clone();
+        state.permission = permission;
     }
 }
 
@@ -459,6 +465,21 @@ pub(crate) fn executor_needs_update(
             .confinement()
             .sandbox_mode()
             .is_some_and(|actual| actual != desired.mode)
+}
+
+/// [`executor_needs_update`] for a run, which a collaborator can take part in.
+pub(crate) fn run_executor_needs_update(
+    executor: &dyn ToolCommandExecutor,
+    cached: CommandSandboxSettings,
+    permission: &SessionPermissions,
+) -> bool {
+    // Without a sandbox, the owner approves each command of a collaborator's
+    // run. Moving the run into a sandbox instead would end the processes that
+    // the owner left running.
+    if permission.withholds_full_access() && !executor.confinement().is_sandboxed() {
+        return false;
+    }
+    executor_needs_update(executor, cached, permission.effective_axes().into())
 }
 
 fn executor_needs_network_update(
@@ -847,6 +868,7 @@ impl AgentSession {
             settings: None,
             workspace_resource_options: None,
             multi_user,
+            collaborator_work: false,
             redactor,
         };
         session.queue.set_plugins(plugins);
@@ -1217,7 +1239,8 @@ impl AgentSession {
         let subagent_root = self.tool_dir.clone();
         let subagent_ws = self.tool_workspace.clone();
         let subagent_exec = Arc::clone(&self.command_executor);
-        let subagent_perm = crate::runtime::tools::ChildPermission::inherit(&self.permission);
+        let subagent_permission = self.permission.clone();
+        let subagent_multi_user = Arc::clone(&self.multi_user);
         let subagent_interaction = self.interaction.clone();
         let subagent_allowed = self.session_allowed_tools.clone();
         let mut subagent_cfg = self.subagent_config.clone();
@@ -1234,7 +1257,11 @@ impl AgentSession {
             let root = subagent_root.clone();
             let ws = subagent_ws.clone();
             let exec = Arc::clone(&subagent_exec);
-            let perm = subagent_perm.clone();
+            // A collaborator can join the run after the plugin got its callbacks.
+            let mut permission = subagent_permission.clone();
+            permission.collaborator_run = subagent_multi_user.is_collaborator_run();
+            permission.multi_user_privacy |= subagent_multi_user.is_privacy_enforced();
+            let perm = crate::runtime::tools::ChildPermission::inherit(&permission);
             let interaction = subagent_interaction.clone();
             let allowed = subagent_allowed.clone();
             let cfg = subagent_cfg.clone();

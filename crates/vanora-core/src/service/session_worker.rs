@@ -51,7 +51,8 @@ use interaction::{
     handle_host_coordination_reply, interaction_reply_response, resolve_interaction,
 };
 use operations::{
-    DetachedBash, RunBashParams, RunCompactParams, record_finished_bash, run_bash, run_compact,
+    DetachedBash, RunBashParams, RunCompactParams, ServeParams, record_finished_bash, run_bash,
+    run_compact, serve_during,
 };
 pub(crate) use snapshot::{capture_session_snapshot, session_is_busy};
 use snapshot::{queue_status_from_snapshot, session_read_response};
@@ -687,21 +688,45 @@ pub(crate) async fn run_worker(
                     .await;
                     continue 'worker;
                 }
-                RpcInputRecord::Command(RpcCommand::Prompt {
-                    id,
-                    message,
-                    images,
-                    intent,
-                    ..
-                }) => {
+                // Steering and follow-ups that find no run to join start one, as
+                // a client can send them while the run it saw is just ending.
+                RpcInputRecord::Command(
+                    command @ (RpcCommand::Prompt { .. }
+                    | RpcCommand::Steer { .. }
+                    | RpcCommand::FollowUp { .. }),
+                ) => {
+                    let command_name = command.command_name();
+                    let (id, message, images, intent) = match command {
+                        RpcCommand::Prompt {
+                            id,
+                            message,
+                            images,
+                            intent,
+                            ..
+                        }
+                        | RpcCommand::FollowUp {
+                            id,
+                            message,
+                            images,
+                            intent,
+                        } => (id, message, images, intent),
+                        // Steering always addresses the agent, never the room.
+                        RpcCommand::Steer {
+                            id,
+                            message,
+                            images,
+                        } => (id, message, images, Some(MessageIntent::Command)),
+                        _ => unreachable!("matched a command that starts a run"),
+                    };
                     let images = match parse_image_contents(&images) {
                         Ok(images) => images,
                         Err(error) => {
-                            send_failure(request.response, id, "prompt", format!("{error:#}"));
+                            send_failure(request.response, id, command_name, format!("{error:#}"));
                             continue 'worker;
                         }
                     };
                     RunInput::Prompt {
+                        command: command_name,
                         message,
                         images,
                         author: caller_auth.author,
@@ -774,18 +799,53 @@ pub(crate) async fn run_worker(
                                 | RpcCommand::Fork { .. }
                                 | RpcCommand::Clone { .. }
                         );
-                    let response = handle_idle_command(
-                        command,
-                        caller_auth.author,
-                        caller_auth.history_format,
-                        in_place_sessions,
-                        &mut agent,
-                        &queue,
-                        session_reader.as_ref(),
-                        &events,
-                        &mut model_snapshot,
-                    )
-                    .await;
+                    let summarizes = matches!(&command, RpcCommand::NavigateTree { options, .. }
+                    if options.summarize);
+                    let mut abort_responses = AbortResponses::new();
+                    let response = if summarizes {
+                        let cancellation = CancellationToken::new();
+                        let detached_bash = detached_bash(&agent);
+                        let multi_user = agent.multi_user_context();
+                        let (response, aborts) = serve_during(
+                            Box::pin(session_tree_mutation_response(
+                                &command,
+                                &mut agent,
+                                &cancellation,
+                            )),
+                            ServeParams {
+                                abort: || cancellation.cancel(),
+                                refusal: None,
+                                queue: &queue,
+                                commands: &mut commands,
+                                deferred_runtime: &mut deferred_runtime,
+                                pending: &pending,
+                                events: &events,
+                                session_reader: session_reader.as_ref(),
+                                session_name: &session_name,
+                                shutdown: &mut shutdown,
+                                model_snapshot: &model_snapshot,
+                                detached_bash,
+                                subagent_control: &subagent_control,
+                                permission_control: None,
+                                multi_user: &multi_user,
+                            },
+                        )
+                        .await;
+                        abort_responses = aborts;
+                        Ok(response.map(RpcOutputRecord::Response))
+                    } else {
+                        handle_idle_command(
+                            command,
+                            caller_auth.history_format,
+                            in_place_sessions,
+                            &mut agent,
+                            &queue,
+                            session_reader.as_ref(),
+                            &events,
+                            &mut model_snapshot,
+                        )
+                        .await
+                    };
                     sync_agent_state(&agent, &events);
                     let goal_applied = matches!(&response, Ok(Some(RpcOutputRecord::Response(reply))) if reply.success);
                     if replaces_conversation && goal_applied {
@@ -805,6 +865,9 @@ pub(crate) async fn run_worker(
                     if let Some(event) = tree_event {
                         close_pending_interactions(&pending, &events, false);
                         let _ = events.publish(RpcOutputRecord::Event(event));
+                    }
+                    for (id, response) in abort_responses {
+                        send_response(response, RpcResponse::success(id, "abort", None));
                     }
                     drop(operation_guard);
                     if !starts_goal
@@ -932,6 +995,7 @@ pub(crate) async fn run_worker(
     }
     queue.abort();
     queue.wait_for_idle().await;
+    mutex_lock(&pending).closed = true;
     close_pending_interactions(&pending, &events, true);
     // An agent that waits for an answer gets none any more.
     agent.shut_down_subagents().await;
@@ -1265,7 +1329,6 @@ async fn replace_conversation(
 #[allow(clippy::too_many_arguments)]
 async fn handle_idle_command(
     command: RpcCommand,
-    caller_author: Option<MessageAuthor>,
     history_format: crate::runtime::session_rpc::SessionHistoryFormat,
     in_place_sessions: bool,
     agent: &mut AgentSession,
@@ -1275,62 +1338,6 @@ async fn handle_idle_command(
     model_snapshot: &mut RpcModelSnapshot,
 ) -> Result<Option<RpcOutputRecord>, String> {
     match command {
-        RpcCommand::Steer {
-            id,
-            message,
-            images,
-        } => {
-            let images = match parse_image_contents(&images) {
-                Ok(images) => images,
-                Err(error) => {
-                    return Ok(Some(failure(id, "steer", format!("{error:#}"))));
-                }
-            };
-            let disposition = match queue
-                .steer_with_raw_images_authored(message, images, caller_author)
-                .await
-            {
-                Ok(disposition) => disposition,
-                Err(error) => return Ok(Some(failure(id, "steer", format!("{error:#}")))),
-            };
-            Ok(Some(success(
-                id,
-                "steer",
-                Some(json!({ "disposition": disposition })),
-            )))
-        }
-        RpcCommand::FollowUp {
-            id,
-            message,
-            images,
-            intent,
-        } => {
-            let images = match parse_image_contents(&images) {
-                Ok(images) => images,
-                Err(error) => {
-                    return Ok(Some(failure(id, "follow_up", format!("{error:#}"))));
-                }
-            };
-            let disposition = match queue
-                .follow_up_with_raw_images_authored(
-                    message,
-                    images,
-                    caller_author,
-                    intent.unwrap_or_default(),
-                )
-                .await
-            {
-                Ok(disposition) => disposition,
-                Err(error) => {
-                    return Ok(Some(failure(id, "follow_up", format!("{error:#}"))));
-                }
-            };
-            Ok(Some(success(
-                id,
-                "follow_up",
-                Some(json!({ "disposition": disposition })),
-            )))
-        }
         RpcCommand::Abort { id } => {
             queue.abort();
             Ok(Some(success(id, "abort", None)))
@@ -1620,9 +1627,10 @@ async fn handle_idle_command(
         command @ (RpcCommand::SetEntryLabel { .. }
         | RpcCommand::NavigateTree { .. }
         | RpcCommand::Checkpoint { .. }) => {
-            let response = session_tree_mutation_response(&command, agent)
-                .await
-                .expect("matched session tree mutation");
+            let response =
+                session_tree_mutation_response(&command, agent, &CancellationToken::new())
+                    .await
+                    .expect("matched session tree mutation");
             Ok(Some(RpcOutputRecord::Response(response)))
         }
         RpcCommand::SetGoal { id, input } => match agent.apply_goal_action(&input) {
@@ -1788,7 +1796,9 @@ async fn handle_idle_command(
             )
             .expect("matched session read command"),
         ))),
-        RpcCommand::Prompt { .. } => unreachable!("prompt is dispatched separately"),
+        RpcCommand::Prompt { .. } | RpcCommand::Steer { .. } | RpcCommand::FollowUp { .. } => {
+            unreachable!("a command that starts a run is dispatched separately")
+        }
         command @ (RpcCommand::NewSession { .. }
         | RpcCommand::Fork { .. }
         | RpcCommand::Clone { .. })
@@ -1816,6 +1826,8 @@ pub(crate) fn failure(
 
 enum RunInput {
     Prompt {
+        /// The command to answer: `prompt`, `steer` or `follow_up`.
+        command: &'static str,
         message: String,
         images: Vec<RawImageContent>,
         author: Option<MessageAuthor>,
@@ -1928,6 +1940,10 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<AfterRun> {
         Ok(false) => {}
         Err(error) => log::warn!("vanora: could not reread the saved session: {error:#}"),
     }
+    let command = match &run {
+        RunInput::Prompt { command, .. } => *command,
+        RunInput::GoalContinuation { .. } | RunInput::Background(_) => "prompt",
+    };
     let (prompt, id, mut response, submission_ref) = match run {
         RunInput::Prompt {
             message,
@@ -1965,12 +1981,19 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<AfterRun> {
             send_failure(
                 response,
                 id,
-                "prompt",
+                command,
                 format!("record prompt run start: {error:#}"),
             );
         }
         return None;
     }
+    // Clients that steer or follow up know no other success than `queued`.
+    let disposition = if command == "prompt" {
+        "started"
+    } else {
+        "queued"
+    };
+    let accepted = json!({ "disposition": disposition, "runId": run_id });
     // The first message of an unnamed conversation names it, whichever client
     // sent it, once a client asked for titles. The title is asked for beside
     // the turn, so the turn waits for nothing.
@@ -2037,11 +2060,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<AfterRun> {
             }
             send_response(
                 response.take().expect("response checked as present"),
-                RpcResponse::success(
-                    prompt_id.clone(),
-                    "prompt",
-                    Some(json!({ "disposition": "started", "runId": run_id.clone() })),
-                ),
+                RpcResponse::success(prompt_id.clone(), command, Some(accepted.clone())),
             );
         }
         emit_prompt_event(events, &origin, &mut compaction, &mut mapper, event)
@@ -2180,16 +2199,9 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<AfterRun> {
 
     if let Some(response) = response.take() {
         match result {
-            Ok(_) => send_response(
-                response,
-                RpcResponse::success(
-                    id,
-                    "prompt",
-                    Some(json!({ "disposition": "started", "runId": run_id.clone() })),
-                ),
-            ),
+            Ok(_) => send_response(response, RpcResponse::success(id, command, Some(accepted))),
             Err(error) => {
-                let mut failure_response = RpcResponse::failure(id, "prompt", format!("{error:#}"));
+                let mut failure_response = RpcResponse::failure(id, command, format!("{error:#}"));
                 failure_response.data = Some(json!({ "runId": run_id.clone() }));
                 send_response(response, failure_response)
             }

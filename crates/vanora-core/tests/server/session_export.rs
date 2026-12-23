@@ -12,7 +12,7 @@ use common::test_config;
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::oneshot,
     task::JoinHandle,
     time::timeout,
@@ -199,6 +199,68 @@ async fn downloads_the_saved_tree_with_session_scoped_authorization() {
             .exists()
     );
     assert!(!project.join("missing-workspace").exists());
+}
+
+#[tokio::test]
+async fn guests_who_stop_reading_delay_only_guests_and_end_with_their_grant() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let project = directory.path();
+    let store = SessionStore::project(project);
+    let session_id = store
+        .create(SessionMetadata::default())
+        .expect("create persisted session")
+        .id;
+    // More than the socket buffers between the server and a client can hold, as
+    // a code block, which takes the least time to render.
+    let long_message = format!("```\n{}\n```", "界".repeat(4 * 1024 * 1024));
+    store
+        .append(
+            session_id,
+            "message",
+            json!({"type": "user", "payload": long_message}),
+        )
+        .expect("append long message");
+    let server = TestServer::start(project).await;
+    let owner = server.peer(OWNER_TOKEN);
+    let session = session_id.to_string();
+    let view = owner
+        .create_session_grant(&session, RemoteGrantPermission::View)
+        .await
+        .expect("create view grant");
+
+    let stalled = server.fill_guest_slots(&session, &view.bearer_token).await;
+    // One more guest waits for the others. The owner does not.
+    let mut next = Box::pin(server.begin_download(&session, &view.bearer_token));
+    tokio::select! {
+        biased;
+        (status, _) = &mut next => panic!("a fifth guest download began: {status}"),
+        html = download(&owner, &session) => assert!(html.ends_with("</html>\n")),
+    }
+
+    owner
+        .revoke_session_grant(&view.grant.grant_id)
+        .await
+        .expect("revoke view grant");
+    let (status, _) = timeout(WAIT, next).await.expect("next guest download");
+    assert_eq!(status, 401);
+    // Each of the four notices the revocation by itself. Only once the last
+    // one has are all of their slots free again.
+    let other_view = owner
+        .create_session_grant(&session, RemoteGrantPermission::View)
+        .await
+        .expect("create another view grant");
+    let _others = server
+        .fill_guest_slots(&session, &other_view.bearer_token)
+        .await;
+    for mut body in stalled {
+        let mut rest = Vec::new();
+        // A download that is cut off can also end with a reset.
+        let _ = timeout(WAIT, body.read_to_end(&mut rest))
+            .await
+            .expect("end of the guest download");
+        assert!(!rest.ends_with(b"0\r\n\r\n"), "complete download");
+    }
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -520,6 +582,49 @@ impl TestServer {
 
     fn peer(&self, token: &str) -> RemotePeer {
         RemotePeer::new(&format!("http://{}", self.address), token).expect("remote peer")
+    }
+
+    /// Begin as many downloads as guests may have at a time, without reading them.
+    async fn fill_guest_slots(&self, session: &str, token: &str) -> Vec<TcpStream> {
+        let mut downloads = Vec::new();
+        for _ in 0..4 {
+            let (status, body) = timeout(WAIT, self.begin_download(session, token))
+                .await
+                .expect("guest download");
+            assert_eq!(status, 200);
+            downloads.push(body);
+        }
+        downloads
+    }
+
+    /// Ask for an export and read only the head of the response.
+    async fn begin_download(&self, session: &str, token: &str) -> (u16, TcpStream) {
+        let socket = TcpSocket::new_v4().expect("create a socket");
+        // The system may otherwise let the buffer grow until it holds the whole
+        // export, and a download that nobody reads would not stall.
+        socket
+            .set_recv_buffer_size(64 * 1024)
+            .expect("limit the receive buffer");
+        let mut stream = socket.connect(self.address).await.expect("connect HTTP");
+        let request = format!(
+            "GET /v2/sessions/{session}/export.html HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+            self.address
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("send GET request");
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.expect("read response head"));
+        }
+        let status = String::from_utf8_lossy(&head)
+            .split_whitespace()
+            .nth(1)
+            .expect("HTTP status code")
+            .parse()
+            .expect("numeric HTTP status");
+        (status, stream)
     }
 
     async fn head(&self, session: &str, token: Option<&str>) -> (u16, HashMap<String, String>) {

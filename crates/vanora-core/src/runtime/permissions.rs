@@ -1521,6 +1521,10 @@ pub struct SessionPermissions {
     /// Multi-user privacy guardrails: hard-deny host secret files and prevent
     /// silent full-access execution by collaborators.
     pub(crate) multi_user_privacy: bool,
+    /// Whether somebody other than the owner takes part in the current run.
+    /// The configured axes stay as the owner chose them. The effective ones
+    /// then leave out full access, also after the owner changes the settings.
+    pub(crate) collaborator_run: bool,
 }
 
 /// Filesystem reach derived from the effective sandbox mode and approval
@@ -1557,6 +1561,7 @@ impl SessionPermissions {
             shell_sessions: ShellSessionTracker::default(),
             mcp_origins: McpOrigins::default(),
             multi_user_privacy: false,
+            collaborator_run: false,
         }
     }
 
@@ -1582,20 +1587,22 @@ impl SessionPermissions {
             shell_sessions: ShellSessionTracker::default(),
             mcp_origins: McpOrigins::default(),
             multi_user_privacy: false,
+            collaborator_run: false,
         }
     }
 
-    /// Return a copy hardened for multi-user collaboration: host secret files
-    /// are hard-denied, and `danger-full-access` is tightened to workspace
-    /// confinement with host-owner approval required for escalations.
-    pub(crate) fn tightened_for_multi_user(&self, require_owner_approval: bool) -> Self {
-        let mut tightened = self.clone();
-        tightened.multi_user_privacy = true;
-        if require_owner_approval && tightened.axes.sandbox_mode == SandboxMode::DangerFullAccess {
-            let axes = PermissionPreset::AskForApproval.axes();
-            tightened.set_axes(axes);
-        }
-        tightened
+    /// Whether the run is hardened for a collaborator although the session has
+    /// `danger-full-access`: it gets workspace confinement, the host owner
+    /// approves what leaves it, and host secret files are hard-denied.
+    pub(crate) fn withholds_full_access(&self) -> bool {
+        self.collaborator_run
+            && !self.plan.is_active()
+            && self.axes.sandbox_mode == SandboxMode::DangerFullAccess
+    }
+
+    /// Whether host secret files are hard-denied.
+    pub(crate) fn protects_host_secrets(&self) -> bool {
+        self.multi_user_privacy || self.withholds_full_access()
     }
 
     #[cfg(test)]
@@ -1678,30 +1685,34 @@ impl SessionPermissions {
     /// An active plan always reports read-only, regardless of the mode it
     /// will restore later.
     pub fn effective_sandbox_mode(&self) -> SandboxMode {
-        if self.plan.is_active() {
-            SandboxMode::ReadOnly
-        } else {
-            self.axes.sandbox_mode
-        }
+        self.effective_axes().sandbox_mode
     }
 
-    /// The axes in force right now, with plan mode's read-only mode applied.
+    /// The axes in force right now, with plan mode's read-only mode and the
+    /// limits of a collaborator's run applied.
     pub fn effective_axes(&self) -> PermissionAxes {
-        PermissionAxes {
-            sandbox_mode: self.effective_sandbox_mode(),
-            ..self.axes
+        if self.plan.is_active() {
+            PermissionAxes {
+                sandbox_mode: SandboxMode::ReadOnly,
+                ..self.axes
+            }
+        } else if self.withholds_full_access() {
+            PermissionPreset::AskForApproval.axes()
+        } else {
+            self.axes
         }
     }
 
     /// Filesystem reach implied by the effective mode and approval policy.
     pub fn file_access(&self) -> FileAccess {
+        let axes = self.effective_axes();
         FileAccess {
             read_outside: self.host_task_checkout.is_none(),
             write_outside: self.host_task_checkout.is_none()
-                && match self.effective_sandbox_mode() {
+                && match axes.sandbox_mode {
                     SandboxMode::DangerFullAccess => true,
                     SandboxMode::ReadOnly => false,
-                    SandboxMode::WorkspaceWrite => self.axes.approval.asks_for_approval(),
+                    SandboxMode::WorkspaceWrite => axes.approval.asks_for_approval(),
                 },
         }
     }
@@ -1709,15 +1720,12 @@ impl SessionPermissions {
     /// Path resolution for tools that separately authorize every call before writing.
     pub(crate) fn tool_file_access(&self) -> FileAccess {
         let mut access = self.file_access();
+        let axes = self.effective_axes();
         // Explicit ask rules can authorize a write even if the ordinary sandbox
         // approval route is disabled. Direct operations retain file_access().
         access.write_outside |= self.host_task_checkout.is_none()
-            && self.effective_sandbox_mode() == SandboxMode::WorkspaceWrite
-            && self
-                .axes
-                .approval
-                .approval_denial(ApprovalKind::Rule)
-                .is_none();
+            && axes.sandbox_mode == SandboxMode::WorkspaceWrite
+            && axes.approval.approval_denial(ApprovalKind::Rule).is_none();
         access
     }
 
@@ -1731,7 +1739,7 @@ impl SessionPermissions {
             .sandbox_authority
             .as_ref()
             .is_some_and(|host| host.requires_file_confinement);
-        context.multi_user_privacy = self.multi_user_privacy;
+        context.multi_user_privacy = self.protects_host_secrets();
         context
     }
 }

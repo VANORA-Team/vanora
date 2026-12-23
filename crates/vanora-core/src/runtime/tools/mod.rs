@@ -2185,7 +2185,7 @@ impl ChildPermission {
             approval_lifetime: permissions.approval_lifetime.clone(),
             web_search: permissions.web_search.clone(),
             action_review: permissions.action_review.with_origin(Origin::Subagent),
-            multi_user_privacy: permissions.multi_user_privacy,
+            multi_user_privacy: permissions.protects_host_secrets(),
             read_only_subagents_only: matches!(
                 mode,
                 crate::runtime::multi_user::SuperAgentTurnMode::Advise

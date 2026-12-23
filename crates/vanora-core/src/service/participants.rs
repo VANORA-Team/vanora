@@ -104,25 +104,23 @@ impl SessionParticipants {
     /// Register a live WebSocket connection and broadcast any roster change.
     pub(crate) fn attach(self: &Arc<Self>, author: MessageAuthor) -> ParticipantLease {
         let connection_id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
-        let updated = {
-            let mut connections = self
-                .connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let before = project_participants(&connections);
-            connections.insert(
-                connection_id,
-                ConnectionEntry {
-                    author,
-                    order: connection_id,
-                },
-            );
-            let after = project_participants(&connections);
-            (before != after).then_some(after)
-        };
-        if let Some(participants) = updated {
-            self.sync_and_broadcast(participants);
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = project_participants(&connections);
+        connections.insert(
+            connection_id,
+            ConnectionEntry {
+                author,
+                order: connection_id,
+            },
+        );
+        let after = project_participants(&connections);
+        if before != after {
+            self.sync_and_broadcast(after);
         }
+        drop(connections);
         ParticipantLease {
             registry: Arc::clone(self),
             connection_id,
@@ -130,20 +128,17 @@ impl SessionParticipants {
     }
 
     fn detach(&self, connection_id: u64) {
-        let updated = {
-            let mut connections = self
-                .connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let before = project_participants(&connections);
-            if connections.remove(&connection_id).is_none() {
-                return;
-            }
-            let after = project_participants(&connections);
-            (before != after).then_some(after)
-        };
-        if let Some(participants) = updated {
-            self.sync_and_broadcast(participants);
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = project_participants(&connections);
+        if connections.remove(&connection_id).is_none() {
+            return;
+        }
+        let after = project_participants(&connections);
+        if before != after {
+            self.sync_and_broadcast(after);
         }
     }
 
@@ -151,16 +146,15 @@ impl SessionParticipants {
     /// changes (for example when the first `message` grant is issued or the
     /// last one is revoked).
     pub(crate) fn refresh(&self) {
-        let participants = {
-            let connections = self
-                .connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            project_participants(&connections)
-        };
-        self.sync_and_broadcast(participants);
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.sync_and_broadcast(project_participants(&connections));
     }
 
+    /// Publish a roster while `connections` is still locked, so that the last
+    /// one published is also the newest.
     fn sync_and_broadcast(&self, participants: Vec<SessionParticipant>) {
         self.multi_user.set_participants(participants.clone());
         if self.multi_user.is_privacy_enforced() {

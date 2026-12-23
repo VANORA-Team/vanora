@@ -1,6 +1,6 @@
 //! Prompt entry points, the agent run they drive, and manual compaction.
 
-use super::session::executor_needs_update;
+use super::session::run_executor_needs_update;
 use super::*;
 
 /// Outcome of submitting an authored prompt.
@@ -277,7 +277,7 @@ impl AgentSession {
             return Ok(());
         };
         self.run_prepared_prompt_authored(
-            input.text,
+            Some(input.text),
             input.images,
             input.kind,
             input.author,
@@ -482,7 +482,7 @@ impl AgentSession {
         F: FnMut(AgentEvent) -> Result<()> + Send,
     {
         self.run_prepared_prompt_authored(
-            prompt,
+            Some(prompt),
             images,
             kind,
             None,
@@ -495,10 +495,11 @@ impl AgentSession {
         Ok(())
     }
 
+    /// Run `prompt`, or without one the messages that are queued.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_prepared_prompt_authored<F>(
         &mut self,
-        prompt: String,
+        prompt: Option<String>,
         images: Vec<ImageContent>,
         kind: model::UserInputKind,
         author: Option<crate::protocol::MessageAuthor>,
@@ -512,7 +513,16 @@ impl AgentSession {
         // once and its future stays `Send` for spawned sessions.
         F: FnMut(AgentEvent) -> Result<()> + Send,
     {
+        // A guest may have answered a question of the plugin that wrote this
+        // prompt. And nobody's message starts a run on the results of
+        // background work: it goes on with what the run that started the work
+        // was asked to do.
+        let collaborator_run = self.multi_user.is_collaborator_run()
+            || (self.collaborator_work && kind == model::UserInputKind::Notification);
         let _author_guard = ActiveTriggerAuthorGuard::set(&self.multi_user, author.clone());
+        if collaborator_run {
+            self.multi_user.continue_collaborator_run();
+        }
         self.sync_multi_user_privacy();
         if self.refresh_request_model()? {
             sink(AgentEvent::SessionModelChanged {
@@ -539,7 +549,6 @@ impl AgentSession {
         self.adopt_available_sandbox().await;
         self.sync_multi_user_privacy();
 
-        let collaborator_turn = author.as_ref().is_some_and(|a| !a.role.is_owner());
         let multi_user_active = self.multi_user.is_active(&self.messages);
         let explicit_intent = if let Some(crate::protocol::MessageIntent::Retry(target)) = intent {
             anyhow::ensure!(
@@ -569,8 +578,8 @@ impl AgentSession {
         } else {
             intent.unwrap_or_default()
         };
-        let mut initial_input = Some(model::UserInput {
-            text: prompt,
+        let mut initial_input = prompt.map(|text| model::UserInput {
+            text,
             images,
             kind,
             author,
@@ -578,6 +587,7 @@ impl AgentSession {
         });
         let (multi_user_mode, initial_room_class) = if multi_user_active
             && kind == model::UserInputKind::User
+            && initial_input.is_some()
         {
             let participants = self.multi_user.participants();
             let active_runs = self.background_subagents.runs();
@@ -664,10 +674,6 @@ impl AgentSession {
         };
 
         let effective_tool_allowlist = self.tool_allowlist.clone();
-        let mut collaborator_permission = (collaborator_turn
-            && self.permission.effective_sandbox_mode() == SandboxMode::DangerFullAccess)
-            .then(|| self.permission.tightened_for_multi_user(true));
-        let has_collaborator_permission = collaborator_permission.is_some();
         let privacy_redactor = self
             .multi_user
             .is_privacy_enforced()
@@ -883,6 +889,7 @@ impl AgentSession {
             }
             result
         };
+        let shared_from_start = self.permission.multi_user_privacy;
         let result = async {
             let Self {
                 provider,
@@ -928,12 +935,7 @@ impl AgentSession {
             let compaction_trigger_percent = settings
                 .as_deref()
                 .and_then(|settings| settings.compaction_trigger_percent);
-            let active_permission = collaborator_permission.as_mut().unwrap_or(permission);
-            let active_live_permissions = if has_collaborator_permission {
-                None
-            } else {
-                live_permissions.as_ref()
-            };
+            permission.collaborator_run = multi_user.is_collaborator_run();
             tracked_sink(AgentEvent::AgentStart)?;
             if std::mem::take(pending_permission_review) {
                 tracked_sink(AgentEvent::Warning {
@@ -949,7 +951,7 @@ impl AgentSession {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {},
-                _ = mcp.connect(active_permission, interaction.as_ref()) => {},
+                _ = mcp.connect(permission, interaction.as_ref()) => {},
             }
             for message in mcp.take_diagnostics() {
                 tracked_sink(AgentEvent::Warning { message })?;
@@ -1134,7 +1136,7 @@ impl AgentSession {
             let mut resource_turn = None;
             loop {
                 if !continue_same_pass {
-                    resource_turn = Some(active_permission.resources.begin_turn());
+                    resource_turn = Some(permission.resources.begin_turn());
                     pass_goal_id = goal.active().map(|goal| goal.id);
                     pass_turns.store(0, Ordering::Relaxed);
                     pass_trailing_empty.store(0, Ordering::Relaxed);
@@ -1175,14 +1177,15 @@ impl AgentSession {
                         tool_dir,
                         tool_workspace,
                         command_executor,
-                        permissions: active_permission,
+                        permissions: permission,
                         session_permissions: Some(agent::SessionRunPermissions {
                             resource_turn: &mut resource_turn,
                             executor_handle: &self.command_executor_handle,
                             capabilities: &self.sandbox_capabilities,
                             sandbox_review: interaction.as_ref().is_some_and(InteractionClient::supports_sandbox_review),
-                            control: active_live_permissions,
+                            control: live_permissions.as_ref(),
                             executor_settings: command_executor_settings,
+                            multi_user,
                         }),
                         computer_use: Some(&self.computer_use),
                         browser: self.browser.as_ref().map(|owner| &owner.0),
@@ -1245,20 +1248,18 @@ impl AgentSession {
                     recorder.as_mut(),
                 ))
                 .await?;
-                if !has_collaborator_permission
-                    && executor_needs_update(
-                        command_executor.as_ref(),
-                        *command_executor_settings,
-                        active_permission.effective_axes().into(),
-                    )
-                {
+                if run_executor_needs_update(
+                    command_executor.as_ref(),
+                    *command_executor_settings,
+                    permission,
+                ) {
                     *command_executor_settings = rebuild_command_executor_for_session(
                         tool_dir,
                         host_task_checkout.as_deref(),
                         tool_workspace.workspace_trusted,
                         command_executor,
                         &self.command_executor_handle,
-                        active_permission,
+                        permission,
                         *command_executor_settings,
                     );
                     command_executor.set_strip_sensitive_env(multi_user.is_privacy_enforced());
@@ -1346,7 +1347,7 @@ impl AgentSession {
                 });
                 if !silent && (goal.active().is_some() || stopped_at_budget)
                     && !sink_failed.load(Ordering::Relaxed)
-                    && !active_permission.plan.is_active()
+                    && !permission.plan.is_active()
                 {
                     let turns = pass_turns.swap(0, Ordering::Relaxed) as u32;
                     let trailing_empty =
@@ -1376,7 +1377,7 @@ impl AgentSession {
                 }
                 // A queued user prompt always wins over automatic work.
                 if !sink_failed.load(Ordering::Relaxed)
-                    && !active_permission.plan.is_active()
+                    && !permission.plan.is_active()
                     && !pass_ended_in_error.load(Ordering::Relaxed)
                     && !queue.has_pending()
                     && let Some(current) = goal.active()
@@ -1391,13 +1392,13 @@ impl AgentSession {
                 // seen and changes it has not settled.
                 if !silent
                     && !sink_failed.load(Ordering::Relaxed)
-                    && !active_permission.plan.is_active()
+                    && !permission.plan.is_active()
                     && !pass_ended_in_error.load(Ordering::Relaxed)
                     && multi_user_mode
                         == crate::runtime::multi_user::SuperAgentTurnMode::SingleUser
                     && !queue.has_pending()
                 {
-                    let can_integrate = active_permission.effective_sandbox_mode()
+                    let can_integrate = permission.effective_sandbox_mode()
                         != SandboxMode::ReadOnly
                         && effective_tool_allowlist
                             .as_ref()
@@ -1439,6 +1440,14 @@ impl AgentSession {
         }
         .await;
 
+        // The limits of a collaborator's run end with it, except for what it
+        // left in the background, whose results can start another run.
+        self.permission.collaborator_run = false;
+        self.collaborator_work = (self.collaborator_work || self.multi_user.is_collaborator_run())
+            && self.queue.has_background_activity();
+        // If the first guest joined during the run, the session still has to
+        // end the approvals from before, which the run could not do.
+        self.permission.multi_user_privacy = shared_from_start;
         self.publish_sandbox_capabilities();
         // Cancellation and errors retain queued input for the next prompt.
         // Deliver the terminal event before publishing idle so waiters cannot
@@ -1598,12 +1607,36 @@ impl AgentSession {
         let can_control = author.as_ref().is_none_or(|a| a.role.can_control_session());
         let allow_expansion =
             can_control && intent != Some(crate::protocol::MessageIntent::ChatOnly);
+        // A plugin can ask the room a question before the run starts. What a
+        // guest answers then counts for this prompt, and for no later one.
+        let _answer_guard = ActiveTriggerAuthorGuard::set(&self.multi_user, None);
         let prompt = if allow_expansion {
-            let Some(prompt) = self.try_plugin_command(prompt).await? else {
-                return Ok(PromptRunResult { silent: false });
+            let queued = self.queue.message_count();
+            let prompt = match self.try_plugin_command(prompt).await? {
+                Some(prompt) => self.apply_input_hook(prompt).await?,
+                None => None,
             };
-            let Some(prompt) = self.apply_input_hook(prompt).await? else {
-                return Ok(PromptRunResult { silent: false });
+            let Some(prompt) = prompt else {
+                if cancellation.is_cancelled() || !self.queue.has_message_after(queued) {
+                    return Ok(PromptRunResult { silent: false });
+                }
+                // A plugin handled the prompt, but this run accepted messages
+                // meanwhile, and no other run takes them in.
+                let _run = self
+                    .queue
+                    .start(QueueRunState::Prompt, cancellation.clone())?;
+                return self
+                    .run_prepared_prompt_authored(
+                        None,
+                        Vec::new(),
+                        model::UserInputKind::User,
+                        None,
+                        None,
+                        false,
+                        cancellation,
+                        sink,
+                    )
+                    .await;
             };
             prompt
         } else {
@@ -1621,7 +1654,7 @@ impl AgentSession {
         let images = normalize_raw_images_for_model(images, image_resize).await?;
         self.queue.start_prepared_prompt();
         self.run_prepared_prompt_authored(
-            prompt,
+            Some(prompt),
             images,
             model::UserInputKind::User,
             author,
@@ -2037,11 +2070,20 @@ mod plugin_loop_tests {
             "before_agent_start".to_owned(),
             ScriptedAction::ok(json!({"action": "takeover", "text": "Plugin answer"}).to_string()),
         );
+        scripted_plugin(root, id, permissions, &spec).await
+    }
+
+    async fn scripted_plugin(
+        root: &std::path::Path,
+        id: &str,
+        permissions: Value,
+        spec: &ScriptedPluginSpec,
+    ) -> Arc<plugins::PluginManager> {
         let plugin_dir = root.join(id);
         std::fs::create_dir_all(&plugin_dir).expect("plugin directory");
         std::fs::write(
             plugin_dir.join("plugin.wasm"),
-            build_json_scripted_component(&spec).expect("plugin component"),
+            build_json_scripted_component(spec).expect("plugin component"),
         )
         .expect("write plugin");
         let manifest: plugins::PluginManifest = serde_json::from_value(json!({
@@ -2152,6 +2194,54 @@ mod plugin_loop_tests {
             .await
             .expect("background fallback");
         assert_eq!(transport.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_while_a_plugin_handles_the_prompt_runs_next() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let plugins_root = tempfile::tempdir().expect("plugins");
+        let mut spec = ScriptedPluginSpec::new();
+        spec.activate = ScriptedAction::ok(
+            json!({"commands": [{"name": "later", "description": "Queue work"}]}).to_string(),
+        );
+        spec.commands.insert(
+            "later".to_owned(),
+            ScriptedAction::Sequence {
+                steps: vec![
+                    ScriptedAction::HostLoopEnqueue {
+                        mode: crate::wasm_host::QueueMode::FollowUp,
+                        prompt: "queued work".to_owned(),
+                    },
+                    ScriptedAction::ok("{}"),
+                ],
+            },
+        );
+        let plugins = scripted_plugin(
+            plugins_root.path(),
+            "later",
+            json!({"loop": {"followUp": true}}),
+            &spec,
+        )
+        .await;
+        let transport = MockTransport::with_responses(vec![completion("Done")]);
+        let mut session = AgentSession::new(run_config(workspace.path(), Arc::clone(&transport)))
+            .expect("session");
+        session.set_plugins(plugins);
+        session
+            .prompt_with_raw_images_with_cancel(
+                "/later".to_owned(),
+                Vec::new(),
+                &CancellationToken::new(),
+                &mut |_| Ok(()),
+            )
+            .await
+            .expect("run the queued message");
+        assert_eq!(transport.request_count(), 1);
+        assert!(session.messages.iter().any(|message| matches!(
+            message,
+            model::Message::UserAt { text, .. } if text == "queued work"
+        )));
+        assert!(session.queue_handle().snapshot().follow_up.is_empty());
     }
 
     #[tokio::test]

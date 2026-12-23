@@ -713,40 +713,49 @@ async fn submit(
     // Complete admission even if the requester disconnects before receiving its reply.
     tokio::spawn(async move {
         let tasks = state.host_tasks;
-        let control_dir = tasks.control_dir.clone();
-        let reservation = tasks
-            .db(move |store| {
-                if let Some(existing) = store.existing(&id, &submitted_by, &fingerprint)? {
-                    return Ok(Ok(existing));
-                }
-                let (workspace, checkout, identity) =
-                    match admission_paths(&request, &id, &control_dir) {
-                        Ok(paths) => paths,
-                        Err(error) => return Ok(Err(TaskError::Invalid(format!("{error:#}")))),
-                    };
-                let now = now_ms();
-                let record = HostTaskRecord {
-                    id,
-                    submitted_by,
-                    request,
-                    workspace: path_string(&workspace)?,
-                    checkout: path_string(&checkout)?,
-                    observed_version: None,
-                    working_directory: None,
-                    session_id: None,
-                    status: HostTaskStatus::Queued,
-                    created_at_ms: now,
-                    updated_at_ms: now,
-                    preparing_at_ms: None,
-                    started_at_ms: None,
-                    finished_at_ms: None,
-                    result: None,
-                    error: None,
-                    changes_available: false,
-                };
-                Ok(Ok(store.reserve(record, &fingerprint, identity)?))
+        // A retry finds its task even if the directory is gone by now.
+        let known = (id.clone(), submitted_by.clone());
+        let existing = tasks
+            .db(move |store| store.existing(&known.0, &known.1, &fingerprint))
+            .await?;
+        let reservation = if let Some(existing) = existing {
+            existing
+        } else {
+            // A directory on a network drive can take long to answer. The
+            // store thread, which every session depends on, must not wait.
+            let control_dir = tasks.control_dir.clone();
+            let (request, id, paths) = tokio::task::spawn_blocking(move || {
+                let paths = admission_paths(&request, &id, &control_dir);
+                (request, id, paths)
             })
-            .await??;
+            .await
+            .map_err(anyhow::Error::from)?;
+            let (workspace, checkout, identity) =
+                paths.map_err(|error| TaskError::Invalid(format!("{error:#}")))?;
+            let now = now_ms();
+            let record = HostTaskRecord {
+                id,
+                submitted_by,
+                request,
+                workspace: path_string(&workspace)?,
+                checkout: path_string(&checkout)?,
+                observed_version: None,
+                working_directory: None,
+                session_id: None,
+                status: HostTaskStatus::Queued,
+                created_at_ms: now,
+                updated_at_ms: now,
+                preparing_at_ms: None,
+                started_at_ms: None,
+                finished_at_ms: None,
+                result: None,
+                error: None,
+                changes_available: false,
+            };
+            tasks
+                .db(move |store| store.reserve(record, &fingerprint, identity))
+                .await?
+        };
         match reservation {
             Reservation::Inserted(record) => {
                 let id = record.id.clone();

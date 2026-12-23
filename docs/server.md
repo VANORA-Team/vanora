@@ -544,6 +544,9 @@ source. Rust helpers: `create_session_with_request_id` and
   WebSocket `fork`/`clone`).
 - **Export / import / share:** `GET …/export.html` downloads `vanora-session-<id>.html`
   (works offline from the worker after restart; `RemotePeer::download_session_html`).
+  Core serves 8 downloads of the owner and paired devices and 4 of guests at a
+  time; more wait their turn. A download breaks off when its client reads
+  nothing for 30 seconds or loses its access.
   In remote TUI tabs, `/export [path]` downloads to the local computer (`.jsonl` uses
   `export.jsonl`), `/import <path>` uploads up to 32 MiB (`409` on
   existing/reserved/archived/deleted ID, `400` malformed, `413` oversized;
@@ -709,7 +712,11 @@ multi-user room mode for that session:
 - **Owner approvals & privacy:** `Permission` (`owner_only: true`, `requested_by`)
   and `PlanApproval` require Host Owner approval. Collaborator turns clamp
   `danger-full-access` to `workspace-write` + `on-request`, and personal desktop
-  `computer_use` is disabled. Sensitive paths (`.env*`, `~/.ssh`, `~/.aws`,
+  `computer_use` is disabled. A run of the owner becomes a collaborator's when
+  it takes in a message from anybody else or their answer to a question, and
+  stays one until it ends. Work that was already running keeps its access. Runs
+  that Core starts for the results of a collaborator's background work have the
+  same limits. Sensitive paths (`.env*`, `~/.ssh`, `~/.aws`,
   `~/.kube`, `~/.vanora/auth.json`, `state.sqlite`, private keys/tokens) are
   denied to file tools, sensitive host env vars are stripped from shell
   processes, and a session `SecretRedactor` replaces known host secrets, API
@@ -770,8 +777,9 @@ sessions as `sessionConnections`.
 
 ### Commands
 
-- **Run control:** `prompt` (responds on acceptance), `steer`, `follow_up`,
-  `abort` (works from attachment preparation through generation), `clear_queue`.
+- **Run control:** `prompt` (responds on acceptance), `steer` and `follow_up`
+  (join the active run, or start one like `prompt`), `abort` (works from
+  attachment preparation through generation), `clear_queue`.
   For a manual retry, an owner or paired client can resubmit the prompt and
   images with `"intent":{"retry":"<failed-entry-uuid>"}` on an idle session.
   Use the latest failed entry marked `canRetry`. Core clears that failure
@@ -828,7 +836,8 @@ sessions as `sessionConnections`.
 - **History & branching:** `new_session` (aborts work, optional `parentSession`,
   rebinds WS), `fork`, `clone` (both rebind WS), `set_entry_label` (emits
   `session_entry_label_changed`), `navigate_tree` (optional `summarize`,
-  `customInstructions`; emits `session_history_changed`), `checkpoint`
+  `customInstructions`; emits `session_history_changed`; while the summary is
+  written, `abort` cancels the navigation and prompts wait), `checkpoint`
   ([list, preview and restore](json-mode.md#checkpoints), owner-only in idle,
   writable non-task sessions), `export_html` (optional
   `outputPath` ending in `.html`/`.htm`; parent directory must exist; writes on

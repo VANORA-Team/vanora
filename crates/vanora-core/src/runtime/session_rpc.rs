@@ -232,10 +232,12 @@ pub fn model_scope_changed_event(models: &[crate::protocol::RpcScopedModel]) -> 
     })
 }
 
-/// Run a session tree mutation through the shared runtime.
+/// Run a session tree mutation through the shared runtime. `cancellation`
+/// stops a navigation that is still summarizing the abandoned branch.
 pub async fn session_tree_mutation_response(
     command: &RpcCommand,
     session: &mut crate::runtime::AgentSession,
+    cancellation: &crate::runtime::CancellationToken,
 ) -> Option<RpcResponse> {
     let result = match command {
         RpcCommand::SetEntryLabel {
@@ -249,7 +251,7 @@ pub async fn session_tree_mutation_response(
             entry_id, options, ..
         } => match entry_id.parse().context("invalid session entry ID") {
             Ok(id) => session
-                .navigate_tree(id, options.clone())
+                .navigate_tree_with_cancel(id, options.clone(), cancellation)
                 .await
                 .and_then(|result| {
                     Ok(serde_json::to_value(crate::protocol::NavigateTreeReply {
@@ -1057,6 +1059,9 @@ pub(crate) fn pi_agent_messages(
 ) -> Result<Vec<serde_json::Value>> {
     messages
         .into_iter()
+        // Runtime instructions such as a goal continuation are model context,
+        // not conversation. The event stream leaves them out as well.
+        .filter(|message| message["type"] != "developer")
         .map(|message| {
             if message.get("role").is_some() {
                 return Ok(message);
@@ -1266,6 +1271,11 @@ mod tests {
                         "timestamp": 104,
                     },
                 },
+            }),
+            // The hidden instruction that continues a goal has no Pi message.
+            json!({
+                "type": "developer",
+                "payload": {"text": "Continue working toward the goal", "timestamp": 105},
             }),
             json!({
                 "type": "branch_summary",

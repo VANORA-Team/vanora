@@ -1,16 +1,30 @@
-use std::io::{self, BufWriter, Seek, Write};
+use std::{
+    io::{self, BufWriter, Seek, Write},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::runtime::{SessionExportFormat, SessionId, write_session_html};
 use axum::{
+    Extension,
     body::{Body, Bytes},
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use futures_util::stream;
-use tokio::sync::mpsc;
+use tokio::sync::{
+    OwnedSemaphorePermit, Semaphore,
+    mpsc::{self, error::SendTimeoutError},
+};
 
-use crate::server::{access::AuthenticatedPrincipal, sessions::SessionAccessError};
+use crate::server::{
+    access::AuthenticatedPrincipal,
+    grants::SessionGrantStore,
+    pairing::remote::{SocketAccess, revoked},
+    sessions::SessionAccessError,
+};
+use crate::service::access::recheck_session_access;
 
 use super::{
     ServerState, SessionHttpError, authenticate, authorize_http_session_id,
@@ -19,25 +33,100 @@ use super::{
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const BUFFERED_CHUNKS: usize = 2;
+/// How long a download waits for a client that does not read on.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCESS_RECHECK: Duration = Duration::from_secs(1);
 const DOWNLOAD_CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Limits how many downloads are rendered at the same time, because each keeps
+/// a blocking thread until its client has read it. Guests have slots of their
+/// own, so they cannot make the user's own devices wait.
+pub(crate) struct DownloadSlots {
+    own_devices: Arc<Semaphore>,
+    guests: Arc<Semaphore>,
+}
+
+impl Default for DownloadSlots {
+    fn default() -> Self {
+        Self {
+            own_devices: Arc::new(Semaphore::new(8)),
+            guests: Arc::new(Semaphore::new(4)),
+        }
+    }
+}
+
+impl DownloadSlots {
+    async fn acquire(&self, principal: &AuthenticatedPrincipal) -> OwnedSemaphorePermit {
+        let slots = match principal {
+            AuthenticatedPrincipal::Owner | AuthenticatedPrincipal::Paired(_) => &self.own_devices,
+            AuthenticatedPrincipal::Grant { .. } => &self.guests,
+        };
+        Arc::clone(slots)
+            .acquire_owned()
+            .await
+            .expect("download slots are never closed")
+    }
+}
+
+/// The client of a download, whose access can end before it has read all.
+struct DownloadClient {
+    principal: AuthenticatedPrincipal,
+    session_id: SessionId,
+    grants: Arc<SessionGrantStore>,
+    access: Option<Extension<SocketAccess>>,
+}
+
+impl DownloadClient {
+    async fn access_ended(self) {
+        let Self {
+            principal,
+            session_id,
+            grants,
+            access,
+        } = self;
+        let checks = async {
+            loop {
+                tokio::time::sleep(ACCESS_RECHECK).await;
+                if recheck_session_access(&principal, session_id, &grants).is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = revoked(access) => {}
+            () = checks => {}
+        }
+    }
+}
 
 pub(super) async fn download_html(
     State(state): State<ServerState>,
     Path(raw_session_id): Path<String>,
+    access: Option<Extension<SocketAccess>>,
     headers: HeaderMap,
 ) -> Result<Response, SessionHttpError> {
     let principal = authenticate(&headers, &state)?;
     let session_id = authorize_http_session_id(&principal, &raw_session_id)?;
 
+    let slot = state.downloads.acquire(&principal).await;
     let snapshot = read_saved_http_session(&state, &principal, session_id, Ok).await?;
 
-    let body = download_body(move |output| write_session_html(&snapshot, output));
+    let client = DownloadClient {
+        principal,
+        session_id,
+        grants: Arc::clone(&state.grants),
+        access,
+    };
+    let body = download_body(client, slot, move |output| {
+        write_session_html(&snapshot, output)
+    });
     attachment_response(session_id, SessionExportFormat::Html, body)
 }
 
 pub(super) async fn download_jsonl(
     State(state): State<ServerState>,
     Path(raw_session_id): Path<String>,
+    access: Option<Extension<SocketAccess>>,
     headers: HeaderMap,
 ) -> Result<Response, SessionHttpError> {
     let principal = authenticate(&headers, &state)?;
@@ -45,6 +134,7 @@ pub(super) async fn download_jsonl(
         return Err(StatusCode::FORBIDDEN.into());
     }
     let session_id = authorize_http_session_id(&principal, &raw_session_id)?;
+    let slot = state.downloads.acquire(&principal).await;
     let store = state.sessions.store.clone();
     let mut file = read_saved_http_session(&state, &principal, session_id, move |_| {
         // Release the session file lock before streaming to a peer.
@@ -58,7 +148,15 @@ pub(super) async fn download_jsonl(
     })
     .await?;
 
-    let body = download_body(move |output| io::copy(&mut file, output).map(|_| ()));
+    let client = DownloadClient {
+        principal,
+        session_id,
+        grants: Arc::clone(&state.grants),
+        access,
+    };
+    let body = download_body(client, slot, move |output| {
+        io::copy(&mut file, output).map(|_| ())
+    });
     attachment_response(session_id, SessionExportFormat::Jsonl, body)
 }
 
@@ -129,23 +227,48 @@ pub(super) async fn download_preview(
 }
 
 fn download_body(
+    client: DownloadClient,
+    slot: OwnedSemaphorePermit,
     write: impl FnOnce(&mut BufWriter<DownloadChunks>) -> io::Result<()> + Send + 'static,
 ) -> Body {
-    let (sender, receiver) = mpsc::channel(BUFFERED_CHUNKS);
+    let (sender, mut rendered) = mpsc::channel(BUFFERED_CHUNKS);
     let render = tokio::task::spawn_blocking(move || {
+        // Taken for as long as this thread is.
+        let _slot = slot;
         let mut output = BufWriter::with_capacity(CHUNK_BYTES, DownloadChunks(sender));
         write(&mut output)?;
         output.flush()
     });
-    // Surface renderer failure as a body error. Dropping the response closes
+    // The server polls a body only while its client reads. A task of its own
+    // can also release the thread of a client that does not.
+    let (sender, receiver) = mpsc::channel(1);
+    let transfer = tokio::spawn(async move {
+        let send = async move {
+            while let Some(chunk) = rendered.recv().await {
+                if let Err(error) = sender.send_timeout(chunk, STALL_TIMEOUT).await {
+                    return Err(io::Error::from(match error {
+                        SendTimeoutError::Timeout(_) => io::ErrorKind::TimedOut,
+                        SendTimeoutError::Closed(_) => io::ErrorKind::BrokenPipe,
+                    }));
+                }
+            }
+            render.await.map_err(io::Error::other)?
+        };
+        tokio::select! {
+            biased;
+            () = client.access_ended() => Err(io::ErrorKind::PermissionDenied.into()),
+            sent = send => sent,
+        }
+    });
+    // Surface a failed transfer as a body error. Dropping the response closes
     // the receiver, so a disconnected peer also releases a blocked writer.
     Body::from_stream(stream::try_unfold(
-        (receiver, render),
-        |(mut receiver, render)| async move {
+        (receiver, transfer),
+        |(mut receiver, transfer)| async move {
             match receiver.recv().await {
-                Some(chunk) => Ok(Some((chunk, (receiver, render)))),
+                Some(chunk) => Ok(Some((chunk, (receiver, transfer)))),
                 None => {
-                    render.await.map_err(io::Error::other)??;
+                    transfer.await.map_err(io::Error::other)??;
                     Ok::<_, io::Error>(None)
                 }
             }

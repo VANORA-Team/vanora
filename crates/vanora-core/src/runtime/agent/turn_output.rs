@@ -9,7 +9,7 @@ use crate::runtime::{
     AgentEvent, ProviderUsage,
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
-        PiToolResultMessage, ToolCall, pending_pi_assistant_event_value,
+        PiToolResultMessage, ToolCall, UserInput, pending_pi_assistant_event_value,
     },
     provider::ProviderClient,
 };
@@ -343,6 +343,27 @@ where
         return Ok(());
     }
     emit_message_start_end_value(message.pi_event_value(unix_timestamp_ms())?, sink)
+}
+
+/// Record what people in a shared session wrote to each other. It asks nothing
+/// of the agent.
+pub(super) fn record_room_chatter<P, F>(
+    inputs: &mut Vec<UserInput>,
+    messages: &mut Vec<Message>,
+    persist: &mut P,
+    sink: &mut F,
+) -> Result<()>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
+{
+    for input in inputs.drain(..) {
+        let message =
+            input.into_message_with_class(Some(crate::protocol::RoomMessageClass::Chitchat));
+        append_message(messages, message.clone(), persist)?;
+        emit_message_start_end(&message, sink)?;
+    }
+    Ok(())
 }
 
 fn emit_message_start_end_value<F>(message: Value, sink: &mut F) -> Result<()>

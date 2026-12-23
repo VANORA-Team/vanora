@@ -243,6 +243,7 @@ In `--mode rpc`:
 - `follow_up` and `prompt` with `streamingBehavior: "followUp"` wait for
   the current work and steering to finish. A `queued` disposition confirms
   receipt. The user message events indicate when the run consumes the input.
+  Without an active prompt, `steer` and `follow_up` start one.
 - Queued attachments are validated on enqueue and normalized for the active
   model at delivery (unusable images are omitted with a text note). While
   preparing attachments, `get_state` reports `isBusy: true` and

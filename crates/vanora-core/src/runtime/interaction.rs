@@ -394,6 +394,14 @@ impl InteractionClient {
         withdraw.armed = false;
 
         ensure_response_matches(id, &expected_kind, &response)?;
+        // An answer is input of the active run, whichever tool or plugin asked.
+        // A background agent gets its answers itself, whatever run is active.
+        if matches!(expected_kind, InteractionKind::Question { .. })
+            && !self.background
+            && let Some(multi_user) = &self.multi_user
+        {
+            multi_user.note_run_input(responder_author.as_ref());
+        }
         Ok((response, responder_author))
     }
 }
@@ -645,6 +653,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // An answer steers the run that waits for it, but not one that is only
+    // active while a background agent asks.
+    #[tokio::test]
+    async fn a_guests_answer_counts_as_input_of_the_run_that_asked() {
+        let multi_user = Arc::new(crate::runtime::multi_user::MultiUserContext::new());
+        let redactor = Arc::new(crate::runtime::privacy::SecretRedactor::new());
+        let (client, mut receiver) = InteractionClient::channel();
+        let client = client.with_multi_user(Arc::clone(&multi_user), redactor);
+        let guest = crate::protocol::MessageAuthor::new(
+            "grant:alice",
+            "Alice",
+            crate::protocol::ParticipantRole::Message,
+        );
+        for (client, steered) in [(client.for_background(), false), (client, true)] {
+            let question = InteractionKind::ask(vec![AskQuestion::free_text("Which color?")]);
+            let (answer, ()) = tokio::join!(client.request(question), async {
+                let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                    panic!("expected a question");
+                };
+                let answer = InteractionResponse::Answer("Red".to_owned());
+                request
+                    .respond_authored(answer, Some(guest.clone()))
+                    .expect("the question is pending");
+            });
+            answer.expect("answer to the question");
+            assert_eq!(multi_user.is_collaborator_run(), steered);
+        }
     }
 
     #[test]

@@ -24,8 +24,8 @@ use std::{
     sync::atomic::Ordering,
 };
 use tokio::{
-    sync::Mutex as AsyncMutex, sync::Semaphore, sync::broadcast, sync::mpsc, sync::oneshot,
-    sync::watch, time::Instant,
+    sync::Mutex as AsyncMutex, sync::RwLock as AsyncRwLock, sync::Semaphore, sync::broadcast,
+    sync::mpsc, sync::oneshot, sync::watch, time::Instant,
 };
 use uuid::Uuid;
 
@@ -78,6 +78,7 @@ pub(crate) type AbortResponses = Vec<(
 
 #[derive(Default)]
 pub(crate) struct PendingInteractionState {
+    /// Set once the worker ends and takes no further requests.
     pub(crate) closed: bool,
     pub(crate) requests: HashMap<u64, PendingInteraction>,
 }
@@ -961,7 +962,9 @@ pub struct SessionManager {
     settings: Arc<VanoraSettings>,
     workspace_resource_options: WorkspaceResourceOptions,
     launcher: Option<SessionLauncher>,
-    workspace_gate: Arc<AsyncMutex<()>>,
+    /// Keeps a workspace's trust as it is while a session opens. Sessions open
+    /// beside each other, as one can wait long for a sign-in to be renewed.
+    workspace_gate: Arc<AsyncRwLock<()>>,
 }
 
 /// Builds a conversation's run configuration and resource options from the
@@ -1133,7 +1136,7 @@ impl SessionManager {
             settings,
             workspace_resource_options: WorkspaceResourceOptions::new(user_config_dir),
             launcher: None,
-            workspace_gate: Arc::new(AsyncMutex::new(())),
+            workspace_gate: Arc::new(AsyncRwLock::new(())),
         }
     }
 
@@ -1262,7 +1265,7 @@ impl SessionManager {
         let reviewed = reviewed.to_owned();
         // Keep the update and worker retirement together when the HTTP requester disconnects.
         tokio::spawn(async move {
-            let _change = sessions.workspace_gate.lock().await;
+            let _change = sessions.workspace_gate.write().await;
             let trust = sessions.workspace_trust_store();
             let changed = tokio::task::spawn_blocking(move || {
                 let previous = trust.status(&reviewed)?;
@@ -1474,8 +1477,8 @@ impl SessionManager {
 
     /// Acquire the global workspace gate before any per-session `attach_gate`
     /// to preserve the strict `workspace_gate` -> `attach_gate(id)` lock order.
-    pub(crate) async fn lock_workspace_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.workspace_gate.lock().await
+    pub(crate) async fn lock_workspace_gate(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.workspace_gate.read().await
     }
 
     /// Start a live session at a new or reserved ID, optionally recording its parent.
@@ -1496,7 +1499,7 @@ impl SessionManager {
     /// holds [`Self::lock_workspace_gate`].
     pub(crate) async fn create_session_at_locked(
         &self,
-        workspace_guard: &tokio::sync::MutexGuard<'_, ()>,
+        workspace_guard: &tokio::sync::RwLockReadGuard<'_, ()>,
         session_id: SessionId,
         parent_session: Option<&str>,
     ) -> Result<SessionHandle> {
@@ -1524,7 +1527,7 @@ impl SessionManager {
         workspace: &Path,
         parent_session: Option<&str>,
     ) -> Result<SessionHandle> {
-        let change = self.workspace_gate.lock().await;
+        let change = self.workspace_gate.read().await;
         self.create_workspace_session_with_parent_locked(
             &change,
             session_id,
@@ -1536,7 +1539,7 @@ impl SessionManager {
 
     async fn create_workspace_session_with_parent_locked(
         &self,
-        _workspace_guard: &tokio::sync::MutexGuard<'_, ()>,
+        _workspace_guard: &tokio::sync::RwLockReadGuard<'_, ()>,
         session_id: SessionId,
         workspace: &Path,
         parent_session: Option<&str>,
@@ -1567,7 +1570,7 @@ impl SessionManager {
             mut config,
             resource_options,
         } = launcher(launch, workspace.to_path_buf()).await?;
-        let _change = self.workspace_gate.lock().await;
+        let _change = self.workspace_gate.read().await;
         let trusted = self
             .workspace_trust_store()
             .status(workspace)?
@@ -1598,7 +1601,7 @@ impl SessionManager {
         session_id: SessionId,
         workspace: &Path,
     ) -> std::result::Result<SessionHandle, SessionAccessError> {
-        let _change = Arc::clone(&self.workspace_gate).lock_owned().await;
+        let _change = Arc::clone(&self.workspace_gate).read_owned().await;
         let _attach = self.supervisor.attach_gate(session_id).lock_owned().await;
         if self
             .archived_at(session_id)
@@ -1650,7 +1653,7 @@ impl SessionManager {
         if launch.is_empty() {
             return self.reopen_session_in(session_id, workspace).await;
         }
-        let _change = Arc::clone(&self.workspace_gate).lock_owned().await;
+        let _change = Arc::clone(&self.workspace_gate).read_owned().await;
         let _attach = self.supervisor.attach_gate(session_id).lock_owned().await;
         if self
             .archived_at(session_id)
@@ -1991,7 +1994,7 @@ impl SessionManager {
         force_restrict_desktop: bool,
     ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
     {
-        let change = self.workspace_gate.lock().await;
+        let change = self.workspace_gate.read().await;
         self.fork_session_with_target_locked(
             &change,
             source_id,
@@ -2007,7 +2010,7 @@ impl SessionManager {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fork_session_with_target_locked(
         &self,
-        _workspace_guard: &tokio::sync::MutexGuard<'_, ()>,
+        _workspace_guard: &tokio::sync::RwLockReadGuard<'_, ()>,
         source_id: SessionId,
         entry_id: Option<EntryId>,
         position: Option<SessionForkPosition>,
@@ -2601,7 +2604,7 @@ impl SessionManager {
                 return Ok(session);
             }
         }
-        let change = Arc::clone(&self.workspace_gate).lock_owned().await;
+        let change = Arc::clone(&self.workspace_gate).read_owned().await;
         // Archive, restore, and opening an existing worker share this gate.
         let attach = self.supervisor.attach_gate(session_id).lock_owned().await;
         if self
@@ -3387,6 +3390,35 @@ mod tests {
         teammate.team.leave();
         assert!(manager.session_summaries().expect("list again").is_empty());
         drop((draft, teammate));
+        manager.shutdown_workers().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_session_opens_while_another_one_is_still_opening() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(directory.path()),
+            directory.path().to_path_buf(),
+            test_config::test_config(
+                directory.path(),
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        // As long as a session that waits for its sign-in to be renewed.
+        let opening = manager.lock_workspace_gate().await;
+        let session = tokio::time::timeout(
+            Duration::from_secs(10),
+            manager.create_session_at(SessionId::new(), None),
+        )
+        .await
+        .expect("the other session does not wait")
+        .expect("create session");
+        // Trust in a workspace must not change under a session that opens.
+        assert!(manager.workspace_gate.try_write().is_err());
+        drop((opening, session));
         manager.shutdown_workers().await.expect("shutdown");
     }
 

@@ -22,8 +22,10 @@ use vanora_core::protocol::{
 use vanora_core::remote::{
     RemoteGrantPermission, RemotePeer, RemoteSessionReader, RemoteSessionWriter,
 };
-use vanora_core::runtime::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
-use vanora_core::server::{DurableManager, SessionManager, serve};
+use vanora_core::runtime::{
+    AgentSession, PermissionMode, ProviderApi, SessionStore, ThinkingSelection, VanoraSettings,
+};
+use vanora_core::server::{DurableManager, SessionFrontend, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-interaction-test-token";
 const MODEL: &str = "deepseek-chat";
@@ -331,6 +333,87 @@ async fn deferred_request_keeps_its_submission_reference_live_and_on_replay() {
         replayed.id,
         InteractionReplyStatus::Accepted,
     );
+
+    socket.disconnect().await;
+    server_task.abort();
+    let _ = server_task.await;
+    sessions.shutdown_workers().await.expect("stop workers");
+    model_task.abort();
+    let _ = model_task.await;
+}
+
+#[tokio::test]
+async fn a_session_that_replaced_its_conversation_still_asks_its_client() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    expose_full_tool_catalog(directory.path());
+    let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(two_deferred_questions))
+        .with_state(ModelRequests::default());
+    let model_task = tokio::spawn(async move { axum::serve(model_listener, routes).await });
+
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().unwrap();
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+    // A session of its embedder, as in `vanora --mode rpc`, keeps its worker
+    // when its conversation is replaced.
+    let store = SessionStore::project(directory.path());
+    let mut agent = AgentSession::create(config.clone(), store.clone()).unwrap();
+    agent.set_settings(Arc::new(VanoraSettings::read_for_workspace(
+        directory.path(),
+        &directory.path().join("user"),
+    )));
+    let sessions = SessionManager::new(store, config);
+    let session = sessions
+        .register_session(agent, SessionFrontend::default())
+        .unwrap()
+        .session_id()
+        .to_string();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(serve(
+        listener,
+        sessions.clone(),
+        DurableManager::open(directory.path().join("durable.sqlite")).unwrap(),
+        OWNER_TOKEN.to_owned(),
+        directory.path().join("grants.sqlite"),
+    ));
+    let peer = RemotePeer::new(&url, OWNER_TOKEN).unwrap();
+    let mut socket = Socket::connect(&peer, &session).await;
+
+    for prompt_id in ["first", "second"] {
+        socket
+            .send(RpcInputRecord::Command(RpcCommand::Prompt {
+                id: Some(prompt_id.to_owned()),
+                message: "Ask for a label while working.".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            }))
+            .await;
+        let question = socket.interaction().await;
+        socket.settles_without_host_coordination(prompt_id).await;
+        socket
+            .query(
+                "replace",
+                RpcCommand::NewSession {
+                    id: Some("replace".to_owned()),
+                    parent_session: None,
+                },
+            )
+            .await;
+        // The question belonged to the conversation that was replaced.
+        assert_reply(
+            &socket
+                .reply("late-answer", question.id, answer(), None)
+                .await,
+            question.id,
+            InteractionReplyStatus::NotPending,
+        );
+    }
 
     socket.disconnect().await;
     server_task.abort();

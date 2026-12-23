@@ -2967,6 +2967,196 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    fn guest() -> crate::protocol::MessageAuthor {
+        crate::protocol::MessageAuthor::new(
+            "grant:alice",
+            "Alice",
+            crate::protocol::ParticipantRole::Message,
+        )
+    }
+
+    // Everything the model does after a guest's message builds on it. The
+    // limit must therefore reach a run that is already going, and yet leave
+    // what the owner sets, during the run and after it.
+    #[tokio::test]
+    async fn a_guest_who_steers_the_owners_run_takes_full_access_from_it() -> Result<()> {
+        use crate::runtime::{
+            InteractionClient, InteractionEvent, InteractionKind, InteractionResponse,
+            PermissionDecision,
+        };
+        use futures_util::FutureExt as _;
+
+        for tightened in [None, Some(PermissionPreset::ReadOnly)] {
+            let directory = tempfile::tempdir()?;
+            let workspace = directory.path().join("workspace");
+            std::fs::create_dir(&workspace)?;
+            let write = |id: &str| {
+                let path = format!("../{id}.txt");
+                call_tool(id, "write", json!({"path":path, "content":id}))
+            };
+            let (mut session, _) = tool_session(
+                &workspace,
+                ToolExecutionMode::Sequential,
+                vec![
+                    write("own"),
+                    write("steered"),
+                    write("late"),
+                    completion(json!({"content":"Done"})),
+                ],
+            )?;
+            let (client, mut receiver) = InteractionClient::channel();
+            session.set_interaction_client(client);
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let owner = tokio::spawn({
+                let asked = Arc::clone(&asked);
+                async move {
+                    while let Some(event) = receiver.recv().await {
+                        if let InteractionEvent::Request(request) = event {
+                            asked.lock().unwrap().push(request.kind().clone());
+                            let allow = PermissionDecision::AllowOnce;
+                            request
+                                .respond(InteractionResponse::Permission(allow))
+                                .unwrap();
+                        }
+                    }
+                }
+            });
+            // Approved for the session before anybody else could use it.
+            session.session_allowed_tools.insert("write".into());
+            let queue = session.queue_handle();
+            let control = session.begin_live_permissions();
+            let mut refused = Vec::new();
+            session
+                .prompt("Write a file".into(), &mut |event| {
+                    let AgentEvent::ToolCallEnd { id, is_error, .. } = event else {
+                        return Ok(());
+                    };
+                    if id == "own" {
+                        queue
+                            .steer_with_raw_images_authored("And two more", vec![], Some(guest()))
+                            .now_or_never()
+                            .context("queued at once")??;
+                    } else if id == "steered"
+                        && let Some(preset) = tightened
+                    {
+                        control.update(|_| preset.axes())?;
+                    }
+                    if is_error {
+                        refused.push(id);
+                    }
+                    Ok(())
+                })
+                .await?;
+            session.finish_live_permissions();
+            owner.abort();
+
+            let expected = tightened.unwrap_or(PermissionPreset::FullAccess);
+            assert_eq!(session.permission.effective_axes(), expected.axes());
+            assert!(session.session_allowed_tools.is_empty());
+            let asked = std::mem::take(&mut *asked.lock().unwrap());
+            if tightened.is_some() {
+                assert_eq!((asked.len(), refused), (1, vec!["late".to_owned()]));
+            } else {
+                assert_eq!((asked.len(), refused), (2, vec![]));
+            }
+            for request in asked {
+                let InteractionKind::Permission {
+                    owner_only,
+                    requested_by,
+                    ..
+                } = request
+                else {
+                    panic!("expected an approval, got {request:?}");
+                };
+                assert!(owner_only);
+                assert_eq!(requested_by, Some(guest()));
+            }
+            for id in ["own", "steered"] {
+                let file = directory.path().join(format!("{id}.txt"));
+                assert_eq!(std::fs::read_to_string(file)?, id);
+            }
+        }
+        Ok(())
+    }
+
+    // Nobody's message starts the run that takes in the results of background
+    // work, so only the session knows that a guest asked for that work.
+    #[tokio::test]
+    async fn a_guests_background_work_reports_back_within_the_guests_limits() -> Result<()> {
+        fn announced(request: &Value) -> Vec<&str> {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] != "system")
+                .filter_map(|message| message["content"].as_str())
+                .filter(|text| text.contains("Permissions changed"))
+                .collect()
+        }
+
+        let directory = tempfile::tempdir()?;
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            (0..5)
+                .map(|_| completion(json!({"content":"Done"})))
+                .collect(),
+        )?;
+        let queue = session.queue_handle();
+        queue.enable_background_input();
+        let cancellation = CancellationToken::new();
+        let mut sink = |_| Ok(());
+        session.prompt("Prepare".into(), &mut sink).await?;
+
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        assert!(
+            queue
+                .background_sender()
+                .context("background input")?
+                .watch(async move {
+                    let _ = finished.await;
+                    None
+                })
+        );
+        session
+            .prompt_with_raw_images_authored(
+                "Build it".into(),
+                Vec::new(),
+                Some(guest()),
+                Some(crate::protocol::MessageIntent::Command),
+                &cancellation,
+                &mut sink,
+            )
+            .await?;
+        let report = || BackgroundInput::Notification("The build goes on".into());
+        session
+            .prompt_from_background(report(), &cancellation, &mut sink)
+            .await?;
+        drop(finish);
+        while queue.has_background_activity() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..2 {
+            session
+                .prompt_from_background(report(), &cancellation, &mut sink)
+                .await?;
+        }
+
+        for request in 1..4 {
+            let request = transport.request_body(request);
+            let [limit] = announced(&request)[..] else {
+                panic!("expected one change: {request}");
+            };
+            assert!(limit.contains("`workspace-write`"), "{limit}");
+        }
+        let request = transport.request_body(4);
+        let [_, restored] = announced(&request)[..] else {
+            panic!("expected the limit to end: {request}");
+        };
+        assert!(restored.contains("`danger-full-access`"), "{restored}");
+        Ok(())
+    }
+
     // The standalone reviewer needs the session workspace and task even
     // when the host process was started in another directory.
     #[tokio::test]

@@ -361,7 +361,10 @@ enum QueuedInput {
         author: Option<crate::protocol::MessageAuthor>,
         intent: crate::protocol::MessageIntent,
     },
-    PluginCommand(String),
+    PluginCommand {
+        text: String,
+        author: Option<crate::protocol::MessageAuthor>,
+    },
 }
 
 impl QueuedInput {
@@ -370,7 +373,7 @@ impl QueuedInput {
         match self {
             Self::Prepared(input) => input.intent != crate::protocol::MessageIntent::ChatOnly,
             Self::Raw { intent, .. } => *intent != crate::protocol::MessageIntent::ChatOnly,
-            Self::PluginCommand(_) => false,
+            Self::PluginCommand { .. } => false,
         }
     }
 
@@ -401,8 +404,7 @@ impl QueuedInput {
     fn text(&self) -> &str {
         match self {
             Self::Prepared(input) => &input.text,
-            Self::Raw { text, .. } => text,
-            Self::PluginCommand(text) => text,
+            Self::Raw { text, .. } | Self::PluginCommand { text, .. } => text,
         }
     }
 
@@ -420,7 +422,10 @@ impl QueuedInput {
                 prepared.intent = *intent;
                 prepared
             }
-            Self::PluginCommand(text) => model::UserInput::text(text.clone()),
+            Self::PluginCommand { text, author } => model::UserInput {
+                author: author.clone(),
+                ..model::UserInput::text(text.clone())
+            },
         }
     }
 }
@@ -663,7 +668,7 @@ impl AgentQueueHandle {
         expand: bool,
     ) -> Result<QueuedInput> {
         if self.is_plugin_command(&text) {
-            return Ok(QueuedInput::PluginCommand(text));
+            return Ok(QueuedInput::PluginCommand { text, author: None });
         }
         let text = if expand {
             self.expand_prompt(text)?
@@ -699,7 +704,7 @@ impl AgentQueueHandle {
             && intent == crate::protocol::MessageIntent::Auto
             && self.is_plugin_command(&text)
         {
-            return Ok(QueuedInput::PluginCommand(text));
+            return Ok(QueuedInput::PluginCommand { text, author });
         }
         let text = if allow_plugin_commands && intent != crate::protocol::MessageIntent::ChatOnly {
             self.expand_prompt(text)?
@@ -1217,9 +1222,12 @@ impl AgentQueueHandle {
                 let (claimed, tail) = remaining.split_at(count);
                 remaining = tail;
                 for (queued, input) in claimed.iter().zip(prepared.by_ref()) {
-                    if matches!(queued.input, QueuedInput::PluginCommand(_)) {
+                    if matches!(queued.input, QueuedInput::PluginCommand { .. }) {
                         if let Some(prompt) = self.run_queued_command(&input.text).await {
-                            delivered.push(model::UserInput::text(prompt));
+                            delivered.push(model::UserInput {
+                                text: prompt,
+                                ..input
+                            });
                         }
                     } else {
                         delivered.push(input);
@@ -1273,7 +1281,7 @@ impl AgentQueueHandle {
                 break;
             }
             count += 1;
-            if matches!(current.input, QueuedInput::PluginCommand(_)) {
+            if matches!(current.input, QueuedInput::PluginCommand { .. }) {
                 break;
             }
         }
@@ -1324,6 +1332,21 @@ impl AgentQueueHandle {
 
     pub(crate) fn has_pending(&self) -> bool {
         queue_lock(&self.0.state).has_ready_input()
+    }
+
+    /// How many messages were queued so far, for [`Self::has_message_after`].
+    pub(crate) fn message_count(&self) -> u64 {
+        queue_lock(&self.0.state).enqueue_order
+    }
+
+    /// Whether a run can take in a message that was queued after `count` others.
+    pub(crate) fn has_message_after(&self, count: u64) -> bool {
+        let state = queue_lock(&self.0.state);
+        !state.drain_suspended
+            && [&state.steering, &state.follow_up]
+                .into_iter()
+                .filter_map(|messages| messages.back())
+                .any(|message| message.order > count)
     }
 }
 
@@ -1450,10 +1473,14 @@ mod tests {
         let queue = AgentQueueHandle::new_detached();
         let lane = PromptBehavior::Steer;
         let cancellation = CancellationToken::new();
+        let command = |text: &str| QueuedInput::PluginCommand {
+            text: text.into(),
+            author: None,
+        };
         queue.steer("first");
-        queue.enqueue(lane, QueuedInput::PluginCommand("/pause".into()));
+        queue.enqueue(lane, command("/pause"));
         queue.steer("second");
-        queue.enqueue(lane, QueuedInput::PluginCommand("/later".into()));
+        queue.enqueue(lane, command("/later"));
         let selected: Vec<_> = queue_lock(&queue.0.state)
             .inputs(lane)
             .iter()

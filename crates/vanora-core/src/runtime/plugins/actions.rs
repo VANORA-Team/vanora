@@ -143,6 +143,21 @@ impl PluginActions {
         }
     }
 
+    /// The session's permissions with the limits of the current run. The copy
+    /// dates from the start of the run, and a collaborator can join it later.
+    fn run_permissions(&self) -> SessionPermissions {
+        let mut permissions = self.permissions.clone();
+        if let Some(multi_user) = self
+            .interaction
+            .as_ref()
+            .and_then(InteractionClient::multi_user)
+        {
+            permissions.collaborator_run = multi_user.is_collaborator_run();
+            permissions.multi_user_privacy |= multi_user.is_privacy_enforced();
+        }
+        permissions
+    }
+
     fn require_session_read(&self, permissions: &PluginPermissions) -> PluginResult<()> {
         if permissions.session == SessionAccess::Read {
             Ok(())
@@ -217,7 +232,7 @@ impl PluginActions {
             .workspace
             .local_root()
             .ok_or_else(|| invalid("plugin actions require a local workspace"))?;
-        let mut permissions = self.permissions.clone();
+        let mut permissions = self.run_permissions();
         permissions.sandbox_active = self.command_executor.confinement().is_sandboxed();
         permissions.sandbox_refusal = self.command_executor.sandbox_refusal().map(str::to_owned);
         tools::prepare_plugin_call(
@@ -388,7 +403,7 @@ impl PluginActions {
             input: json!({ "command": command_line }),
             arguments_error: None,
         };
-        let mut session_permissions = self.permissions.clone();
+        let mut session_permissions = self.run_permissions();
         // Never assume confinement if the actual executor is unconfined.
         session_permissions.sandbox_active = self.command_executor.confinement().is_sandboxed();
         session_permissions.sandbox_refusal =

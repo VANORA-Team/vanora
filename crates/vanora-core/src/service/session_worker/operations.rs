@@ -7,7 +7,8 @@ use crate::protocol::{
 };
 use crate::runtime::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
-    RpcBashExecutionHandle, SessionNameHandle, SessionReadHandle, pi_events::PiJsonEventMapper,
+    MultiUserContext, RpcBashExecutionHandle, SessionNameHandle, SessionPermissionControl,
+    SessionReadHandle, SubagentControl, pi_events::PiJsonEventMapper,
 };
 use anyhow::Result;
 use serde_json::json;
@@ -25,7 +26,7 @@ use crate::service::{
 
 use super::{
     RPC_ACTIVITY_ID_BYTES, RpcModelSnapshot, answer_subagent_control, compact_result_value,
-    defer_runtime_request, emit, emit_compaction_event, emit_session_info_changed,
+    defer_request, defer_runtime_request, emit, emit_compaction_event, emit_session_info_changed,
     handle_host_coordination_reply, handle_live_permissions, interaction_reply_response,
     model_read_response, resolve_interaction, send_export_html_response, send_failure,
     send_response, session_read_response, sync_agent_state, wait_for_worker_shutdown,
@@ -418,31 +419,117 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
         )
     };
     let permission_control = agent.begin_live_permissions();
-    let mut compact_future =
-        Box::pin(agent.compact_with_events(custom_instructions.as_deref(), &mut sink));
+    let (result, abort_responses) = serve_during(
+        Box::pin(agent.compact_with_events(custom_instructions.as_deref(), &mut sink)),
+        ServeParams {
+            abort: || queue.abort(),
+            refusal: Some(
+                "cannot modify the session while compaction is running; retry after it settles",
+            ),
+            queue,
+            commands,
+            deferred_runtime,
+            pending,
+            events,
+            session_reader,
+            session_name,
+            shutdown,
+            model_snapshot,
+            detached_bash,
+            subagent_control: &subagent_control,
+            permission_control: Some(&permission_control),
+            multi_user: &multi_user,
+        },
+    )
+    .await;
+    agent.finish_live_permissions();
+    sync_agent_state(agent, events);
+
+    match result {
+        Ok(result) => match compact_result_value(result) {
+            Ok(data) => send_response(response, RpcResponse::success(id, "compact", Some(data))),
+            Err(error) => send_failure(response, id, "compact", format!("{error:#}")),
+        },
+        Err(error) => send_failure(response, id, "compact", format!("{error:#}")),
+    }
+    for (id, response) in abort_responses {
+        send_response(response, RpcResponse::success(id, "abort", None));
+    }
+}
+
+pub(super) struct ServeParams<'a, A> {
+    /// Cancel the operation.
+    pub(super) abort: A,
+    /// How to refuse a command that changes the session. Without one, the
+    /// command waits until the operation ended.
+    pub(super) refusal: Option<&'static str>,
+    pub(super) queue: &'a AgentQueueHandle,
+    pub(super) commands: &'a mut mpsc::Receiver<WorkerRequest>,
+    pub(super) deferred_runtime: &'a mut VecDeque<WorkerRpcRequest>,
+    pub(super) pending: &'a PendingInteractions,
+    pub(super) events: &'a SessionEventHub,
+    pub(super) session_reader: Option<&'a SessionReadHandle>,
+    pub(super) session_name: &'a SessionNameHandle,
+    pub(super) shutdown: &'a mut watch::Receiver<bool>,
+    pub(super) model_snapshot: &'a RpcModelSnapshot,
+    /// Direct bash beside the operation, for a session that runs it so.
+    pub(super) detached_bash: Option<DetachedBash>,
+    pub(super) subagent_control: &'a SubagentControl,
+    pub(super) permission_control: Option<&'a SessionPermissionControl>,
+    pub(super) multi_user: &'a MultiUserContext,
+}
+
+/// Run an operation that asks the model on behalf of the idle session, and
+/// serve the session's clients meanwhile. An abort or a shutdown cancels it.
+/// Returns its result with the aborts to confirm once the client has it.
+pub(super) async fn serve_during<T>(
+    operation: impl Future<Output = T>,
+    params: ServeParams<'_, impl Fn()>,
+) -> (T, AbortResponses) {
+    let ServeParams {
+        abort,
+        refusal,
+        queue,
+        commands,
+        deferred_runtime,
+        pending,
+        events,
+        session_reader,
+        session_name,
+        shutdown,
+        model_snapshot,
+        detached_bash,
+        subagent_control,
+        permission_control,
+        multi_user,
+    } = params;
+    tokio::pin!(operation);
     let mut abort_responses = AbortResponses::new();
     let mut commands_open = true;
     let mut shutdown_open = true;
     let result = loop {
         tokio::select! {
             biased;
-            result = &mut compact_future => break result,
+            result = &mut operation => break result,
             _ = wait_for_worker_shutdown(shutdown), if shutdown_open => {
                 shutdown_open = false;
                 commands_open = false;
                 queue.clear_queue();
-                queue.abort();
+                abort();
             }
             request = commands.recv(), if commands_open => {
                 let Some(request) = request else {
                     commands_open = false;
-                    queue.abort();
+                    abort();
                     continue;
                 };
                 let Some(request) = request.handle_snapshot(session_reader, queue, events, None)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
-                        .and_then(|request| answer_subagent_control(request, &subagent_control))
-                        .and_then(|request| handle_live_permissions(request, &permission_control, events, session_reader))
+                        .and_then(|request| answer_subagent_control(request, subagent_control))
+                        .and_then(|request| match permission_control {
+                            Some(control) => handle_live_permissions(request, control, events, session_reader),
+                            None => Some(request),
+                        })
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                     continue;
                 };
@@ -460,14 +547,18 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
                         );
                         let _ = request.response.send(Ok(None));
                     }
-                    RpcInputRecord::Command(RpcCommand::Compact { id, .. }) => send_failure(
-                        request.response,
-                        id,
-                        "compact",
-                        "cannot compact while the session is running; retry after it settles",
-                    ),
+                    RpcInputRecord::Command(RpcCommand::Compact { id, .. })
+                        if refusal.is_some() =>
+                    {
+                        send_failure(
+                            request.response,
+                            id,
+                            "compact",
+                            "cannot compact while the session is running; retry after it settles",
+                        );
+                    }
                     RpcInputRecord::Command(RpcCommand::Abort { id }) => {
-                        queue.abort();
+                        abort();
                         abort_responses.push((id, request.response));
                     }
                     RpcInputRecord::Command(RpcCommand::AbortRetry { id }) => send_response(
@@ -558,28 +649,25 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
                             })
                             .expect("matched session read command"),
                     ),
-                    RpcInputRecord::Command(command) => send_failure(
-                        request.response,
-                        command.id().map(str::to_owned),
-                        command.command_name(),
-                        "cannot modify the session while compaction is running; retry after it settles",
-                    ),
+                    RpcInputRecord::Command(command) => match refusal {
+                        Some(refusal) => send_failure(
+                            request.response,
+                            command.id().map(str::to_owned),
+                            command.command_name(),
+                            refusal,
+                        ),
+                        None => defer_request(
+                            WorkerRpcRequest {
+                                record: RpcInputRecord::Command(command),
+                                auth: caller_auth,
+                                ..request
+                            },
+                            deferred_runtime,
+                        ),
+                    },
                 }
             }
         }
     };
-    drop(compact_future);
-    agent.finish_live_permissions();
-    sync_agent_state(agent, events);
-
-    match result {
-        Ok(result) => match compact_result_value(result) {
-            Ok(data) => send_response(response, RpcResponse::success(id, "compact", Some(data))),
-            Err(error) => send_failure(response, id, "compact", format!("{error:#}")),
-        },
-        Err(error) => send_failure(response, id, "compact", format!("{error:#}")),
-    }
-    for (id, response) in abort_responses {
-        send_response(response, RpcResponse::success(id, "abort", None));
-    }
+    (result, abort_responses)
 }
