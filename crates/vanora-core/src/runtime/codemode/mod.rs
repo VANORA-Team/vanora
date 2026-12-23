@@ -489,6 +489,27 @@ done
         host.mcp.close_all().await;
     }
 
+    // The prelude catches errors from the script body, but an error in a queued
+    // job reaches only the engine.
+    #[tokio::test]
+    async fn script_fails_with_the_error_thrown_in_a_microtask() {
+        let result = run_codemode(
+            &mut TestHost::new(),
+            &mut TestSession::default(),
+            json!({"code": r#"
+                queueMicrotask(() => { throw Error("lost update"); });
+                await null;
+                return "finished";
+            "#}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("lost update"), "{}", result.content);
+    }
+
     #[tokio::test]
     async fn script_goal_uses_model_action_rules() {
         set_codemode_worker_limit(16);

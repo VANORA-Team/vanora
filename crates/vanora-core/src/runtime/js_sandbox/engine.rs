@@ -10,7 +10,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use rquickjs::function::Async;
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function};
+use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Function};
 use serde_json::Value;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -302,6 +302,24 @@ pub(crate) async fn run_script(
             }
         })
         .await;
+    // Promises turn ordinary errors into rejections. A job fails only when a
+    // `queueMicrotask` callback throws, or on an interrupt or another error that
+    // scripts cannot catch. The engine then drops the script, because that job
+    // may be the one that would have settled the promise it awaits.
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(job_error) => {
+            let message = context
+                .with(|ctx| {
+                    let error = job_error
+                        .into_value(&ctx)
+                        .map_or_else(|error| error, |thrown| ctx.throw(thrown));
+                    CaughtError::from_error(&ctx, error).to_string()
+                })
+                .await;
+            Err(ScriptFailure::Script(message.trim_end().to_owned()))
+        }
+    };
 
     match outcome {
         Ok(value) => Ok(value),

@@ -28,7 +28,7 @@ anyhow = "=1.0.104"
 # Callers that connect over HTTPS add Rustls roots. The browser bootstraps WebDriver over loopback HTTP.
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream"] }
 time = { version = "=0.3.55", features = ["formatting"] }
-rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "futures", "parallel"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "futures", "parallel"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 indexmap = { version = "=2.14.2", features = ["serde"] }
