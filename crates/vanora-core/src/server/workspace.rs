@@ -710,7 +710,22 @@ mod workspace_trust_tests {
         let prompts = workspace.join(".vanora/prompts");
         fs::create_dir_all(&prompts).unwrap();
         fs::write(prompts.join("project-only.md"), "A project-local prompt.").unwrap();
-        workspace.canonicalize().unwrap()
+        resolve_workspace(&workspace).unwrap()
+    }
+
+    /// Windows lets every user create a junction, but not a symbolic link.
+    fn link_directory(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let created = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap();
+            assert!(created.status.success(), "{created:?}");
+        }
     }
 
     async fn created_session_id(response: Response) -> SessionId {
@@ -748,7 +763,43 @@ mod workspace_trust_tests {
             .collect()
     }
 
-    #[cfg(unix)]
+    /// The desktop keeps the folder of a project in lower case with `/`, and a
+    /// session records its own with the `\\?\` prefix. Trusting either must
+    /// not fail as if the reviewed folder had been replaced.
+    #[cfg(windows)]
+    #[rstest::rstest]
+    #[case::desktop_project(|path: &str| path.replace('\\', "/").to_lowercase())]
+    #[case::session_folder(|path: &str| format!(r"\\?\{path}"))]
+    #[tokio::test]
+    async fn another_spelling_of_the_workspace_sets_its_trust(#[case] spell: fn(&str) -> String) {
+        let directory = tempfile::tempdir().unwrap();
+        let startup = directory.path().join("startup");
+        let workspace = directory.path().join("Workspace");
+        fs::create_dir(&startup).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        let workspace_path = path_string(&resolve_workspace(&workspace).unwrap()).unwrap();
+        let sessions = test_manager(directory.path(), &startup);
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &directory.path().join("grants.sqlite"),
+        )
+        .unwrap();
+
+        let Json(updated) = set_trust(
+            State(state.clone()),
+            owner_headers(&state.owner_token),
+            Json(WorkspaceTrustUpdate {
+                path: spell(&workspace_path),
+                trusted: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.path, workspace_path);
+        assert_eq!(updated.trusted, Some(true));
+        sessions.shutdown_workers().await.unwrap();
+    }
+
     #[tokio::test]
     async fn changed_workspace_path_conflicts_when_setting_trust() {
         let directory = tempfile::tempdir().unwrap();
@@ -758,9 +809,9 @@ mod workspace_trust_tests {
         fs::create_dir(&startup).unwrap();
         fs::create_dir(&workspace).unwrap();
         fs::create_dir(&elsewhere).unwrap();
-        let reviewed = workspace.canonicalize().unwrap();
+        let reviewed = resolve_workspace(&workspace).unwrap();
         let reviewed_path = path_string(&reviewed).unwrap();
-        let elsewhere = elsewhere.canonicalize().unwrap();
+        let elsewhere = resolve_workspace(&elsewhere).unwrap();
         let sessions = test_manager(directory.path(), &startup);
         let state = crate::server::http::lan_state_for_test(
             sessions.clone(),
@@ -782,7 +833,7 @@ mod workspace_trust_tests {
         assert_eq!(initial.trusted, None);
 
         fs::remove_dir(&reviewed).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &reviewed).unwrap();
+        link_directory(&elsewhere, &reviewed);
 
         let error = set_trust(
             State(state.clone()),

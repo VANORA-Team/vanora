@@ -116,6 +116,28 @@ pub fn resolve_workspace(workspace: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Whether `path` spells the directory it `resolved` to, rather than a link
+/// that leads there.
+///
+/// Windows opens one directory under many spellings, and clients send some that
+/// [`resolve_workspace`] never returns: the desktop keeps the folder of a
+/// project in lower case with `/`, and a session records its own with the
+/// `\\?\` prefix.
+pub(crate) fn spells_resolved_workspace(path: &Path, resolved: &Path) -> bool {
+    if !cfg!(windows) {
+        return path == resolved;
+    }
+    let comparable = |path: &Path| {
+        let path = dunce::simplified(path).to_string_lossy().to_lowercase();
+        // A resolved network share keeps its prefix.
+        match path.strip_prefix(r"\\?\unc\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(path),
+        }
+    };
+    comparable(path) == comparable(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

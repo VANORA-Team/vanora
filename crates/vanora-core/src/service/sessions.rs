@@ -31,7 +31,9 @@ use uuid::Uuid;
 
 use crate::runtime::permissions::SandboxMode;
 use crate::runtime::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessionResources};
-use crate::runtime::workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace};
+use crate::runtime::workspace_trust::{
+    WorkspaceTrust, WorkspaceTrustStore, resolve_workspace, spells_resolved_workspace,
+};
 use crate::service::access::{AuthenticatedPrincipal, RecheckError, recheck_session_access};
 use crate::service::grants::SessionGrantStore;
 use crate::service::rpc_ledger::{RpcRequestLedger, SessionRuntimeStore};
@@ -1250,7 +1252,7 @@ impl SessionManager {
             let changed = tokio::task::spawn_blocking(move || {
                 let previous = trust.status(&reviewed)?;
                 // A redirected path must receive a new review.
-                if previous.workspace != reviewed {
+                if !spells_resolved_workspace(&reviewed, &previous.workspace) {
                     return Ok::<_, anyhow::Error>(None);
                 }
                 let updated = trust.set(&reviewed, trusted)?;
