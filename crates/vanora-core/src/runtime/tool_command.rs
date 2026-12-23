@@ -826,7 +826,13 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
-        if let Some(session) = session {
+        // A command that ended by itself leaves the processes it put in the
+        // background running, such as a server started with `&`. Its Windows
+        // job still holds them, so ending the job would end them too. What an
+        // application on the desktop started ends with its session.
+        if let Some(session) = session
+            && (session.desktop.is_some() || !session.exited.load(Ordering::Acquire))
+        {
             session.terminate_process_tree();
         }
     }
@@ -1229,7 +1235,9 @@ impl LocalToolCommandExecutor {
                 command.env_remove("WAYLAND_SOCKET");
                 command.env_remove("XDG_SESSION_TYPE");
             }
-            command.cwd(local_path(&request.working_directory));
+            // A pty passes the folder on as it is written, and `cmd` starts in
+            // the Windows folder instead of one with the `\\?\` prefix.
+            command.cwd(dunce::simplified(&local_path(&request.working_directory)));
             let child = pair
                 .slave
                 .spawn_command(command)

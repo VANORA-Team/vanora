@@ -861,6 +861,9 @@ fn parse_path_rule(tool: &str, argument: &str, text: &str) -> Result<RuleMatcher
     );
     let glob = GlobBuilder::new(argument)
         .literal_separator(true)
+        // Windows opens `Secrets/key` and `secrets/key` as the same file, so a
+        // rule that names one has to select both.
+        .case_insensitive(cfg!(windows))
         .build()
         .with_context(|| format!("permission rule {text:?} has an invalid glob"))?
         .compile_matcher();
@@ -2702,6 +2705,13 @@ mod tests {
             rules
                 .allow_match(&PermissionCall::new("edit", &write_call("src/main.rs")))
                 .is_none()
+        );
+        // Letter case names the same file on Windows and another one on Linux.
+        assert_eq!(
+            rules
+                .allow_match(&PermissionCall::new("write", &write_call("SRC/Main.rs")))
+                .is_some(),
+            cfg!(windows)
         );
 
         // A rule authored in the `@` form selects the same files.

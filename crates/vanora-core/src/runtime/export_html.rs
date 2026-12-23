@@ -122,7 +122,10 @@ pub fn resolve_session_export_path(
         Some(path) if path == "~" => {
             home_directory().context("cannot expand `~` because the home directory is unknown")?
         }
-        Some(path) if path.as_encoded_bytes().starts_with(b"~/") => {
+        Some(path)
+            if path.as_encoded_bytes().starts_with(b"~/")
+                || (cfg!(windows) && path.as_encoded_bytes().starts_with(br"~\")) =>
+        {
             let suffix = match path.to_str() {
                 Some(path) => Path::new(&path[2..]),
                 None => Path::new(path).strip_prefix("~")?,

@@ -36,9 +36,7 @@ use vanora_tui_sdk::terminal_io::KeyboardSupport;
 
 #[cfg(any(unix, test))]
 const ESC: u8 = 0x1b;
-#[cfg(any(unix, test))]
 const BEL: u8 = 0x07;
-#[cfg(any(unix, test))]
 const PALETTE_SIZE: usize = 16;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -116,7 +114,6 @@ pub(crate) fn take_pending_input() -> Vec<u8> {
 
 /// Which reported color an OSC reply carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(unix, test))]
 enum ColorTarget {
     Background,
     Palette(u8),
@@ -126,7 +123,6 @@ enum ColorTarget {
 ///
 /// OSC 10 (foreground) and every other OSC command are rejected: this query
 /// only asks for the background and the 16-color palette.
-#[cfg(any(unix, test))]
 fn parse_osc_color_reply(sequence: &[u8]) -> Option<(ColorTarget, (u8, u8, u8))> {
     let body = sequence.strip_prefix(b"\x1b]")?;
     let body = body
@@ -149,7 +145,6 @@ fn parse_osc_color_reply(sequence: &[u8]) -> Option<(ColorTarget, (u8, u8, u8))>
     }
 }
 
-#[cfg(any(unix, test))]
 fn parse_palette_index(value: &[u8]) -> Option<u8> {
     if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
         return None;
@@ -159,7 +154,6 @@ fn parse_palette_index(value: &[u8]) -> Option<u8> {
 }
 
 /// Parse `rgb:rrrr/gggg/bbbb`, `#rrggbb`, or `#rgb`.
-#[cfg(any(unix, test))]
 fn parse_osc_color_value(value: &[u8]) -> Option<(u8, u8, u8)> {
     let value = std::str::from_utf8(value).ok()?.trim();
     if let Some(hex) = value.strip_prefix('#') {
@@ -194,7 +188,6 @@ fn parse_osc_color_value(value: &[u8]) -> Option<(u8, u8, u8)> {
     ))
 }
 
-#[cfg(any(unix, test))]
 fn strip_color_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     value
         .get(..prefix.len())
@@ -203,7 +196,6 @@ fn strip_color_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// An OSC channel is 1 to 4 hexadecimal digits, scaled to 0-255.
-#[cfg(any(unix, test))]
 fn parse_hex_channel(channel: &str) -> Option<u8> {
     if channel.is_empty()
         || channel.len() > 4
@@ -354,15 +346,24 @@ impl PaletteReplies {
     }
 
     fn palette(&self) -> Option<TerminalPalette> {
-        let background = self.background?;
-        let colors = self
-            .colors
+        assemble_palette(self.background, &self.colors)
+    }
+}
+
+/// The palette a terminal reported: nothing without its background, and its ANSI colors only when
+/// it reported all of them.
+fn assemble_palette(
+    background: Option<(u8, u8, u8)>,
+    colors: &[Option<(u8, u8, u8)>; PALETTE_SIZE],
+) -> Option<TerminalPalette> {
+    Some(TerminalPalette {
+        background: background?,
+        colors: colors
             .iter()
             .copied()
             .collect::<Option<Vec<_>>>()
-            .and_then(|colors| colors.try_into().ok());
-        Some(TerminalPalette { background, colors })
-    }
+            .and_then(|colors| colors.try_into().ok()),
+    })
 }
 
 #[cfg(any(unix, test))]
@@ -568,14 +569,15 @@ mod platform {
 
 /// Windows queries the console through crossterm's key events.
 ///
-/// ConPTY turns the terminal's CSI replies into key records and drops the leading ESC, so the
-/// reply characters (`[?61;4;...c`, `[6;20;10t`) are reassembled and parsed by their bodies.
-/// Keys typed while the query runs are kept for the TUI input loop.
+/// The replies arrive as key records, and crossterm drops the control characters among them. So
+/// the characters that remain (`[?61;4;...c`, `[6;20;10t`, `]11;rgb:0c0c/0c0c/0c0c\`) are
+/// reassembled and parsed by their bodies. Keys typed while the query runs are kept for the TUI
+/// input loop.
 #[cfg(windows)]
 mod platform {
     use std::{
         io::{self, IsTerminal, Write},
-        time::Instant,
+        time::{Duration, Instant},
     };
 
     use crossterm::{
@@ -584,9 +586,14 @@ mod platform {
     };
 
     use super::{
-        KeyboardSupport, QUERY_TIMEOUT, RawModeGuard, TerminalImageSupport, TerminalPalette,
-        da1_reports_sixel, is_device_attributes_reply, parse_cell_size_reply,
+        ColorTarget, KeyboardSupport, PALETTE_SIZE, QUERY_TIMEOUT, RawModeGuard,
+        TerminalImageSupport, TerminalPalette, assemble_palette, da1_reports_sixel,
+        is_device_attributes_reply, parse_cell_size_reply, parse_osc_color_reply,
     };
+
+    /// How long colors may follow the device attributes. The console answers those itself, while
+    /// an older one passes a question about colors on to the terminal it runs in.
+    const COLOR_GRACE: Duration = Duration::from_millis(50);
 
     pub(super) fn query() -> (
         Option<TerminalPalette>,
@@ -603,6 +610,10 @@ mod platform {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return unavailable;
         }
+        // The classic console prints escape sequences as text until this turns them on.
+        if !crossterm::ansi_support::supports_ansi() {
+            return unavailable;
+        }
         let already_raw = terminal::is_raw_mode_enabled().unwrap_or(false);
         if !already_raw && terminal::enable_raw_mode().is_err() {
             return unavailable;
@@ -610,14 +621,54 @@ mod platform {
         let _raw_mode = RawModeGuard {
             restore: !already_raw,
         };
-        let mut stdout = io::stdout();
-        // The cell size reply precedes the DA1 sentinel so the read stops after both.
-        if stdout.write_all(b"\x1b[16t\x1b[c").is_err() || stdout.flush().is_err() {
-            return unavailable;
-        }
-        let deadline = Instant::now() + QUERY_TIMEOUT;
-        let mut replies = String::new();
+        // A reply that misses the deadline would be typed into the prompt. Over a network it
+        // easily does, so a remote session does not ask for colors.
+        let ask_colors = std::env::var_os("SSH_CONNECTION").is_none_or(|value| value.is_empty());
+        let mut text = String::new();
         let mut pending = Vec::new();
+        // The cell size reply precedes the DA1 sentinel so the read stops after both.
+        let first = if ask_colors {
+            "\x1b]11;?\x1b\\\x1b[16t\x1b[c"
+        } else {
+            "\x1b[16t\x1b[c"
+        };
+        let mut replies = ask(first, &mut text, &mut pending, |replies| {
+            !ask_colors || replies.background.is_some()
+        });
+        // Only a terminal that knows the question gets the other sixteen.
+        if replies.background.is_some() {
+            let mut colors = (0..PALETTE_SIZE)
+                .map(|index| format!("\x1b]4;{index};?\x1b\\"))
+                .collect::<String>();
+            colors.push_str("\x1b[c");
+            replies = ask(&colors, &mut text, &mut pending, |replies| {
+                replies.device_attributes > 1 && replies.colors.iter().all(Option::is_some)
+            });
+        }
+        pending.extend_from_slice(&replies.typed);
+        (
+            assemble_palette(replies.background, &replies.colors),
+            KeyboardSupport::Unknown,
+            pending,
+            replies.support,
+        )
+    }
+
+    /// Send `query` and add the characters that come back to `text`, until the device attributes
+    /// are there and `complete` holds, or time runs out. Returns what all of `text` says.
+    fn ask(
+        query: &str,
+        text: &mut String,
+        pending: &mut Vec<u8>,
+        complete: impl Fn(&Replies) -> bool,
+    ) -> Replies {
+        let answered = Replies::read(text).device_attributes;
+        let mut stdout = io::stdout();
+        if stdout.write_all(query.as_bytes()).is_err() || stdout.flush().is_err() {
+            return Replies::read(text);
+        }
+        let mut deadline = Instant::now() + QUERY_TIMEOUT;
+        let mut attributes_arrived = false;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || !matches!(event::poll(remaining), Ok(true)) {
@@ -629,9 +680,15 @@ mod platform {
             match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     if let KeyCode::Char(character) = key.code {
-                        replies.push(character);
-                        if da1_reply_complete(&replies) {
-                            break;
+                        text.push(character);
+                        let replies = Replies::read(text);
+                        if replies.device_attributes > answered {
+                            if complete(&replies) {
+                                return replies;
+                            }
+                            if !std::mem::replace(&mut attributes_arrived, true) {
+                                deadline = deadline.min(Instant::now() + COLOR_GRACE);
+                            }
                         }
                     } else if let Some(bytes) = pending_key_bytes(key.code) {
                         pending.extend(bytes);
@@ -640,8 +697,7 @@ mod platform {
                 _ => {}
             }
         }
-        let support = parse_windows_replies(&replies, &mut pending);
-        (None, KeyboardSupport::Unknown, pending, support)
+        Replies::read(text)
     }
 
     /// The byte sequences a key pressed during the query keeps for the input loop.
@@ -662,13 +718,49 @@ mod platform {
         })
     }
 
-    /// The ranges of complete DA1 and cell-size replies in a character stream whose leading
-    /// escapes ConPTY stripped.
+    /// The end of the color reply that starts at `start`, with the `\` that is left of its
+    /// terminator. A reply that ends with a BEL has lost it, so the colors themselves decide.
+    fn color_reply_end(text: &str, start: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let body = text.get(start..)?.strip_prefix(']')?;
+        let (target, _) = body.split_once(";rgb:")?;
+        let is_color = target == "11"
+            || target.strip_prefix("4;").is_some_and(|index| {
+                !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        if !is_color {
+            return None;
+        }
+        let mut end = start + 1 + target.len() + ";rgb:".len();
+        for channel in 0..3 {
+            if channel > 0 {
+                (bytes.get(end) == Some(&b'/')).then_some(())?;
+                end += 1;
+            }
+            let digits = bytes[end..]
+                .iter()
+                .take(4)
+                .take_while(|byte| byte.is_ascii_hexdigit())
+                .count();
+            (digits > 0).then_some(())?;
+            end += digits;
+        }
+        Some(end + usize::from(bytes.get(end) == Some(&b'\\')))
+    }
+
+    /// The ranges of complete replies in a character stream that lost its control characters.
     fn reply_ranges(text: &str) -> Vec<(usize, usize)> {
         let bytes = text.as_bytes();
         let mut ranges = Vec::new();
         let mut index = 0;
         while index + 2 < bytes.len() {
+            if bytes[index] == b']'
+                && let Some(end) = color_reply_end(text, index)
+            {
+                ranges.push((index, end));
+                index = end;
+                continue;
+            }
             if bytes[index] == b'[' {
                 let body_start = index + 1;
                 let final_byte = match bytes[body_start] {
@@ -693,30 +785,53 @@ mod platform {
         ranges
     }
 
-    /// Reads the replies out of `text` and leaves anything else in `pending` for the input loop.
-    pub(super) fn parse_windows_replies(text: &str, pending: &mut Vec<u8>) -> TerminalImageSupport {
-        let mut support = TerminalImageSupport::default();
-        let mut cursor = 0;
-        for (start, end) in reply_ranges(text) {
-            pending.extend_from_slice(&text.as_bytes()[cursor..start]);
-            cursor = end;
-            let sequence = format!("\x1b{}", &text[start..end]);
-            if is_device_attributes_reply(sequence.as_bytes()) {
-                if da1_reports_sixel(sequence.as_bytes()) {
-                    support.sixel = true;
-                }
-            } else if let Some(cell_pixels) = parse_cell_size_reply(sequence.as_bytes()) {
-                support.cell_pixels = Some(cell_pixels);
-            }
-        }
-        pending.extend_from_slice(&text.as_bytes()[cursor..]);
-        support
+    /// What a stream of characters says about the terminal, and what the user typed into it.
+    #[derive(Default)]
+    pub(super) struct Replies {
+        pub(super) background: Option<(u8, u8, u8)>,
+        pub(super) colors: [Option<(u8, u8, u8)>; PALETTE_SIZE],
+        pub(super) support: TerminalImageSupport,
+        /// How many device attributes replies, which end the answer to a query, arrived.
+        device_attributes: usize,
+        /// Everything else, for the input loop.
+        pub(super) typed: Vec<u8>,
     }
 
-    fn da1_reply_complete(text: &str) -> bool {
-        reply_ranges(text).iter().any(|(start, end)| {
-            is_device_attributes_reply(format!("\x1b{}", &text[*start..*end]).as_bytes())
-        })
+    impl Replies {
+        pub(super) fn read(text: &str) -> Self {
+            let mut replies = Self::default();
+            let mut cursor = 0;
+            for (start, end) in reply_ranges(text) {
+                replies
+                    .typed
+                    .extend_from_slice(&text.as_bytes()[cursor..start]);
+                cursor = end;
+                replies.record(&text[start..end]);
+            }
+            replies.typed.extend_from_slice(&text.as_bytes()[cursor..]);
+            replies
+        }
+
+        fn record(&mut self, body: &str) {
+            if body.starts_with(']') {
+                let sequence = format!("\x1b{}\x07", body.trim_end_matches('\\'));
+                match parse_osc_color_reply(sequence.as_bytes()) {
+                    Some((ColorTarget::Background, color)) => self.background = Some(color),
+                    Some((ColorTarget::Palette(slot), color)) => {
+                        self.colors[usize::from(slot)] = Some(color);
+                    }
+                    None => {}
+                }
+                return;
+            }
+            let sequence = format!("\x1b{body}");
+            if is_device_attributes_reply(sequence.as_bytes()) {
+                self.device_attributes += 1;
+                self.support.sixel |= da1_reports_sixel(sequence.as_bytes());
+            } else if let Some(cell_pixels) = parse_cell_size_reply(sequence.as_bytes()) {
+                self.support.cell_pixels = Some(cell_pixels);
+            }
+        }
     }
 }
 
@@ -830,19 +945,26 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_replies_lose_their_leading_escape_and_keep_typed_keys() {
-        let mut pending = Vec::new();
-        let support = platform::parse_windows_replies(
-            "x[6;20;10t[?61;4;6;7;14;21;22;23;24;28;32;42;52cy",
-            &mut pending,
+    fn windows_replies_lose_their_control_characters_and_keep_typed_keys() {
+        // As Windows Terminal and the classic console answer, with the second color ended by
+        // a BEL, which other terminals prefer and which leaves no trace.
+        let replies = platform::Replies::read(
+            r"x]11;rgb:fafa/fafa/f0f0\]4;1;rgb:c5c5/0f0f/1f1f]4;15;rgb:f2f2/f2f2/f2f2\[6;20;10t[?61;4;6;7;14;21;22;23;24;28;32;42;52cy]4",
         );
         assert_eq!(
-            support,
+            replies.support,
             TerminalImageSupport {
                 sixel: true,
                 cell_pixels: Some((10, 20)),
             }
         );
-        assert_eq!(pending, b"xy", "typed characters stay for the input loop");
+        assert_eq!(replies.background, Some((0xfa, 0xfa, 0xf0)));
+        assert_eq!(replies.colors[1], Some((0xc5, 0x0f, 0x1f)));
+        assert_eq!(replies.colors[15], Some((0xf2, 0xf2, 0xf2)));
+        assert_eq!(replies.colors[2], None);
+        assert_eq!(
+            replies.typed, b"xy]4",
+            "typed characters stay for the input loop"
+        );
     }
 }

@@ -217,7 +217,7 @@ fn write_skill(root: &Path, name: &str, description: &str, body: &str, metadata:
         format!("---\nname: {name}\ndescription: {description}\n{metadata}---\n\n{body}\n"),
     )
     .expect("write skill");
-    file.canonicalize().expect("absolute skill path")
+    dunce::canonicalize(&file).expect("absolute skill path")
 }
 
 type ModelRequests = Arc<Mutex<Vec<Value>>>;

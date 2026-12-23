@@ -77,6 +77,7 @@ impl Presentation {
                 heading_marker_min: 3,
                 show_link_destination: true,
                 image_source: true,
+                static_page: true,
                 ..MarkdownOptions::default()
             },
             fences: self,

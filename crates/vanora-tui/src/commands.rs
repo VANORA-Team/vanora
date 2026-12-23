@@ -864,7 +864,9 @@ fn request_session_picker(
                         .parse::<SessionId>()
                         .ok()
                         .filter(|id| {
+                            // A teammate may still wait for its first message.
                             item.last_message_at_ms.is_some()
+                                || item.team.is_some()
                                 || host_tasks::has_approved_origin(*id)
                         })
                         .map(|id| SessionPickerItem {
@@ -879,6 +881,7 @@ fn request_session_picker(
                             last_message_at_ms: item.last_message_at_ms,
                             path: None,
                             parent_session: item.parent_session,
+                            team: item.team,
                         })
                 })
                 .collect::<Vec<_>>()
@@ -1023,7 +1026,14 @@ enum ClipboardMode {
 pub(crate) enum ClipboardCopyAttempt {
     SystemWritten,
     X11Fallback,
-    SendToTerminal { system_error: Option<String> },
+    SendToTerminal {
+        system_error: Option<String>,
+    },
+    /// Nothing on this desktop took the text, so the terminal is asked to, which some
+    /// terminals ignore without a word.
+    AskTerminal {
+        system_error: String,
+    },
     Failed(String),
 }
 
@@ -1214,11 +1224,35 @@ fn write_clipboard_stdin(
     written.map_err(|error| format!("could not write the payload: {error}"))
 }
 
-pub(crate) struct SystemClipboard;
+/// The clipboard for as long as something copies to it. The terminal UI holds one until it exits.
+pub(crate) struct SystemClipboard {
+    /// What this process serves itself. An X11 clipboard asks its owner for the text whenever
+    /// somebody pastes, so the owner has to stay. The last [`SystemClipboard`] to go hands the
+    /// text to the desktop's clipboard manager, if there is one.
+    #[cfg(target_os = "linux")]
+    served: Arc<ServedClipboard>,
+}
+
+#[cfg(target_os = "linux")]
+type ServedClipboard = std::sync::Mutex<Option<arboard::Clipboard>>;
 
 impl SystemClipboard {
     pub(crate) fn acquire() -> Self {
-        Self
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::{Mutex, PoisonError, Weak};
+
+            static SHARED: Mutex<Weak<ServedClipboard>> = Mutex::new(Weak::new());
+            let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+            let served = shared.upgrade().unwrap_or_else(|| {
+                let served = Arc::new(ServedClipboard::default());
+                *shared = Arc::downgrade(&served);
+                served
+            });
+            Self { served }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self {}
     }
 }
 
@@ -1280,6 +1314,11 @@ impl ClipboardMode {
             ClipboardCopyAttempt::SendToTerminal {
                 system_error: Some(error),
             }
+        } else if cfg!(target_os = "linux") {
+            // A desktop can lack every helper and the X11 server, while its terminal copies.
+            ClipboardCopyAttempt::AskTerminal {
+                system_error: error,
+            }
         } else {
             ClipboardCopyAttempt::Failed(error)
         }
@@ -1297,8 +1336,38 @@ impl SystemClipboard {
                     .map(|()| ClipboardCopyAttempt::SystemWritten)
                     .map_err(|windows_error| format!("{helper_error}; {windows_error}"))
             }
+            // Desktops do not always come with a helper. A remote session keeps to its terminal,
+            // since a clipboard over a forwarded display is slow and ends with the connection.
+            Err(helper_error)
+                if clipboard_mode(|name| env::var_os(name)) == ClipboardMode::System =>
+            {
+                self.serve_text(text)
+                    .map_err(|own_error| format!("{helper_error}; {own_error}"))
+            }
             result => result,
         }
+    }
+
+    /// Offer `text` on the X11 clipboard from this process.
+    fn serve_text(&self, text: &str) -> std::result::Result<ClipboardCopyAttempt, String> {
+        let mut served = self
+            .served
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clipboard = match &mut *served {
+            Some(clipboard) => clipboard,
+            none => none.insert(arboard::Clipboard::new().map_err(|error| error.to_string())?),
+        };
+        clipboard
+            .set_text(text.to_owned())
+            .map_err(|error| error.to_string())?;
+        // As with the X11 helpers, a Wayland compositor need not mirror this selection.
+        let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+        Ok(if wayland {
+            ClipboardCopyAttempt::X11Fallback
+        } else {
+            ClipboardCopyAttempt::SystemWritten
+        })
     }
 }
 
@@ -2096,6 +2165,20 @@ fn finish_clipboard_copy(
                 }
                 None => terminal_error,
             },
+        },
+        ClipboardCopyAttempt::AskTerminal { system_error } => match write_terminal(text) {
+            Ok(clipped) => {
+                return (
+                    format!(
+                        "Sent {subject} to the terminal's clipboard{}. If it is not there, install wl-clipboard, xclip or xsel",
+                        truncation(clipped)
+                    ),
+                    ClipboardCopyDelivery::Copied,
+                );
+            }
+            Err(terminal_error) => {
+                format!("system clipboard unavailable ({system_error}); {terminal_error}")
+            }
         },
         ClipboardCopyAttempt::Failed(error) => error,
     };

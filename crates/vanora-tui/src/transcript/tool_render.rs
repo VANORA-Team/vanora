@@ -139,10 +139,13 @@ pub(crate) fn shorten_display_path(
     if path.is_empty() || path == "~" || path.starts_with("~/") {
         return path.to_owned();
     }
-    let path_buf = Path::new(path);
+    // Windows spells a resolved path with or without the `\\?\` prefix. The
+    // two compare unequal, and the prefix means nothing to a reader.
+    let path_buf = dunce::simplified(Path::new(path));
     if !path_buf.is_absolute() {
         return path.to_owned();
     }
+    let workspace_root = workspace_root.map(dunce::simplified);
     if let Some(root) = workspace_root {
         if path_buf == root {
             return ".".to_owned();
@@ -163,7 +166,7 @@ pub(crate) fn shorten_display_path(
             return format!("~/{}", relative.to_string_lossy());
         }
     }
-    path.to_owned()
+    path_buf.to_string_lossy().into_owned()
 }
 
 pub(crate) fn shorten_paths_in_text(
@@ -173,7 +176,7 @@ pub(crate) fn shorten_paths_in_text(
 ) -> String {
     let mut shortened = text.to_owned();
     if let Some(root) = workspace_root {
-        let root = root.to_string_lossy();
+        let root = dunce::simplified(root).to_string_lossy();
         let root = root.trim_end_matches(['/', '\\']);
         if !root.is_empty() {
             shortened = shortened.replace(&format!("{root}/"), "");

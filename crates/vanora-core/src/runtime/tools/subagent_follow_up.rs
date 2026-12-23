@@ -1,9 +1,11 @@
 //! What a session tells the parent about its subagents without being asked:
 //! changes nobody has settled, before the parent stops or after it may have
-//! lost sight of them, and background agents that seem to be stuck.
+//! lost sight of them, and background agents that seem to be stuck. A parent
+//! that stops also hears about the steps its checklist still has open.
 
 use super::*;
 use crate::runtime::{
+    agent::WorkState,
     subagent_runtime::{SubagentStepStatus, now_ms},
     subagent_workspace::delivery::{self, OpenDeliveries, SETTLE_GUIDANCE},
     workflow::{self, WorkflowRegistry},
@@ -94,6 +96,9 @@ pub(crate) struct FollowUpContext<'a> {
     /// Whether the parent may change files. Otherwise it cannot integrate
     /// anything, and is not asked to.
     pub(crate) can_integrate: bool,
+    pub(crate) todos: &'a TodoState,
+    pub(crate) goal: &'a GoalState,
+    pub(crate) messages: &'a [crate::runtime::model::Message],
     pub(crate) cancellation: &'a CancellationToken,
 }
 
@@ -109,8 +114,9 @@ impl FollowUp {
     /// The input for one more turn, or `None` if the parent can stop.
     ///
     /// A session that gets the results of background work in later turns is
-    /// only reminded of changes, once nothing runs that would start such a
-    /// turn. A session without later turns waits for the results here.
+    /// only reminded of changes and open steps, once nothing runs that would
+    /// start such a turn. A session without later turns waits for the results
+    /// here.
     pub(crate) async fn next(
         &mut self,
         context: FollowUpContext<'_>,
@@ -122,6 +128,9 @@ impl FollowUp {
             workflows,
             session_allowed_tools,
             can_integrate,
+            todos,
+            goal,
+            messages,
             cancellation,
         } = context;
         let active_workflows = || {
@@ -215,6 +224,17 @@ impl FollowUp {
                 ));
             }
         }
+        sections.extend(
+            WorkState::read(
+                todos,
+                goal,
+                Some(manager),
+                workflows,
+                session.unwrap_or_default(),
+                false,
+            )
+            .stop_reminder(messages),
+        );
         if sections.is_empty() {
             return None;
         }

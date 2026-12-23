@@ -1335,6 +1335,25 @@ impl App {
         }
     }
 
+    /// Open what the entry `key` stands for: a page for an agent or a workflow, and for a
+    /// teammate the session itself, in a tab of its own.
+    fn open_entry(&mut self, key: AgentKey) -> Action {
+        // A guest who was given one session cannot open another, but can read it.
+        let opens_sessions = self
+            .remote_access
+            .as_ref()
+            .is_none_or(|access| access.session_id().is_none());
+        if let AgentKey::Team(id) = &key
+            && opens_sessions
+            && let Ok(session) = id.parse::<SessionId>()
+        {
+            self.select_agent(key);
+            return Action::ResumeTab(session);
+        }
+        self.open_agent(key);
+        Action::None
+    }
+
     /// A second click opens the entry. When already reading an agent, one click opens another.
     pub(crate) fn click_agent(&mut self, key: AgentKey) -> Option<Action> {
         let now = Instant::now();
@@ -1347,7 +1366,10 @@ impl App {
         } else {
             self.focus_agents()
         };
-        if double || self.agent_view.is_some() {
+        if double {
+            return Some(self.open_entry(key));
+        }
+        if self.agent_view.is_some() {
             self.open_agent(key);
         } else {
             self.select_agent(key);
@@ -1375,15 +1397,16 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.move_agent_selection(isize::MAX / 2),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                 if let Some(key) = selected {
-                    self.open_agent(key);
+                    return self.open_entry(key);
                 }
             }
-            // Space shows or hides the agent's conversation in place; Enter opens its page.
-            KeyCode::Char(' ') => {
-                if let Some(key) = selected {
-                    self.toggle_sidebar_preview(&key);
-                }
-            }
+            // Space shows or hides the agent's conversation in place; Enter opens its page. A
+            // teammate's conversation is read on a page, and Enter opens the session itself.
+            KeyCode::Char(' ') => match selected {
+                Some(key @ AgentKey::Team(_)) => self.open_agent(key),
+                Some(key) => self.toggle_sidebar_preview(&key),
+                None => {}
+            },
             KeyCode::Char('s') => {
                 if let Some(key) = selected {
                     self.begin_subagent_steer(&key, false);
@@ -1462,6 +1485,9 @@ impl App {
                 self.status = "Refreshing workflows…".to_owned();
                 return Action::Subagent(SessionSettingRequest::Workflows);
             }
+            KeyCode::Char('o') if matches!(view, AgentKey::Team(_)) => {
+                return self.open_entry(view);
+            }
             // A team session's page reads its conversation again at once.
             KeyCode::Char('r') if matches!(view, AgentKey::Team(_)) => {
                 if let AgentKey::Team(id) = &view
@@ -1489,6 +1515,8 @@ impl App {
 pub(crate) fn entry_hints(app: &App, key: Option<&AgentKey>, on_page: bool) -> Vec<&'static str> {
     let mut hints = if on_page {
         vec!["esc back", "n/p step", "⏎ open"]
+    } else if matches!(key, Some(AgentKey::Team(_))) {
+        vec!["⏎ open", "space read"]
     } else if key.is_some_and(|key| app.preview_agent(key).is_some()) {
         vec!["⏎ open", "space preview"]
     } else {
@@ -1504,7 +1532,12 @@ pub(crate) fn entry_hints(app: &App, key: Option<&AgentKey>, on_page: bool) -> V
                 hints.extend(["s steer", "x stop", "f follow up"]);
             }
         }
-        Some(AgentKey::Team(_)) => hints.extend(["s steer", "f follow up", "r reload"]),
+        Some(AgentKey::Team(_)) => {
+            if on_page {
+                hints.push("o open session");
+            }
+            hints.extend(["s steer", "f follow up", "r reload"]);
+        }
         Some(AgentKey::Workflow(id)) => {
             if app
                 .workflow_runs

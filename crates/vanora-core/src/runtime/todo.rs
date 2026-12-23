@@ -73,7 +73,6 @@ impl TodoState {
             .ok_or_else(|| anyhow::anyhow!("TODO call must provide a `todos` array"))?;
 
         let mut parsed = Vec::with_capacity(entries.len());
-        let mut in_progress = 0;
         for (index, entry) in entries.iter().enumerate() {
             let entry = entry.as_object().ok_or_else(|| {
                 anyhow::anyhow!("TODO item {index} must be an object with a title and a status")
@@ -81,18 +80,12 @@ impl TodoState {
             allow_fields(entry, &["title", "activeForm", "details", "status"])?;
             let title = nonempty_string(entry, "title")?.to_owned();
             let status = TodoStatus::parse(required_string(entry, "status")?)?;
-            if status == TodoStatus::InProgress {
-                in_progress += 1;
-            }
             parsed.push((
                 title,
                 optional_string(entry, "activeForm")?,
                 optional_string(entry, "details")?,
                 status,
             ));
-        }
-        if in_progress > 1 {
-            bail!("at most one TODO item may be in progress; {in_progress} were given");
         }
 
         self.replace(parsed)?;
@@ -283,21 +276,6 @@ mod tests {
     }
 
     #[test]
-    fn two_steps_cannot_be_in_progress_at_once() {
-        let mut state = TodoState::default();
-        let error = replace(
-            &mut state,
-            json!([
-                {"title": "One", "status": "in_progress"},
-                {"title": "Two", "status": "in_progress"},
-            ]),
-        )
-        .expect_err("two in-progress steps are rejected");
-        assert!(error.to_string().contains("at most one"), "{error:#}");
-        assert!(state.items().is_empty(), "a rejected list changes nothing");
-    }
-
-    #[test]
     fn a_step_needs_a_title_a_status_and_no_unknown_fields() {
         let mut state = TodoState::default();
         let missing_title = replace(&mut state, json!([{"status": "pending"}]))
@@ -333,14 +311,16 @@ mod tests {
             &mut state,
             json!([
                 {"title": "Run the tests", "activeForm": "Running the tests", "status": "in_progress"},
+                {"title": "Review the change", "status": "in_progress"},
                 {"title": "Write the note", "status": "completed"},
                 {"title": "Ship it", "status": "blocked"},
             ]),
         )
         .unwrap();
+        // Steps that agents work on at the same time are all in progress.
         assert_eq!(
             summary,
-            "Plan updated · 3 steps (1 in progress, 1 completed, 1 blocked)"
+            "Plan updated · 4 steps (2 in progress, 1 completed, 1 blocked)"
         );
         assert_eq!(
             state.items()[0].active_form.as_deref(),

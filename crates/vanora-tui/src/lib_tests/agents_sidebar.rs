@@ -1341,8 +1341,11 @@ fn a_session_in_no_team_shows_no_team() {
             .any(|key| matches!(key, AgentKey::Team(_)))
     );
 
-    // Joined but alone: the section says so.
+    // Joined but alone: the section says so, and nothing opens the sidebar by itself.
     app.team_name = Some("vanora".to_owned());
+    app.subagent_runs.clear();
+    app.workflow_runs.clear();
+    assert!(!crate::subagent_sidebar_visible(&app, 140));
     let alone = texts(&crate::widgets::agents::sidebar_rows(&app, 44, NOW));
     assert!(
         alone
@@ -1350,6 +1353,41 @@ fn a_session_in_no_team_shows_no_team() {
             .any(|row| row.contains("No other session joined yet")),
         "{alone:#?}"
     );
+}
+
+#[test]
+fn a_teammate_opens_its_session_from_the_sidebar_that_shows_the_team() {
+    // A tab asks for its team without being told that it has one: the session may have
+    // joined before the tab opened.
+    let mut app = test_app();
+    assert!(app.team_due(Instant::now()));
+
+    // Other open sessions of the team bring up the sidebar until the reader closes it.
+    let mut app = team_app();
+    app.subagent_runs.clear();
+    app.workflow_runs.clear();
+    assert!(crate::subagent_sidebar_visible(&app, 140));
+    app.sidebar_dismissed = true;
+    assert!(!crate::subagent_sidebar_visible(&app, 140));
+
+    let id = "1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11";
+    let reviewer = AgentKey::Team(id.to_owned());
+    app.focus_agents();
+    app.select_agent(reviewer.clone());
+    let opens =
+        |action: &Action| matches!(action, Action::ResumeTab(session) if session.to_string() == id);
+    assert!(opens(&handle_key(&mut app, key(KeyCode::Enter), 80)));
+    assert_eq!(app.agent_view, None, "the session has a tab of its own");
+    app.click_agent(reviewer.clone());
+    assert!(
+        app.click_agent(reviewer.clone())
+            .is_some_and(|action| opens(&action))
+    );
+
+    // Space reads the conversation here, and the page leads to the session too.
+    handle_key(&mut app, key(KeyCode::Char(' ')), 80);
+    assert_eq!(app.agent_view, Some(reviewer));
+    assert!(opens(&handle_key(&mut app, key(KeyCode::Char('o')), 80)));
 }
 
 #[test]

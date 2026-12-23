@@ -54,6 +54,8 @@ pub(crate) struct SessionPickerItem {
     pub(crate) path: Option<PathBuf>,
     /// The session this one was forked from; the `Threaded` sort nests it under that parent.
     pub(crate) parent_session: Option<String>,
+    /// The team the session is in while it is open; the row names it, and a query finds it.
+    pub(crate) team: Option<String>,
 }
 
 impl SessionPickerItem {
@@ -227,7 +229,7 @@ impl SessionSort {
 
 /// The sessions the picker shows: `Current` keeps the sessions created in the tab's working
 /// directory, `named_only` keeps the sessions the user named, and a non-empty query keeps the
-/// names or ids that contain it, case-insensitively.
+/// names, ids or teams that contain it, case-insensitively.
 /// `Recent` keeps the store's newest-first order; `Name` sorts by lowercased name; `Threaded`
 /// keeps that order at every tree level, after each parent.
 pub(crate) fn filtered_session_picker_indices(
@@ -267,7 +269,12 @@ pub(crate) fn filtered_session_picker_indices(
                 Some(None) => false,
                 None => {
                     let needle = phrase.as_deref().unwrap_or(&query);
-                    item.name.to_lowercase().contains(needle) || id.to_lowercase().contains(needle)
+                    item.name.to_lowercase().contains(needle)
+                        || id.to_lowercase().contains(needle)
+                        || item
+                            .team
+                            .as_deref()
+                            .is_some_and(|team| team.to_lowercase().contains(needle))
                 }
             }
         })
@@ -503,10 +510,16 @@ pub(crate) fn session_picker_item_label(item: &SessionPickerItem) -> String {
     sanitize_single_line(&item.name)
 }
 
-/// The picker row's right-aligned stats: the entry count and the age of the last message.
+/// The picker row's right-aligned stats: the team of an open team session, the entry count and
+/// the age of the last message.
 pub(crate) fn session_picker_item_stats(item: &SessionPickerItem, now_ms: u64) -> String {
+    let team = item
+        .team
+        .as_deref()
+        .map(|team| format!("team {} · ", sanitize_single_line(team)))
+        .unwrap_or_default();
     format!(
-        "{} {}",
+        "{team}{} {}",
         item.entries,
         session_picker_age_label(item.last_message_at_ms, now_ms)
     )

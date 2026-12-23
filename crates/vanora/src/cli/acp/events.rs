@@ -45,7 +45,10 @@ pub(super) struct TurnCompletion {
 impl TurnEvents {
     pub(super) fn new(cwd: PathBuf, client: ClientFeatures) -> Self {
         Self {
-            cwd,
+            // Editors compare these paths with the ones of their own files,
+            // which never have the `\\?\` prefix that a session's folder has
+            // on Windows.
+            cwd: dunce::simplified(&cwd).to_path_buf(),
             client,
             tools: BTreeMap::new(),
             turn_id: crate::runtime::SessionId::new(),
@@ -570,6 +573,7 @@ pub(super) fn replay(
     cwd: &Path,
     client: ClientFeatures,
 ) -> Result<Vec<Value>> {
+    let cwd = dunce::simplified(cwd);
     let mut updates = Vec::new();
     let mut tools = BTreeMap::<String, String>::new();
     for entry in snapshot.active_branch()? {

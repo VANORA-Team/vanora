@@ -228,6 +228,31 @@ impl ToolShell {
         self.kind == ToolShellKind::WindowsBash && is_git_for_windows_path(&self.program)
     }
 
+    /// `path` as Windows spells it, if it is one that only this shell knows.
+    ///
+    /// In a Windows bash, `/c/repo` is `C:\repo`, and Git Bash keeps `/tmp` in
+    /// the user's temporary folder. Commands print such paths, and the model
+    /// passes them on to tools that open them without the shell. To Windows,
+    /// they would name `\c\repo` and `\tmp` on the current drive.
+    pub(crate) fn native_path(&self, path: &str) -> Option<String> {
+        if self.kind != ToolShellKind::WindowsBash {
+            return None;
+        }
+        // File tools accept a path with the `@` of a file mention.
+        let path = path.strip_prefix('@').unwrap_or(path).strip_prefix('/')?;
+        let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+        let rest = rest.trim_start_matches('/');
+        if first.len() == 1 && first.starts_with(|name: char| name.is_ascii_alphabetic()) {
+            return Some(format!("{}:/{rest}", first.to_ascii_uppercase()));
+        }
+        (first == "tmp" && self.is_git_bash()).then(|| {
+            std::env::temp_dir()
+                .join(rest)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
     /// The shell and platform, as in "Git Bash on Windows".
     fn shell_on_platform(&self) -> String {
         let shell = match self.kind {
@@ -451,6 +476,33 @@ mod tests {
             pty.get_env(WINDOWS_BASH_COMMAND_VARIABLE),
             Some(OsStr::new("ls"))
         );
+    }
+
+    #[test]
+    fn paths_that_only_a_windows_bash_knows_are_translated() {
+        let git_bash = shell(
+            ToolShellKind::WindowsBash,
+            r"C:\Program Files\Git\bin\bash.exe",
+            "windows",
+        );
+        let translated = |path: &str| git_bash.native_path(path);
+        assert_eq!(translated("/c/repo/a.rs").as_deref(), Some("C:/repo/a.rs"));
+        assert_eq!(translated("@/d").as_deref(), Some("D:/"));
+        assert_eq!(
+            translated("/tmp//out.log").map(PathBuf::from),
+            Some(std::env::temp_dir().join("out.log"))
+        );
+        for native in ["src/a.rs", "C:/repo", "/usr/bin", "//server/share", "/"] {
+            assert_eq!(translated(native), None, "{native}");
+        }
+
+        // PowerShell takes `/tmp` the way Windows does, and Linux has a real one.
+        for other in [
+            shell(ToolShellKind::WindowsPowerShell, "powershell", "windows"),
+            shell(ToolShellKind::UnixBash, "bash", "linux"),
+        ] {
+            assert_eq!(other.native_path("/tmp/out.log"), None);
+        }
     }
 
     #[test]

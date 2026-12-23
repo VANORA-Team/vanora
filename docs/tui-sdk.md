@@ -50,7 +50,9 @@ and rendering plugin views as SDK popups.
 
 Assistant replies, `/btw` answers and agent pages share the Markdown layout
 engine. Vanora supplies its theme, syntax palette, supported diagrams, formula
-rendering and link policy. The transcript cache uses parser checkpoints for
+rendering and link policy. Links to a section or a file, which a terminal cannot
+follow, show the section's title or the path, and `<details>` blocks are always
+open. The transcript cache uses parser checkpoints for
 streaming text and source mappings for selection and the scrolled reading
 position. The prompt composer uses `EditorLayout`, and edit previews use the
 SDK's diff-row formatter. See the [extension guide](../crates/teahouse/docs/extending.md)

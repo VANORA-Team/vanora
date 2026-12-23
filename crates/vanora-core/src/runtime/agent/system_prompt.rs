@@ -26,7 +26,8 @@ pub(crate) const PERSISTENT_INSTRUCTIONS: &str = concat!(
 );
 
 const NO_IDLE_WAITING: &str = concat!(
-    "Use tools for work that advances the request. Do not issue sleep commands, timed wait ",
+    "Use tools for work that advances the request. Put calls that do not need each other's ",
+    "results in one response, so that they run together. Do not issue sleep commands, timed wait ",
     "actions, or repeated status queries just to pass time. If you have no useful action ",
     "this turn, return control.",
 );
@@ -75,14 +76,24 @@ pub(crate) fn model_system_prompt(
             prompt.push_str("\n\nUse tool_search to discover capabilities. Matches become callable on the next request.");
         }
         if agent || workflow || board {
-            prompt.push_str("\n\nDirect work avoids handoff costs.");
+            // Delegation has a price, but naming only the price made models do
+            // everything themselves, one step after another.
+            if agent || workflow {
+                prompt.push_str(
+                    "\n\nBefore work with several parts, decide which parts need each other's results. Do small or closely coupled parts directly, since a handoff has its own cost.",
+                );
+            } else {
+                prompt.push_str("\n\nDirect work avoids handoff costs.");
+            }
             if agent {
                 prompt.push_str(
-                    " This session can coordinate parallel subagents through their assignments and results.",
+                    " Give larger independent parts to subagents, all in one agent tasks batch so that they run at the same time, and continue with other work until their results arrive.",
                 );
             }
             if workflow {
-                prompt.push_str(" Workflows automate dependencies and branching between steps.");
+                prompt.push_str(
+                    " Workflows automate dependencies and branching between steps. Start another one whenever later work needs it.",
+                );
             }
             if board {
                 prompt.push_str(
@@ -214,7 +225,9 @@ pub(crate) fn build_system_prompt(
     prompt.push_str("\n\n<project_context>\nProject-specific instructions and guidelines:");
     for file in context_files {
         prompt.push_str("\n\n<project_instructions path=\"");
-        prompt.push_str(&escape_xml_attribute(&file.path.to_string_lossy()));
+        prompt.push_str(&escape_xml_attribute(
+            &dunce::simplified(&file.path).to_string_lossy(),
+        ));
         prompt.push_str("\">\n");
         prompt.push_str(&file.content);
         prompt.push_str("\n</project_instructions>");

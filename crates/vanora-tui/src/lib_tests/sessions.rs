@@ -1324,9 +1324,12 @@ async fn resume_lists_the_cores_sessions_off_the_event_loop_and_opens_the_picker
     let older = SessionId::new();
     let newer = SessionId::new();
     let empty = SessionId::new();
+    let teammate = SessionId::new();
     let listing = json!({
         "protocolVersion": vanora_core::protocol::PROTOCOL_VERSION,
-        "sessions": [older.to_string(), newer.to_string(), empty.to_string()],
+        "sessions": [
+            older.to_string(), newer.to_string(), empty.to_string(), teammate.to_string()
+        ],
         "sessionSummaries": [
             {
                 "sessionId": older.to_string(),
@@ -1344,8 +1347,15 @@ async fn resume_lists_the_cores_sessions_off_the_event_loop_and_opens_the_picker
                 "entryCount": 3,
                 "cwd": "/elsewhere",
             },
-            // A conversation nobody wrote in yet is not offered.
+            // A conversation nobody wrote in yet is not offered, unless it waits for its team.
             {"sessionId": empty.to_string(), "createdAtMs": 3, "entryCount": 0},
+            {
+                "sessionId": teammate.to_string(),
+                "createdAtMs": 4,
+                "sessionName": "reviewer",
+                "entryCount": 0,
+                "team": "vanora",
+            },
         ],
     });
     let router = Router::new().route("/v2/sessions", get(move || async move { Json(listing) }));
@@ -1380,9 +1390,16 @@ async fn resume_lists_the_cores_sessions_off_the_event_loop_and_opens_the_picker
     app.handle_worker_event(event);
     server.abort();
 
-    let picker = app.session_picker.as_ref().expect("the picker opens");
-    assert_eq!(picker.items.len(), 2);
+    let picker = app.session_picker.as_mut().expect("the picker opens");
+    assert_eq!(picker.items.len(), 3);
     assert!(picker.items.iter().all(|item| item.id != empty));
+    // The team's name finds its sessions.
+    picker.edit_query(|query| {
+        *query = LineEditor::at_end("vanora");
+        true
+    });
+    assert_eq!(picker.filtered.len(), 1);
+    assert_eq!(picker.filtered_item(0).map(|item| item.id), Some(teammate));
     let row = |id| {
         picker
             .items

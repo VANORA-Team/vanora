@@ -730,6 +730,42 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // A model that ends its turn with part of its plan undone hears about it from the session,
+    // once. Without that, the plan was forgotten as soon as the model wrote a summary.
+    #[tokio::test]
+    async fn a_run_does_not_end_with_open_steps_unnoticed() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let checklist = |second: &str| {
+            json!({"name":"todo", "arguments":{"todos":[
+                {"title":"Fix the parser","status":"completed"},
+                {"title":"Fix the printer","status":second},
+            ]}})
+        };
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool("find", "tool_search", json!({"query":"todo"})),
+                call_tool("plan", "tool_call", checklist("pending")),
+                completion(json!({"content":"The parser is fixed."})),
+                call_tool("done", "tool_call", checklist("completed")),
+                completion(json!({"content":"Both are fixed."})),
+            ],
+        )?;
+        session
+            .prompt("Fix the parser and the printer.".into(), &mut |_| Ok(()))
+            .await?;
+        let request = transport.request_body(3);
+        let reminder =
+            request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        assert!(
+            reminder.contains("[pending] Fix the printer") && !reminder.contains("Fix the parser"),
+            "{reminder}"
+        );
+        assert_eq!(transport.request_count(), 5, "a finished plan ends the run");
+        Ok(())
+    }
+
     // Unknown fields must not silently change a call's meaning, and a conditional
     // schema must reject an incomplete assignment before the target handles it.
     // Both the ordinary function-call path and the deferred bridge must accept

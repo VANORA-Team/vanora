@@ -180,7 +180,7 @@ impl ServerHandle {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Arc<Self>> {
-        let mut command = Command::new(&config.command);
+        let mut command = Command::new(crate::runtime::program::resolve_program(&config.command));
         command
             .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
             .args(&config.args)

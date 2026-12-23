@@ -52,6 +52,7 @@ pub mod pi_events;
 mod plan_quota;
 pub mod plugins;
 pub mod privacy;
+mod program;
 mod prompt_templates;
 mod provider;
 mod queue;
@@ -335,6 +336,7 @@ pub use subagents::{
     SubagentModelSource, SubagentModels, SubagentRoleModel, available_subagents_prompt,
     discover_agents, strip_subagent_catalog, validate_definition_isolation,
 };
+pub(crate) use team::JoinedTeam;
 pub use team::{
     TeamMembership, TeamSession, TeamSessionHistory, TeamSessionStatus, TeamSnapshot, TeamTask,
 };

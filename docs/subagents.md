@@ -123,6 +123,9 @@ separate repositories or clones on the same host can join the same named
 team with `/team join <name>`. Each team has its own board. Switching teams
 doesn't move existing tasks. `/team leave` ends the current membership.
 
+`/resume` lists the open sessions of a team with the team's name, including
+those that wait for their first message. Search for the name to find them all.
+
 An agent can start a board even when no other members are listed. Creating,
 claiming or updating a task, or sending a team message, registers the current
 session in its workspace team if it hasn't joined one. Listing sessions or
@@ -347,7 +350,8 @@ Per-task options:
 
 `/sidebar` (`Ctrl-B`) toggles the agents sidebar (`/sidebar close` closes it).
 On terminals at least 100 columns wide it opens automatically while a subagent
-or background workflow runs, closing once idle unless opened manually. On
+or background workflow runs, closing once idle unless opened manually. It also
+stays open while other sessions of the joined team are open. On
 narrower terminals, the status band shows active counts and focusing opens a
 full page.
 
@@ -400,8 +404,9 @@ Sections (omitted when empty):
 | `Ctrl-B` | Open/focus sidebar or return focus to prompt | Same |
 | `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `Home`/`End` | Select entry | Scroll |
 | `n`/`p`, `Tab`/`Shift-Tab` | — | Next / previous entry |
-| `Enter`, `→` | Open entry in a tab | Expand/collapse focused entry or open nested run in a tab |
-| `Space` | Toggle inline conversation preview | Same as `Enter` |
+| `Enter`, `→` | Open entry in a tab; for a teammate, its session | Expand/collapse focused entry or open nested run in a tab |
+| `Space` | Toggle inline conversation preview; for a teammate, open its page | Same as `Enter` |
+| `o` | — | Open the team session itself |
 | `e` | — | Expand/collapse all entries |
 | `[` / `]` | — | Previous / next agent in sidebar |
 | `s` | Steer selected run or team session | Same |

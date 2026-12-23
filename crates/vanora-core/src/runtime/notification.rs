@@ -398,8 +398,10 @@ fn send_native_notification(notification: &TaskCompletionNotification) -> bool {
 
     let title = STANDARD.encode(notification.title.as_bytes());
     let message = STANDARD.encode(notification.message.as_bytes());
+    // Windows PowerShell finds a WinRT type only after its assembly was named
+    // once. PowerShell 7 cannot load them at all, which is why it comes second.
     let script = format!(
-        r#"$title=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{title}')); $message=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{message}')); $xml=[Windows.Data.Xml.Dom.XmlDocument]::new(); $xml.LoadXml('<toast><visual><binding template="ToastText02"><text id="1"></text><text id="2"></text></binding></visual></toast>'); $xml.GetElementsByTagName('text')[0].AppendChild($xml.CreateTextNode($title)) > $null; $xml.GetElementsByTagName('text')[1].AppendChild($xml.CreateTextNode($message)) > $null; $toast=[Windows.UI.Notifications.ToastNotification]::new($xml); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Vanora').Show($toast)"#,
+        r#"[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime] > $null; [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] > $null; $title=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{title}')); $message=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{message}')); $xml=[Windows.Data.Xml.Dom.XmlDocument]::new(); $xml.LoadXml('<toast><visual><binding template="ToastText02"><text id="1"></text><text id="2"></text></binding></visual></toast>'); $xml.GetElementsByTagName('text')[0].AppendChild($xml.CreateTextNode($title)) > $null; $xml.GetElementsByTagName('text')[1].AppendChild($xml.CreateTextNode($message)) > $null; $toast=[Windows.UI.Notifications.ToastNotification]::new($xml); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Vanora').Show($toast)"#,
     );
     spawn_silent(
         "powershell.exe",

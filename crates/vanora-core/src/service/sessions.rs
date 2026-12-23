@@ -761,6 +761,16 @@ impl SessionSupervisor {
         Ok(handle)
     }
 
+    /// The open sessions that joined a team. Reading them does not count as
+    /// using them, so an idle session can still be retired.
+    fn team_members(&self) -> HashMap<SessionId, crate::runtime::JoinedTeam> {
+        read_lock(&self.sessions)
+            .iter()
+            .filter(|(_, worker)| !worker.commands.is_closed())
+            .filter_map(|(session_id, worker)| Some((*session_id, worker.team.joined()?)))
+            .collect()
+    }
+
     /// Attach to a session already managed by this server process.
     pub fn get(&self, session_id: SessionId) -> Option<SessionHandle> {
         let mut sessions = write_lock(&self.sessions);
@@ -2196,19 +2206,47 @@ impl SessionManager {
         workspace: Option<(&Path, &SessionGrantStore)>,
     ) -> Result<Vec<SessionListItem>> {
         let archived = self.session_archives()?.archived_sessions()?;
+        let mut members = self.supervisor.team_members();
+        if let Some((workspace, _)) = workspace {
+            // A team can span linked worktrees and repositories. Its members
+            // belong together in the list of any workspace that one works in.
+            let teams = members
+                .values()
+                .filter(|joined| {
+                    joined
+                        .session
+                        .workspace
+                        .as_deref()
+                        .is_some_and(|path| same_workspace(Path::new(path), workspace))
+                })
+                .map(|joined| joined.root.clone())
+                .collect::<HashSet<_>>();
+            members.retain(|_, joined| teams.contains(&joined.root));
+        }
         let mut summaries = Vec::new();
         for session_id in self.store.list_session_ids()? {
+            let member = members.remove(&session_id);
             let archived_at_ms = archived.get(&session_id).copied();
             if archived_only != archived_at_ms.is_some() {
                 continue;
             }
             // A summary validates the session like a load but skips entry
             // payloads, so listing long sessions stays cheap.
-            if let Some(summary) =
-                self.read_list_summary(session_id, archived_at_ms, workspace.map(|(path, _)| path))
+            let workspace = workspace.map(|(path, _)| path).filter(|_| member.is_none());
+            if let Some(mut summary) = self.read_list_summary(session_id, archived_at_ms, workspace)
             {
+                summary.team = member.map(|joined| joined.team);
                 summaries.push(summary);
             }
+        }
+        if !archived_only {
+            // A session is saved with its first message. A teammate that waits
+            // for work has none, and would otherwise be missing here.
+            summaries.extend(
+                members
+                    .into_iter()
+                    .map(|(session_id, joined)| unsaved_member_item(session_id, joined)),
+            );
         }
         if let Some((workspace, grants)) = workspace {
             summaries.extend(self.legacy_workspace_summaries(workspace, grants)?);
@@ -2676,8 +2714,37 @@ fn session_list_item(
         entry_count: summary.entry_count,
         active_leaf: summary.active_leaf.map(|entry_id| entry_id.to_string()),
         archived_at_ms,
-        cwd: summary.cwd,
+        cwd: summary.cwd.as_deref().map(plain_path),
+        team: None,
     }
+}
+
+/// The list entry of an open team session that has not saved anything yet.
+fn unsaved_member_item(
+    session_id: SessionId,
+    joined: crate::runtime::JoinedTeam,
+) -> SessionListItem {
+    SessionListItem {
+        session_id: session_id.to_string(),
+        created_at_ms: joined.session.updated_at.saturating_mul(1_000),
+        session_name: joined.session.name,
+        last_message_at_ms: None,
+        first_message_preview: joined.session.title,
+        parent_session: None,
+        entry_count: 0,
+        active_leaf: None,
+        archived_at_ms: None,
+        cwd: joined.session.workspace.as_deref().map(plain_path),
+        team: Some(joined.team),
+    }
+}
+
+/// A folder as clients spell it. On Windows, sessions record theirs with the
+/// `\\?\` prefix, which compares unequal to the same folder without it.
+fn plain_path(path: &str) -> String {
+    dunce::simplified(Path::new(path))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The public, credential-free subset of a Pi-compatible model record.
@@ -3271,6 +3338,50 @@ mod tests {
             .expect("reopen idle session");
         let snapshot = resumed.snapshot().await.expect("read stored session");
         assert_eq!(snapshot.state.session_name.as_deref(), Some("idle probe"));
+        manager.shutdown_workers().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_joined_a_team_is_listed_before_its_first_message() {
+        // A teammate opened with `/new` and `/team join` waits for work and has
+        // nothing saved. It could only be found from the terminal it was opened in.
+        let directory = tempfile::tempdir().expect("test directory");
+        let workspace = resolve_workspace(directory.path()).expect("workspace");
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(&workspace),
+            workspace.clone(),
+            test_config::test_config(&workspace, "gpt-4o-mini", ThinkingSelection::Unspecified),
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        let draft = manager.create_session().expect("open a draft");
+        let teammate = manager.create_session().expect("open a teammate");
+        let id = teammate.session_id();
+        teammate
+            .team
+            .join(&id.to_string(), Some("Release crew"))
+            .expect("join");
+
+        let listed = manager.session_summaries().expect("list sessions");
+        assert_eq!(listed.len(), 1, "a draft outside a team stays out");
+        assert_eq!(listed[0].session_id, id.to_string());
+        assert_eq!(listed[0].team.as_deref(), Some("Release crew"));
+        // Clients compare the folder with the one they show, so it has to be
+        // spelled the way the Core reports folders everywhere else.
+        assert_eq!(
+            listed[0].cwd.as_deref().map(Path::new),
+            Some(workspace.as_path())
+        );
+        assert!(
+            manager
+                .session_summaries_for(true)
+                .expect("list archived sessions")
+                .is_empty()
+        );
+
+        teammate.team.leave();
+        assert!(manager.session_summaries().expect("list again").is_empty());
+        drop((draft, teammate));
         manager.shutdown_workers().await.expect("shutdown");
     }
 

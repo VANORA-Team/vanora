@@ -123,6 +123,7 @@ fn session_item(id: SessionId, name: &str, cwd: Option<&str>) -> SessionPickerIt
         last_message_at_ms: None,
         path: None,
         parent_session: None,
+        team: None,
     }
 }
 

@@ -145,6 +145,11 @@ impl GoalStatus {
         matches!(self, Self::Paused | Self::Blocked | Self::UsageLimited)
     }
 
+    /// Whether work on the goal stopped until the user acts.
+    pub(crate) fn waits_for_user(self) -> bool {
+        self.resumable() || self == Self::BudgetLimited
+    }
+
     /// Short label used by status lines and panels.
     pub fn label(self) -> &'static str {
         match self {
@@ -796,7 +801,12 @@ impl GoalState {
             .and_then(Value::as_str)
             .unwrap_or_default();
         match action {
-            "set" | "update" | "complete" | "block" | "get" | "pause" => self.execute(input),
+            // Every action shares one schema, so models explain a pause in
+            // `reason`, or fill in fields that belong to another action. None
+            // of them changes what these two do, and refusing the call would
+            // keep a goal running that the user asked to pause.
+            "pause" | "get" => self.execute(&serde_json::json!({ "action": action })),
+            "set" | "update" | "complete" | "block" => self.execute(input),
             "resume" | "clear" | "edit" | "replace" => {
                 bail!("the goal tool cannot {action} a goal; only the user can do that")
             }
@@ -921,7 +931,9 @@ pub fn goal_context(goal: &Goal) -> String {
     }
     if goal.status.continues() {
         output.push_str(
-            "\nThe runtime continues this goal automatically while it stays active. Pause, resume, and clear are user commands.",
+            "\nThe runtime continues this goal automatically while it stays active, even after you end a turn. \
+             When the user asks to pause, stop or wait, call the goal tool with the pause action. \
+             Only the user can resume or clear the goal.",
         );
     }
     output
@@ -963,7 +975,8 @@ pub fn continuation_prompt(goal: &Goal) -> String {
          Blocked audit: use the block action only when the same blocking condition has repeated for \
          at least three consecutive goal turns and no safe action remains. A resumed blocked goal \
          starts a fresh audit. Never block because the work is hard, slow, or uncertain.\n\n\
-         Keep working unless the goal is complete, blocked, or paused by the user.",
+         Keep working unless the goal is complete, blocked, or paused. If the user asked to pause, \
+         stop or wait, use the pause action now: ending the turn does not pause the goal.",
         escape_xml_text(&goal.title),
         goal.id,
         goal.tokens_used,
@@ -1451,11 +1464,18 @@ mod tests {
         let mut state = GoalState::default();
         set_goal(&mut state);
         let block = json!({"action":"block","reason":"needs input"});
-        let pause = json!({"action":"pause"});
-        for action in [&block, &block, &pause, &pause, &block] {
+        // Models give a reason, as the shared schema allows, and fill in unused fields.
+        let pause = json!({"action":"pause","reason":"the user asked","summary":null});
+        for (action, status) in [
+            (&block, GoalStatus::Blocked),
+            (&block, GoalStatus::Blocked),
+            (&pause, GoalStatus::Paused),
+            (&pause, GoalStatus::Paused),
+            (&block, GoalStatus::Blocked),
+        ] {
             state.execute_model_action(action).unwrap();
+            assert_eq!(state.current().unwrap().status, status);
         }
-        assert_eq!(state.current().unwrap().status, GoalStatus::Blocked);
         state.resume().unwrap();
         assert!(state.limit_for_budget());
         for action in [&block, &pause] {

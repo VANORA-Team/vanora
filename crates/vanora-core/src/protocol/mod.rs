@@ -1201,6 +1201,10 @@ pub struct SessionListItem {
     /// that host uses to scope its session picker to the current folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The team an open session is in. Such a session is listed even before
+    /// its first message, when nothing of it is saved yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
 }
 
 /// The host-rendered sandbox report for an attached workspace.

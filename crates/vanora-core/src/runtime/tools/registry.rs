@@ -24,7 +24,10 @@ pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
         "lsp_diagnostics",
         "get language-server diagnostics for specific files",
     ),
-    ("todo", "this session's progress checklist"),
+    (
+        "todo",
+        "this session's checklist, to plan work with several steps and track its progress",
+    ),
     (
         "goal",
         "a user-requested objective that persists across turns",
@@ -406,7 +409,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "goal".to_owned(),
-            description: "A persistent goal continues automatically across turns. Creation and pausing require an explicit user request. A budget requires a user-specified token limit. Completion requires evidence for the full objective and, for budgeted goals, a final usage report. Blocking requires the same impasse on three consecutive goal turns. Only the user can resume, replace or clear an unfinished goal.".to_owned(),
+            description: "A persistent goal continues automatically across turns. Creation and pausing require an explicit user request. A request to pause, stop or wait is one for the pause action, since ending the turn leaves the goal running. A budget requires a user-specified token limit. Completion requires evidence for the full objective and, for budgeted goals, a final usage report. Blocking requires the same impasse on three consecutive goal turns. Only the user can resume, replace or clear an unfinished goal.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -438,7 +441,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "todo".to_owned(),
-            description: "Replaces the full session checklist, including completed and pending steps. At most one item can be in progress. An empty list clears the checklist.".to_owned(),
+            description: "Replaces the full session checklist, including completed and pending steps. It is the plan of work with several steps, so keep it true while you work: mark a step in_progress when it starts and completed once its result is verified, add steps you discover and remove ones no longer needed. Steps that run at the same time, such as those delegated to agents, can all be in_progress. An empty list clears the checklist.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -579,14 +582,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             description: "Fetch an http(s) URL and return its current bounded text. HTML is converted to plain text, every call requests the URL again, and private or local addresses are refused. Read-only.".to_owned(),
             input_schema: json!({"type":"object","properties":{"url":{"type":"string","minLength":1}},"required":["url"],"additionalProperties":false}),
             constrained_sampling: None,
-            execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
+            execution_mode: None,
         },
         ToolSpec {
             name: "web_search".to_owned(),
             description: "Search the web and return titles, URLs, and snippets. The configured external search service receives the query. Secrets and private content are outside its allowed scope.".to_owned(),
             input_schema: json!({"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false}),
             constrained_sampling: None,
-            execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
+            execution_mode: None,
         },
         ToolSpec {
             name: "team_session_list".to_owned(),
@@ -642,6 +645,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "`phase('Review')` labels progress and `args` holds the supplied input. Use `text(ALL_TOOLS)` to see callable tools and their input schemas. Pass one object to a tool, as in `await tools.read({path: 'report.md'})`, or omit the argument if an empty object is valid. ",
                 "Git worktree steps return isolated output for parent integration. Explorer and planner read in place by default. Writable built-in roles use worktrees in Git repositories with a commit, falling back to direct elsewhere. Explicit isolation: 'worktree' requires Git. ",
                 "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot and changed_paths under _worktree. Delivered worktrees are removed when the workflow completes. Their branches keep the changes until agent_workspaces settles them. ",
+                "A session can start any number of workflows, one after another or at the same time. When a result leads to more staged or parallel work, start another one for it. ",
                 "Start returns a run_id. Queued runs are waiting for a worker. Status reports progress, result collects output, cancel requests cancellation and resume continues saved progress.",
             ).to_owned(),
             input_schema: json!({

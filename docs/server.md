@@ -453,7 +453,7 @@ identity headers). Responses carry `protocolVersion: 4`.
 | `GET` | `/v2/health` | Public | Health status and `protocolVersion`. |
 | `GET` | `/v2/access` | Owner, paired, grant | Return authenticated principal (`owner`, `paired`, or grant details). |
 | `GET` | `/v2/models` | Owner, paired, `full` | List currently authenticated provider models (credential-free metadata). |
-| `GET` | `/v2/sessions` | Owner, paired, grant | List active sessions (`sessions` + `sessionSummaries`, each with its Core-host `cwd`; grants see only their session) and the [`listRevision`](#session-list-changes) they were read at. |
+| `GET` | `/v2/sessions` | Owner, paired, grant | List active sessions (`sessions` + `sessionSummaries`, each with its Core-host `cwd`, and with `team` for an open session that joined one, which is listed even before its first message; grants see only their session) and the [`listRevision`](#session-list-changes) they were read at. |
 | `GET` | `/v2/sessions/events` | Owner, paired | Upgrade to a WebSocket that reports [session list changes](#session-list-changes). |
 | `GET` | `/v2/sessions?archived=true` | Owner, paired | List archived sessions (includes `archivedAtMs`). |
 | `POST` | `/v2/sessions` | Owner, paired | Start a session with server startup configuration. |

@@ -905,7 +905,9 @@ impl App {
             workflows_requested_at: None,
             processes_stale: false,
             processes_requested_at: None,
-            team_stale: false,
+            // The session may be in a team already: it was open before, or
+            // its agent joined one.
+            team_stale: true,
             team_requested_at: None,
             team_histories: HashMap::new(),
             sidebar_preview_scroll_from_bottom: 0,

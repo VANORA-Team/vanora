@@ -585,6 +585,9 @@ impl App {
                     self.workflows_stale = true;
                 } else if matches!(name.as_str(), "bash" | "write_stdin") {
                     self.processes_stale = true;
+                } else if name == "send_message" || name.starts_with("team_") {
+                    // These join the workspace's team when the session is in none.
+                    self.team_stale = true;
                 } else if name == "agent"
                     && details
                         .as_ref()

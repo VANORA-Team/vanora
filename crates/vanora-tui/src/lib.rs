@@ -184,14 +184,16 @@ pub fn is_interactive_invocation(argv: impl IntoIterator<Item = OsString>) -> bo
 }
 
 /// Whether the agents sidebar takes the right of the screen: on a terminal wide enough for it,
-/// while a subagent or workflow is active or the reader keeps it open, and while no page takes
-/// the whole screen. The agent page shows beside it, so it stays with that page open.
+/// while a subagent or workflow is active, other sessions of the team are open or the reader
+/// keeps it open, and while no page takes the whole screen. The agent page shows beside it, so it
+/// stays with that page open.
 pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
     width >= 100
         && !app.sidebar_dismissed
         && (app.sidebar_forced
             || app.sidebar_focused
             || app.agent_view.is_some()
+            || !app.team_sessions.is_empty()
             || app.has_active_workflows()
             || app
                 .subagent_runs

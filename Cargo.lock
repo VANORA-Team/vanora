@@ -5757,6 +5757,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "crossterm",
+ "dunce",
  "gethostname",
  "image",
  "indexmap 2.14.2",

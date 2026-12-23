@@ -1557,6 +1557,47 @@ mod desktop_tests {
         Ok(())
     }
 
+    /// A server that a command starts with `&` has to outlive the call, or the
+    /// next command cannot use it. Ending the command's Windows job once broke
+    /// that on Windows only.
+    #[tokio::test]
+    async fn a_finished_command_leaves_its_background_processes_running() -> Result<()> {
+        if crate::runtime::tool_shell::tool_shell().kind()
+            == crate::runtime::tool_shell::ToolShellKind::WindowsPowerShell
+        {
+            return Ok(());
+        }
+        let workspace = tempfile::tempdir()?;
+        let executor = crate::runtime::tool_command::LocalToolCommandExecutor::default();
+        // The first command's child does its work only after that command is over.
+        for (script, text) in [
+            (
+                "server",
+                "until [ -e go ]; do sleep 0.1; done; echo served > answer",
+            ),
+            (
+                "client",
+                "touch go; until [ -s answer ]; do sleep 0.1; done",
+            ),
+        ] {
+            std::fs::write(workspace.path().join(script), text)?;
+        }
+        for command in ["bash server > /dev/null 2>&1 &", "bash client"] {
+            let result = run_shell(
+                &json!({ "command": command, "timeout": 20, "yieldMs": 30_000 }),
+                workspace.path(),
+                &executor,
+                None,
+                &CancellationToken::new(),
+                "background-test",
+                &mut |_| Ok(()),
+            )
+            .await?;
+            assert!(!result.is_error, "{command}: {}", result.content);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn dropping_foreground_bash_mid_poll_discards_unyielded_session() -> Result<()> {
         let workspace = tempfile::tempdir()?;

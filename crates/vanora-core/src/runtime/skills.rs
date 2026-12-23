@@ -103,8 +103,8 @@ impl SkillCatalog {
         let mut expanded = format!(
             "<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
             escape_xml(&skill.name),
-            escape_xml(&skill.path.to_string_lossy()),
-            base.display(),
+            escape_xml(&usable_path(&skill.path)),
+            usable_path(base),
             skill.body,
         );
         if !args.is_empty() {
@@ -139,7 +139,7 @@ impl SkillCatalog {
                 "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>",
                 escape_xml(&skill.name),
                 escape_xml(&skill.description),
-                escape_xml(&skill.path.to_string_lossy()),
+                escape_xml(&usable_path(&skill.path)),
             )
             .expect("writing to a string cannot fail");
         }
@@ -151,14 +151,21 @@ impl SkillCatalog {
         if !input.is_absolute() {
             return None;
         }
+        let input = dunce::simplified(input);
         self.iter()
             .filter_map(|skill| match &skill.bundle_root {
-                Some(root) if input.starts_with(root) => Some(root.as_path()),
-                _ if input == skill.path => skill.path.parent(),
+                Some(root) if input.starts_with(dunce::simplified(root)) => Some(root.as_path()),
+                _ if input == dunce::simplified(&skill.path) => skill.path.parent(),
                 _ => None,
             })
             .max_by_key(|root| root.components().count())
     }
+}
+
+/// `path` as shells and other programs take it. Few of them accept the `\\?\`
+/// prefix that Windows gives a resolved path, or a `/` after it.
+fn usable_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    dunce::simplified(path).to_string_lossy()
 }
 
 #[derive(Default)]
@@ -518,13 +525,13 @@ mod tests {
         assert!(prompt.contains("<name>review&amp;inspect</name>"));
         assert!(prompt.contains("<description>Review &lt;files&gt; &amp; read.</description>"));
         assert!(prompt.contains(&escape_xml(
-            &visible.canonicalize().unwrap().to_string_lossy()
+            &dunce::canonicalize(&visible).unwrap().to_string_lossy()
         )));
         assert!(!prompt.contains("Body stays out"));
         assert!(!prompt.contains("Private routing description"));
 
         fs::write(&manual, "Replacement after discovery").unwrap();
-        let manual = manual.canonicalize().unwrap();
+        let manual = dunce::canonicalize(&manual).unwrap();
         let expanded = catalog
             .expand("/skill:manual   /literal $1\nfollow-up ".into())
             .unwrap();

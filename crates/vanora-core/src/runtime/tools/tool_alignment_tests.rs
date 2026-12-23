@@ -547,6 +547,43 @@ async fn repeated_operations_on_one_file_apply_in_patch_order() -> Result<()> {
     Ok(())
 }
 
+/// Git Bash prints `/c/…` and `/tmp/…`, which mean other places to Windows. A
+/// path that a command printed has to open the same file in a file tool, and
+/// has to meet the same rules as its native spelling.
+#[cfg(windows)]
+#[tokio::test]
+async fn paths_that_git_bash_prints_work_in_file_tools() -> Result<()> {
+    use crate::runtime::tool_shell::{ToolShellKind, tool_shell};
+
+    if tool_shell().kind() != ToolShellKind::WindowsBash {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(root.join("out.log"), "built\n")?;
+    fs::create_dir(root.join("Private"))?;
+    fs::write(root.join("Private").join("key"), "secret\n")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let rules = PermissionRules::from_value(&json!({"deny": ["Read(private/**)"]}))?;
+    let permissions = SessionPermissions::new(PermissionPreset::FullAccess, rules, false);
+
+    let shell = tool_call("bash", json!({"command": "pwd"}));
+    let printed = run_call(&root, &workspace, &permissions, &shell).await?;
+    let folder = printed.content.trim();
+    assert!(folder.starts_with('/'), "{folder}");
+    let read = |file: &str| tool_call("read", json!({"path": format!("{folder}/{file}")}));
+
+    let log = run_call(&root, &workspace, &permissions, &read("out.log")).await?;
+    assert!(
+        !log.is_error && log.content.contains("built"),
+        "{}",
+        log.content
+    );
+    let key = authorize_without_wait(&read("Private/key"), &root, &permissions, &HashSet::new());
+    assert!(key.is_err(), "a deny rule covers every spelling of a file");
+    Ok(())
+}
+
 #[test]
 fn apply_patch_obeys_the_rules_that_guard_edit_and_write() -> Result<()> {
     let rules = PermissionRules::from_value(&json!({

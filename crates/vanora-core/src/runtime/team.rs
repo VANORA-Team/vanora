@@ -255,6 +255,14 @@ struct MembershipState {
     member: Mutex<Option<Member>>,
 }
 
+/// A session's team as a session list shows it.
+pub(crate) struct JoinedTeam {
+    pub(crate) team: String,
+    /// Tells teams with the same name in different workspaces apart.
+    pub(crate) root: PathBuf,
+    pub(crate) session: TeamSession,
+}
+
 /// A joined team and this session's registration in it.
 struct Member {
     team: String,
@@ -402,6 +410,16 @@ impl TeamMembership {
     /// Whether this session is currently joined to any team.
     pub(crate) fn is_joined(&self) -> bool {
         self.member().is_some()
+    }
+
+    /// The team the session joined, if any, and what it registered there.
+    pub(crate) fn joined(&self) -> Option<JoinedTeam> {
+        let member = self.member();
+        member.as_ref().map(|member| JoinedTeam {
+            team: member.team.clone(),
+            root: member.root.clone(),
+            session: self.record(member),
+        })
     }
 
     /// The team the session `id` belongs to, and its directory. A subagent's loop shares the

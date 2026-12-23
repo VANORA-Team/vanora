@@ -446,7 +446,7 @@ impl McpStdioClient {
                 }
             })
             .unwrap_or_else(|| working_directory.to_path_buf());
-        let mut process = Command::new(command);
+        let mut process = Command::new(crate::runtime::program::resolve_program(command));
         process
             .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
             .args(&config.args)

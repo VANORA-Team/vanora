@@ -575,6 +575,22 @@ struct GuardedToolCommandExecutor {
     forbidden_roots: Vec<PathBuf>,
 }
 
+/// Whether `command` names `folder`, both written with `/`. On Windows, letter
+/// case makes no difference, and a bash also takes `C:/repo` as `/c/repo`.
+fn names_folder(command: &str, folder: &str) -> bool {
+    if folder.is_empty() {
+        return false;
+    }
+    if !cfg!(windows) {
+        return command.contains(folder);
+    }
+    let (command, folder) = (command.to_lowercase(), folder.to_lowercase());
+    command.contains(&folder)
+        || folder
+            .split_once(":/")
+            .is_some_and(|(drive, rest)| command.contains(&format!("/{drive}/{rest}")))
+}
+
 impl GuardedToolCommandExecutor {
     fn check_request(&self, command: &str, working_directory: &ToolPath) -> Result<()> {
         let cwd = Path::new(working_directory.as_str());
@@ -592,8 +608,8 @@ impl GuardedToolCommandExecutor {
         }
         let command = command.replace('\\', "/");
         for root in &self.forbidden_roots {
-            let root = root.to_string_lossy().replace('\\', "/");
-            if !root.is_empty() && command.contains(&root) {
+            let root = dunce::simplified(root).to_string_lossy().replace('\\', "/");
+            if names_folder(&command, &root) {
                 bail!(
                     "subagent command references the parent checkout at {root}; paths outside the isolated worktree are outside this assignment"
                 );
@@ -4268,5 +4284,25 @@ mod command_guard_tests {
                 .check_request("git --git-dir .git status", &cwd)
                 .is_err()
         );
+    }
+
+    /// One folder has several spellings on Windows, and a Git Bash command
+    /// usually has the one that the checkout's own path does not.
+    #[cfg(windows)]
+    #[test]
+    fn blocks_every_windows_spelling_of_the_parent_checkout() {
+        let guard = GuardedToolCommandExecutor {
+            forbidden_roots: vec![PathBuf::from(r"\\?\F:\Parent\Repo")],
+            ..guard()
+        };
+        let cwd = ToolPath::new("/work/tree/src");
+        for command in [
+            "cat /f/Parent/Repo/Cargo.toml",
+            r"type f:\parent\repo\Cargo.toml",
+            "cat F:/Parent/Repo/Cargo.toml",
+        ] {
+            assert!(guard.check_request(command, &cwd).is_err(), "{command}");
+        }
+        assert!(guard.check_request("cat /f/other/Cargo.toml", &cwd).is_ok());
     }
 }

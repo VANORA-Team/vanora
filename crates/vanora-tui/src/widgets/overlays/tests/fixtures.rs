@@ -58,6 +58,7 @@ pub(super) fn session_items(count: usize) -> Vec<SessionPickerItem> {
             last_message_at_ms: None,
             path: None,
             parent_session: None,
+            team: None,
         })
         .collect()
 }

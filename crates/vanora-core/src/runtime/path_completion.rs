@@ -25,17 +25,24 @@ fn is_relative_path(path: &str) -> bool {
             .all(|component| matches!(component, Component::CurDir | Component::Normal(_)))
 }
 
+/// Whether `root` still names the folder it was resolved to. Windows writes a
+/// resolved folder with or without the `\\?\` prefix, and both are the same.
+async fn is_unchanged(root: &Path) -> Result<bool> {
+    let resolved = tokio::fs::canonicalize(root).await?;
+    Ok(dunce::simplified(&resolved) == dunce::simplified(root))
+}
+
 async fn workspace_paths(root: &Path) -> Result<Vec<WorkspacePathCompletion>> {
     // Roots are canonicalized when a session opens. A replacement symlink
     // must not take a completion walk to a different workspace.
-    if tokio::fs::canonicalize(root).await? != root {
+    if !is_unchanged(root).await? {
         bail!("completion workspace changed");
     }
     let workspace = ToolPath::new(root.to_string_lossy().into_owned());
     let walk = LocalToolFileSystem::default()
         .walk_entries(&workspace, MAX_WALK_ENTRIES)
         .await?;
-    if tokio::fs::canonicalize(root).await? != root {
+    if !is_unchanged(root).await? {
         bail!("completion workspace changed");
     }
     Ok(walk
@@ -140,7 +147,9 @@ fn verify_candidate(
     // returning them, since a directory can move during a walk.
     let candidate = root.join(&entry.path);
     let canonical = candidate.canonicalize().ok()?;
-    let canonical_relative = canonical.strip_prefix(root).ok()?;
+    let canonical_relative = dunce::simplified(&canonical)
+        .strip_prefix(dunce::simplified(root))
+        .ok()?;
     if canonical_relative != candidate.strip_prefix(root).ok()? {
         return None;
     }
@@ -159,7 +168,9 @@ mod tests {
     #[tokio::test]
     async fn workspace_completions_rank_and_bound_relative_matches() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let root = directory.path().canonicalize()?;
+        // A terminal passes the folder as the Core reports it, which on Windows
+        // lacks the prefix that the other tests' roots have.
+        let root = dunce::canonicalize(directory.path())?;
         std::fs::create_dir_all(root.join("src/nested"))?;
         for name in [
             "src/readme",

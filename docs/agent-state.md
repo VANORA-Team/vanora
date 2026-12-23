@@ -43,7 +43,7 @@ Model-callable actions:
 - `complete`: marks an unfinished goal `completed` (requires `evidence`).
 - `block`: marks the goal `blocked` after the same blocking condition repeats
   for at least three consecutive goal turns. Resuming resets the audit.
-- `pause`: for explicit user requests only.
+- `pause`: for explicit user requests only, such as "stop here for now".
 - `resume` and `clear`: user-only; rejected if called by the model.
 
 If set, `maxGoalTokenBudget` provides the default budget and caps explicit
@@ -71,22 +71,28 @@ Provider failures follow the session retry policy:
 
 ## TODO checklist
 
-Use `todo` to track concrete steps:
+Use `todo` to track concrete steps. Each call replaces the whole list, and an
+empty list clears it:
 
 ```json
-{"action":"add","title":"Map provider retry headers"}
-{"action":"add","title":"Handle retry delay","details":"Respect Retry-After and cancellation."}
-{"action":"list"}
-{"action":"update","id":2,"status":"in_progress"}
-{"action":"update","id":2,"status":"completed"}
-{"action":"remove","id":1}
-{"action":"clear"}
+{"todos":[
+  {"title":"Map provider retry headers","status":"completed"},
+  {"title":"Handle retry delay","details":"Respect Retry-After and cancellation.","status":"in_progress"},
+  {"title":"Record a retry trace","status":"pending"}
+]}
 ```
 
 Each item has a session-local ID, optional details, and status `pending`,
-`in_progress`, `completed`, or `blocked`. `get_state` returns the list under
-`todos`. TODO items are session metadata only and do not schedule or execute
-work.
+`in_progress`, `completed`, or `blocked`. Several steps can be in progress at
+once, such as those that subagents work on in parallel. `get_state` returns the
+list under `todos`. TODO items are session metadata only and do not schedule or
+execute work.
+
+Vanora shows the agent its open steps and running agents and workflows again
+after a compaction, when background work ends, and when the list was not
+updated for a while. If the agent stops with steps open after it started on the
+list, it is asked once to continue or update the list. That doesn't happen in
+plan mode or while a goal is paused.
 
 In the TUI, the goal's status and the plan's steps stay pinned between the
 conversation and the input while a goal or a plan exists, so they stay in view
@@ -113,7 +119,9 @@ text when a preview is unavailable, including in remote sessions or on
 terminals without inline graphics support.
 
 In a Wayland session on Linux, install `wl-clipboard` to paste text or images
-with `Ctrl+V`. The terminal's own paste command also works for text.
+with `Ctrl+V`. The terminal's own paste command also works for text. Copying
+uses `wl-copy`, `xclip` or `xsel` if one is installed. Without them, Vanora
+offers the text itself until it exits, or asks the terminal to copy it.
 
 ### Commands while the agent works
 

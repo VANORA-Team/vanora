@@ -16,6 +16,7 @@ mod tool_catalog;
 mod turn_output;
 #[cfg(test)]
 mod turn_tests;
+mod work_state;
 
 pub(crate) use context::{
     CompactionSettings, compact_manually, compaction_entry_data, compaction_entry_message,
@@ -30,6 +31,7 @@ pub(crate) use system_prompt::{
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
 pub(crate) use tool_catalog::{EditToolPreference, ModelToolCatalog, RequestTools};
+pub(crate) use work_state::WorkState;
 
 use context::{
     CompactionGoalEvents, LiveContextUsage, OverflowRecoveryOutcome, compact_and_retry_overflow,
@@ -864,6 +866,35 @@ async fn run_prompt_body(
     let mut retry_attempt = 0_u32;
     let mut overflow_recovery_attempted = false;
     let mut overflow_compacted = false;
+    // Only the session's own agent keeps its plan. A child reports to it, and
+    // plan mode and a shared room decide the next step elsewhere.
+    let tells_work_state = session_permissions.is_some()
+        && plugin_takeover.is_none()
+        && multi_user_mode == crate::runtime::multi_user::SuperAgentTurnMode::SingleUser;
+    let work_notice = |todos: &TodoState,
+                       goal: &GoalState,
+                       workflows: &WorkflowRegistry,
+                       permissions: &SessionPermissions,
+                       messages: &[Message],
+                       ended: bool| {
+        if !tells_work_state || permissions.plan.is_active() {
+            return None;
+        }
+        WorkState::read(
+            todos,
+            goal,
+            background_subagents,
+            workflows,
+            session_id,
+            has_subagent_tool,
+        )
+        .notice(messages, ended)
+    };
+    // Results of background work arrive as notifications, in the prompt of a
+    // session that was idle and in the queue of one that was not.
+    let mut work_ended = prompt
+        .as_ref()
+        .is_some_and(|prompt| prompt.kind == crate::runtime::model::UserInputKind::Notification);
     if let Some(prompt) = prompt {
         // The prompt that opens the pass stays the last message, so a change
         // made since the previous pass is announced before it.
@@ -885,6 +916,11 @@ async fn run_prompt_body(
                 messages,
                 persist,
             )?;
+        }
+        if !work_ended
+            && let Some(notice) = work_notice(todos, goal, workflows, permissions, messages, false)
+        {
+            append_message(messages, notice, persist)?;
         }
         let message = prompt.into_message_with_class(initial_room_class);
         append_message(messages, message.clone(), persist)?;
@@ -1042,11 +1078,17 @@ async fn run_prompt_body(
                 persist,
             )?;
             for message in queued_for_turn.drain(..) {
+                work_ended |= message.kind == crate::runtime::model::UserInputKind::Notification;
                 let room_class = (message.intent == crate::protocol::MessageIntent::ChatOnly)
                     .then_some(crate::protocol::RoomMessageClass::Chitchat);
                 let message = message.into_message_with_class(room_class);
                 append_message(messages, message.clone(), persist)?;
                 pending_wire_messages.push(message);
+            }
+            let ended = std::mem::take(&mut work_ended);
+            if let Some(notice) = work_notice(todos, goal, workflows, permissions, messages, ended)
+            {
+                append_message(messages, notice, persist)?;
             }
         }
 
@@ -1248,10 +1290,17 @@ async fn run_prompt_body(
             )
             .map(|()| RunPromptOutcome::Cancelled);
         }
+        let compacted = std::mem::take(&mut overflow_compacted)
+            || matches!(compaction, compaction::CompactionOutcome::Compacted(_));
+        if compacted
+            && let Some(notice) = work_notice(todos, goal, workflows, permissions, messages, false)
+        {
+            append_message(messages, notice, persist)?;
+            request_view = None;
+        }
         // The summary may leave out what subagents delivered, and nothing else
         // would bring it up again.
-        if (matches!(compaction, compaction::CompactionOutcome::Compacted(_))
-            || std::mem::take(&mut overflow_compacted))
+        if compacted
             && session_permissions.is_some()
             && multi_user_mode == crate::runtime::multi_user::SuperAgentTurnMode::SingleUser
             && let Some(manager) = background_subagents

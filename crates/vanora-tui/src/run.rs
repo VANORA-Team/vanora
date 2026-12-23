@@ -3173,8 +3173,21 @@ async fn run_with_args(
                                     None => None,
                                 }
                             };
-                            if let Some(Action::Subagent(request)) = action {
-                                send_subagent_request(&mut tabs[active_tab], request);
+                            match action {
+                                Some(Action::Subagent(request)) => {
+                                    send_subagent_request(&mut tabs[active_tab], request);
+                                }
+                                Some(Action::ResumeTab(session_id)) => {
+                                    let mode = hosts.mode_mut(&tabs[active_tab]);
+                                    mode.request_resume(
+                                        &mut tabs,
+                                        &mut active_tab,
+                                        SessionResumeTarget::Id(session_id),
+                                        &mut next_tab_id,
+                                        &event_tx,
+                                    );
+                                }
+                                _ => {}
                             }
                             changed = true;
                         } else if let Some(index) = autocomplete_press {

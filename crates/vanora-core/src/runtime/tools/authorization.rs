@@ -40,6 +40,59 @@ pub(crate) fn authorize_direct_bash(
     Ok(())
 }
 
+/// `call` with the paths that only the session's shell understands as the
+/// system spells them (see [`ToolShell::native_path`]).
+///
+/// This comes before any decision about the call, so permission rules, the
+/// approval request and the tool itself all judge the file that is opened.
+///
+/// [`ToolShell::native_path`]: crate::runtime::tool_shell::ToolShell::native_path
+fn with_native_paths<'a>(
+    call: &'a ToolCall,
+    permissions: &SessionPermissions,
+) -> std::borrow::Cow<'a, ToolCall> {
+    let shell =
+        crate::runtime::tool_shell::ToolShell::for_confinement(permissions.command_confinement());
+    let mut native = Vec::new();
+    for pointer in path_arguments(call) {
+        if let Some(path) = call.input.pointer(&pointer).and_then(Value::as_str)
+            && let Some(path) = shell.native_path(path)
+        {
+            native.push((pointer, path));
+        }
+    }
+    if native.is_empty() {
+        return std::borrow::Cow::Borrowed(call);
+    }
+    let mut call = call.clone();
+    for (pointer, path) in native {
+        if let Some(argument) = call.input.pointer_mut(&pointer) {
+            *argument = Value::String(path);
+        }
+    }
+    std::borrow::Cow::Owned(call)
+}
+
+/// Where the arguments of `call` can name files and folders of this machine,
+/// as JSON pointers.
+fn path_arguments(call: &ToolCall) -> Vec<String> {
+    let entries = |field: &str| call.input[field].as_array().map_or(0, Vec::len);
+    match call.name.as_str() {
+        "read" | "write" | "edit" | "ls" | "find" | "grep" | "lsp" | "image_generate" => {
+            vec!["/path".to_owned()]
+        }
+        "lsp_diagnostics" => std::iter::once("/path".to_owned())
+            .chain((0..entries("paths")).map(|index| format!("/paths/{index}")))
+            .collect(),
+        "agent" => std::iter::once("/cwd".to_owned())
+            .chain(["tasks", "chain"].into_iter().flat_map(|field| {
+                (0..entries(field)).map(move |index| format!("/{field}/{index}/cwd"))
+            }))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Authorize calls that can proceed without a review or user decision.
 pub(crate) fn authorize_without_wait(
     call: &ToolCall,
@@ -47,6 +100,7 @@ pub(crate) fn authorize_without_wait(
     permissions: &SessionPermissions,
     session_allowed_tools: &HashSet<String>,
 ) -> Result<Option<AuthorizedCall>> {
+    let call = &*with_native_paths(call, permissions);
     let (boundary, pending) = check_authorization(
         call,
         root,
@@ -67,6 +121,7 @@ pub(crate) async fn authorize(
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<AuthorizedCall> {
+    let call = &*with_native_paths(call, permissions);
     let (boundary, grant) = tokio::select! {
         biased;
         _ = permissions.approval_lifetime.cancelled() => bail!("the session's permission settings changed"),
