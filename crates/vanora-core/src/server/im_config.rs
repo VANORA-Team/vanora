@@ -418,7 +418,7 @@ fn write_private(parent: &Path, path: &Path, bytes: &[u8]) -> Result<(), String>
         .and_then(|()| file.as_file().sync_all())
         .with_context(|| format!("write {}", path.display()))
         .map_err(|error| format!("{error:#}"))?;
-    file.persist(path)
+    crate::file_replace::persist(file, path)
         .with_context(|| format!("replace {}", path.display()))
         .map_err(|error| format!("{error:#}"))?;
     Ok(())

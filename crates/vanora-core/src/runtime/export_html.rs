@@ -59,7 +59,7 @@ pub(super) fn export_session_html(
         .context("HTML export path has no parent directory")?;
     let mut file = tempfile::NamedTempFile::new_in(directory).with_context(context)?;
     write_html(snapshot, file.as_file_mut()).with_context(context)?;
-    file.persist(&path).with_context(context)?;
+    crate::file_replace::persist(file, &path).with_context(context)?;
     Ok(path)
 }
 

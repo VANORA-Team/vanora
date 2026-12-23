@@ -991,7 +991,7 @@ impl SessionReadHandle {
         store
             .export_jsonl(id, file.as_file_mut())
             .with_context(context)?;
-        file.persist(&path).with_context(context)?;
+        crate::file_replace::persist(file, &path).with_context(context)?;
         Ok(path)
     }
 

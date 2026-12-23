@@ -1402,7 +1402,7 @@ pub(crate) fn write_private_file(path: &Path, serialized: &[u8], what: &str) -> 
         let _ = std::fs::remove_file(&temporary_path);
         return Err(error);
     }
-    if let Err(error) = std::fs::rename(&temporary_path, path) {
+    if let Err(error) = crate::file_replace::rename(&temporary_path, path) {
         let _ = std::fs::remove_file(&temporary_path);
         return Err(error).with_context(|| format!("replace {what} {}", path.display()));
     }

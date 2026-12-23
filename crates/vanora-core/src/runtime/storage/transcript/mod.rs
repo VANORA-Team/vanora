@@ -2100,7 +2100,7 @@ impl SessionStore {
             .sync_all()
             .map_err(|source| SessionError::io(path.clone(), source))?;
 
-        temp.persist(&path)
+        crate::file_replace::persist(temp, &path)
             .map_err(|error| SessionError::io(path.clone(), error.error))?;
         sync_directory(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;

@@ -935,7 +935,7 @@ fn lan_identity(daemon_file: &Path, ip: IpAddr) -> Result<PathBuf> {
             file.write_all(signing_key.serialize_pem().as_bytes())?;
         }
         file.as_file().sync_all()?;
-        if let Err(error) = file.persist_noclobber(&path)
+        if let Err(error) = vanora_core::file_replace::persist_new(file, &path)
             && error.error.kind() != std::io::ErrorKind::AlreadyExists
         {
             return Err(error.into());

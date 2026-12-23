@@ -1119,7 +1119,7 @@ fn collect_changes(checkout: &Path, baseline: &host_task_files::Baseline) -> Res
     serde_json::to_writer(&mut temp, &review.files)?;
     temp.flush()?;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(path)?;
+    crate::file_replace::persist_new(temp, &path)?;
     Ok((true, review.omitted_entries))
 }
 

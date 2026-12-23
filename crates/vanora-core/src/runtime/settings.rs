@@ -2262,8 +2262,7 @@ pub(crate) fn write_settings_file(path: &Path, content: &str) -> Result<()> {
         .write_all(content.as_bytes())
         .and_then(|()| staged.as_file().sync_all())
         .with_context(|| format!("write temporary settings for {}", path.display()))?;
-    staged
-        .persist(path)
+    crate::file_replace::persist(staged, path)
         .with_context(|| format!("replace settings file {}", path.display()))?;
     #[cfg(unix)]
     File::open(parent)
@@ -3098,6 +3097,50 @@ mod tests {
         for index in 0..8 {
             assert_eq!(settings[format!("pref-{index}")], true);
         }
+        Ok(())
+    }
+
+    /// Windows refuses to replace a file while another program has the old or the new one
+    /// open, which virus scanners and indexers do for a moment with every file that changes.
+    #[cfg(windows)]
+    #[test]
+    fn settings_are_saved_while_another_program_reads_the_folder() -> Result<()> {
+        use std::{
+            os::windows::fs::OpenOptionsExt,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(path.clone(), "{}")?;
+        let saved = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !saved.load(Ordering::Relaxed) {
+                    for entry in fs::read_dir(directory.path())
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                    {
+                        // Opening a temporary file fails when a save has just renamed it.
+                        if let Ok(mut file) = File::options()
+                            .read(true)
+                            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                            .open(entry.path())
+                        {
+                            let _ = file.read_to_end(&mut Vec::new());
+                        }
+                    }
+                }
+            });
+            // A single save can fall between two reads, so save often enough to meet several.
+            let result = (1..=50)
+                .try_for_each(|count| set_settings_value_at(&path, "count", Some(count.into())));
+            saved.store(true, Ordering::Relaxed);
+            result
+        })?;
+        assert_eq!(read_settings_value_at(&path)?["count"], 50);
         Ok(())
     }
 

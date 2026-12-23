@@ -1431,7 +1431,7 @@ impl Hosts {
         let temporary = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer_pretty(temporary.as_file(), &purposes)?;
         temporary.as_file().sync_all()?;
-        temporary.persist(path)?;
+        vanora_core::file_replace::persist(temporary, &path)?;
         self.purposes = purposes;
         Ok(())
     }

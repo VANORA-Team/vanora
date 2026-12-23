@@ -105,7 +105,7 @@ pub fn sign_plugin_package(
     );
     let mut output = tempfile::NamedTempFile::new_in(root)?;
     std::io::Write::write_all(&mut output, &bytes)?;
-    output.persist(root.join(SIGNATURE_FILE))?;
+    crate::file_replace::persist(output, &root.join(SIGNATURE_FILE))?;
     Ok(STANDARD.encode(key.public_key()))
 }
 

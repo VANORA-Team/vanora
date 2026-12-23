@@ -874,7 +874,7 @@ fn copy_private(path: &Path, data: &[u8]) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(data)?;
     temporary.as_file().sync_all()?;
-    match temporary.persist_noclobber(path) {
+    match crate::file_replace::persist_new(temporary, path) {
         Ok(_) => sync_directory(parent),
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
             ensure!(

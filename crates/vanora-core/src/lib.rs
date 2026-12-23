@@ -8,6 +8,7 @@ pub mod ansi;
 pub mod api;
 pub mod browser_use;
 pub mod computer_use;
+pub mod file_replace;
 pub mod im;
 #[cfg(windows)]
 mod local_socket;

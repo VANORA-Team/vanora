@@ -360,7 +360,7 @@ pub fn write_daemon_discovery(path: &Path, discovery: &DaemonDiscovery) -> Resul
         let _ = std::fs::remove_file(&temporary_path);
         return Err(error);
     }
-    if let Err(error) = std::fs::rename(&temporary_path, path) {
+    if let Err(error) = crate::file_replace::rename(&temporary_path, path) {
         let _ = std::fs::remove_file(&temporary_path);
         return Err(error)
             .with_context(|| format!("replace Vanora daemon file {}", path.display()));

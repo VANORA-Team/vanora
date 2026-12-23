@@ -1006,7 +1006,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .parent()
                 .context("artifact path has no parent")?
                 .to_path_buf();
-            let file = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut file = tokio::task::spawn_blocking(move || -> Result<_> {
                 use std::io::Write as _;
 
                 let mut file = tempfile::NamedTempFile::new_in(parent)?;
@@ -1015,11 +1015,20 @@ impl ToolFileSystem for LocalToolFileSystem {
             })
             .await
             .context("prepare desktop artifact file")??;
-            self.verify_write(root, path).await?;
-            anyhow::ensure!(!cancelled(), "Operation aborted");
-            file.persist_noclobber(&destination)
-                .with_context(|| format!("create {}", destination.display()))?;
-            Ok(())
+            let mut retry = crate::file_replace::Retry::default();
+            loop {
+                // The folder can be swapped and the permission withdrawn while another program
+                // has the new file open, so check both before each attempt.
+                self.verify_write(root, path).await?;
+                anyhow::ensure!(!cancelled(), "Operation aborted");
+                match file.persist_noclobber(&destination) {
+                    Err(error) if retry.after(&destination, &error.error) => file = error.file,
+                    result => {
+                        result.with_context(|| format!("create {}", destination.display()))?;
+                        return Ok(());
+                    }
+                }
+            }
         })
     }
 

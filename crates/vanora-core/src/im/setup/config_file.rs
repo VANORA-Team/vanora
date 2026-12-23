@@ -473,7 +473,7 @@ fn write_private(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)
         .and_then(|()| file.as_file().sync_all())
         .with_context(|| format!("write {}", path.display()))?;
-    file.persist(path)
+    crate::file_replace::persist(file, path)
         .with_context(|| format!("replace {}", path.display()))?;
     Ok(())
 }

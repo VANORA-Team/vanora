@@ -28,9 +28,12 @@ use std::{
 };
 use tempfile::{NamedTempFile, tempdir_in};
 
-use crate::runtime::{
-    permissions::{PermissionCall, PermissionRules, is_protected_path},
-    sandbox::resources::FileDenials,
+use crate::{
+    file_replace::Retry,
+    runtime::{
+        permissions::{PermissionCall, PermissionRules, is_protected_path},
+        sandbox::resources::FileDenials,
+    },
 };
 
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -917,11 +920,20 @@ impl WorkspaceSnapshots {
             temp.write_all(&bytes)?;
             set_permissions(temp.as_file(), version)?;
             temp.as_file().sync_all()?;
-            ensure!(
-                self.current(relative)?.as_ref() == expected,
-                "{relative} changed before restore"
-            );
-            temp.persist(&path)?;
+            let mut retry = Retry::default();
+            loop {
+                // The program that has the file open may be changing it, so compare again
+                // before each attempt.
+                ensure!(
+                    self.current(relative)?.as_ref() == expected,
+                    "{relative} changed before restore"
+                );
+                match temp.persist(&path) {
+                    Ok(_) => break,
+                    Err(error) if retry.after(&path, &error.error) => temp = error.file,
+                    Err(error) => return Err(error.into()),
+                }
+            }
         } else {
             fs::remove_file(&path)?;
         }

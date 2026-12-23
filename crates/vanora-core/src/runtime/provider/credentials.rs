@@ -1763,7 +1763,7 @@ fn write_auth_data_atomically(path: &Path, data: &Value) -> Result<()> {
         let _ = fs::remove_file(&temporary_path);
         return Err(error);
     }
-    if let Err(error) = fs::rename(&temporary_path, path) {
+    if let Err(error) = crate::file_replace::rename(&temporary_path, path) {
         let _ = fs::remove_file(&temporary_path);
         return Err(error).with_context(|| format!("replace credentials at {}", path.display()));
     }

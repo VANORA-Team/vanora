@@ -793,11 +793,11 @@ fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
     #[cfg(windows)]
     let parent = canonical_parent.as_path();
     #[cfg(windows)]
-    let path = parent.join(path.file_name().context("missing restore record name")?);
+    let path = &parent.join(path.file_name().context("missing restore record name")?);
     let mut temp = NamedTempFile::new_in(parent)?;
     serde_json::to_writer(&mut temp, record)?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
+    crate::file_replace::persist(temp, path)?;
     sync_directory(parent)?;
     Ok(())
 }

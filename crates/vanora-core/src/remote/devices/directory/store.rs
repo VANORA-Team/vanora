@@ -80,7 +80,7 @@ impl Directory {
             let mut staged = tempfile::NamedTempFile::new_in(directory)?;
             staged.write_all(&after)?;
             staged.as_file().sync_all()?;
-            staged.persist(path).context("save device directory")?;
+            crate::file_replace::persist(staged, &path).context("save device directory")?;
         }
         Ok(output)
     }

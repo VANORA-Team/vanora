@@ -1169,7 +1169,7 @@ fn write_new(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist_noclobber(directory.join(name))?;
+    vanora_core::file_replace::persist_new(file, &directory.join(name))?;
     Ok(())
 }
 

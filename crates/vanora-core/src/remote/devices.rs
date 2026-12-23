@@ -141,7 +141,7 @@ impl RemoteProfile {
         let staged = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer(staged.as_file(), self)?;
         staged.as_file().sync_all()?;
-        staged.persist(directory.join("remote-switches.json"))?;
+        crate::file_replace::persist(staged, &directory.join("remote-switches.json"))?;
         Ok(())
     }
 }

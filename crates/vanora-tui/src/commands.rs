@@ -2684,11 +2684,9 @@ pub(crate) async fn export_remote_session(
         SessionExportFormat::Jsonl => peer.download_session_jsonl(&session_id, &mut file).await?,
     }
     file.flush().await.context("flush session export")?;
-    drop(file);
+    let file = tempfile::NamedTempFile::from_parts(file.into_std().await, temporary_path);
     tokio::task::spawn_blocking(move || {
-        temporary_path
-            .persist(&destination)
-            .context("save session export")?;
+        vanora_core::file_replace::persist(file, &destination).context("save session export")?;
         Ok(destination)
     })
     .await?
