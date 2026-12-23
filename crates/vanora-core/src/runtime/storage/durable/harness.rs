@@ -1,6 +1,8 @@
 use std::{
+    any::Any,
     collections::HashMap,
     future::Future,
+    panic::AssertUnwindSafe,
     path::Path,
     pin::Pin,
     sync::{
@@ -10,7 +12,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::{sync::watch, task::JoinSet};
 
@@ -631,7 +634,8 @@ impl Harness {
     }
 
     /// Keep free slots available for new tasks, dependency wakes, and timer wakes.
-    /// Shutdown stops admitting work and lets active workers settle.
+    /// Shutdown stops admitting work and lets active workers settle. Until then
+    /// neither a failed worker nor a store that cannot be used ends the scheduler.
     pub async fn run_forever(
         &self,
         max_parallelism: usize,
@@ -653,23 +657,52 @@ impl Harness {
         let mut blocked = HashMap::new();
         let mut workers = JoinSet::new();
         let mut changes = self.store.subscribe_changes();
+        let forever = shutdown.is_some();
+        let count = |result, summary: &mut RunSummary| match count_worker_result(result, summary) {
+            Err(error) if forever => {
+                log::error!("Durable worker ended early: {error:#}");
+                Ok(())
+            }
+            counted => counted,
+        };
+        let mut store_failures = 0;
         loop {
-            if shutdown
-                .as_ref()
-                .is_some_and(|shutdown| *shutdown.borrow() || shutdown.has_changed().is_err())
-            {
+            if shutdown.as_ref().is_some_and(is_shutdown) {
                 break;
             }
             // A change that arrives after this point remains visible, including
             // one published while the scheduler is scanning the store.
             changes.borrow_and_update();
-            let now = now_ms();
-            self.store
-                .blocking(move |store| store.wake_ready_tasks(now))
-                .await?;
-            let (started, contended) = self
-                .start_ready_tasks(max_parallelism, &mut blocked, &mut workers)
-                .await?;
+            let due = self
+                .start_due_tasks(
+                    max_parallelism,
+                    shutdown.as_ref(),
+                    &mut blocked,
+                    &mut workers,
+                )
+                .await;
+            let (started, contended, deadline) = match due {
+                Ok(due) => due,
+                Err(error) if forever => {
+                    // Report only the first of a series, which can be a long one.
+                    if store_failures == 0 {
+                        log::error!(
+                            "Durable scheduler cannot use its store, trying again: {error:#}"
+                        );
+                    }
+                    tokio::select! {
+                        () = wait_for_shutdown(shutdown.as_mut()) => {}
+                        () = tokio::time::sleep(retry_delay(store_failures)) => {}
+                    }
+                    store_failures += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if store_failures > 0 {
+                log::info!("Durable scheduler can use its store again");
+                store_failures = 0;
+            }
             summary.claimed += started;
             if contended {
                 continue;
@@ -677,18 +710,11 @@ impl Harness {
             if workers.is_empty() && shutdown.is_none() {
                 break;
             }
-            let wait_for_new_work = shutdown.is_some() && workers.len() < max_parallelism;
-            let deadline = if wait_for_new_work {
-                self.store
-                    .blocking(|store| store.next_wake_deadline())
-                    .await?
-            } else {
-                None
-            };
+            let wait_for_new_work = forever && workers.len() < max_parallelism;
             tokio::select! {
                 () = wait_for_shutdown(shutdown.as_mut()) => break,
                 Some(result) = workers.join_next(), if !workers.is_empty() => {
-                    count_worker_result(result, &mut summary)?;
+                    count(result, &mut summary)?;
                 }
                 // A full scheduler can't act on a change or a due timer yet.
                 // Leave those pending until a worker frees a slot.
@@ -697,22 +723,53 @@ impl Harness {
             }
         }
         while let Some(result) = workers.join_next().await {
-            count_worker_result(result, &mut summary)?;
+            count(result, &mut summary)?;
         }
         summary.blocked = blocked.into_values().collect();
         summary.blocked.sort_by_key(|task| task.id);
         Ok(summary)
     }
 
+    /// Wake and start what is due. Returns how many tasks were started, whether
+    /// the store has to be read again at once, and the next deadline.
+    async fn start_due_tasks(
+        &self,
+        max_parallelism: usize,
+        shutdown: Option<&watch::Receiver<bool>>,
+        blocked: &mut HashMap<DurableTaskId, BlockedTask>,
+        workers: &mut JoinSet<Result<TaskRecord>>,
+    ) -> Result<(usize, bool, Option<u64>)> {
+        let now = now_ms();
+        self.store
+            .blocking(move |store| store.wake_ready_tasks(now))
+            .await?;
+        let (started, contended) = self
+            .start_ready_tasks(max_parallelism, shutdown, blocked, workers)
+            .await?;
+        let deadline = if !contended && shutdown.is_some() && workers.len() < max_parallelism {
+            self.store
+                .blocking(|store| store.next_wake_deadline())
+                .await?
+        } else {
+            None
+        };
+        Ok((started, contended, deadline))
+    }
+
     async fn start_ready_tasks(
         &self,
         max_parallelism: usize,
+        shutdown: Option<&watch::Receiver<bool>>,
         blocked: &mut HashMap<DurableTaskId, BlockedTask>,
         workers: &mut JoinSet<Result<TaskRecord>>,
     ) -> Result<(usize, bool)> {
         const MAX_CLAIM_RETRIES: usize = 4;
         let mut started = 0;
         let mut contended = false;
+        // The steps of work under way come before new work. A long queue would
+        // otherwise open a conversation for each of its tasks before it
+        // finishes the first one.
+        let mut owned = true;
         let mut after = None;
         while workers.len() < max_parallelism {
             let free = max_parallelism - workers.len();
@@ -721,7 +778,7 @@ impl Harness {
             let limit = free.min(32);
             let pending = self
                 .store
-                .blocking(move |store| store.pending_tasks(after, limit))
+                .blocking(move |store| store.pending_tasks(owned, after, limit))
                 .await?;
             let reached_end = pending.len() < limit;
             for mut candidate in pending {
@@ -791,11 +848,16 @@ impl Harness {
                     continue;
                 };
                 let harness = self.clone();
-                workers.spawn(async move { harness.run_claimed(task).await });
+                let shutdown = shutdown.cloned();
+                workers.spawn(async move { harness.run_claimed(task, shutdown).await });
                 started += 1;
             }
             if reached_end {
-                break;
+                if !owned {
+                    break;
+                }
+                owned = false;
+                after = None;
             }
         }
         Ok((started, contended))
@@ -850,10 +912,76 @@ impl Harness {
         }
     }
 
-    async fn run_claimed(&self, mut task: TaskRecord) -> Result<TaskRecord> {
+    /// Drive a claimed task until it ends or waits. If that fails or panics, the
+    /// task is marked as failed, because nothing else would end it.
+    async fn run_claimed(
+        &self,
+        mut task: TaskRecord,
+        shutdown: Option<watch::Receiver<bool>>,
+    ) -> Result<TaskRecord> {
+        let id = task.id;
+        let kind = task.kind.clone();
         let (sender, receiver) = watch::channel(task.abort_requested);
-        let _active_guard = self.store.register_invocation(task.id, sender.clone());
-        self.drive_task(&mut task, sender, receiver).await
+        let _active_guard = self.store.register_invocation(id, sender.clone());
+        let driven = AssertUnwindSafe(self.drive_task(&mut task, sender, receiver))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| Err(anyhow!("{kind} panicked: {}", panic_message(&*panic))));
+        match driven {
+            Ok(task) => Ok(task),
+            Err(error) => {
+                log::error!("Durable task {id} failed: {error:#}");
+                self.fail_task(id, format!("{error:#}"), shutdown).await
+            }
+        }
+    }
+
+    /// Store that a task failed. While the store does not take that, for example
+    /// because the disk is full, try again until the scheduler has to stop.
+    async fn fail_task(
+        &self,
+        id: DurableTaskId,
+        message: String,
+        mut shutdown: Option<watch::Receiver<bool>>,
+    ) -> Result<TaskRecord> {
+        let mut failures = 0;
+        loop {
+            let failed = TaskState::Terminal {
+                outcome: TaskOutcome::Faulted {
+                    error: TaskOutcomeError {
+                        message: message.clone(),
+                        detail: None,
+                    },
+                },
+            };
+            let stored = self
+                .store
+                .blocking(move |store| {
+                    let task = store
+                        .task(id)?
+                        .with_context(|| format!("Durable task {id} disappeared"))?;
+                    // A commit that reported an error can have reached the disk.
+                    if task.state.status() != TaskStatus::Running {
+                        return Ok(task);
+                    }
+                    store.commit_task_state(id, failed)
+                })
+                .await;
+            let stop = shutdown.as_ref().is_none_or(is_shutdown);
+            match stored {
+                Err(error) if !stop && error.chain().any(|cause| cause.is::<rusqlite::Error>()) => {
+                    tokio::select! {
+                        () = wait_for_shutdown(shutdown.as_mut()) => {}
+                        () = tokio::time::sleep(retry_delay(failures)) => {}
+                    }
+                    failures += 1;
+                }
+                stored => {
+                    return stored
+                        .with_context(|| format!("store the failure of Durable task {id}"));
+                }
+            }
+        }
     }
 
     async fn drive_task(
@@ -1021,34 +1149,15 @@ impl Harness {
             match committed {
                 Ok(updated) => *task = updated,
                 Err(error) => {
-                    let Some(latest) = self
-                        .store
-                        .blocking(move |store| store.task(task_id))
-                        .await?
-                    else {
-                        return Err(error).context("read Durable task after commit failure");
-                    };
-                    if latest.abort_requested && !task.abort_requested {
+                    let latest = self.store.blocking(move |store| store.task(task_id)).await;
+                    if !task.abort_requested
+                        && let Ok(Some(latest)) = latest
+                        && latest.abort_requested
+                    {
                         *task = latest;
                         continue;
                     }
-                    let failure = TaskState::Terminal {
-                        outcome: TaskOutcome::Faulted {
-                            error: TaskOutcomeError {
-                                message: format!(
-                                    "commit {} task phase: {error:#}",
-                                    definition.kind()
-                                ),
-                                detail: None,
-                            },
-                        },
-                    };
-                    *task = self
-                        .store
-                        .blocking(move |store| store.commit_task_state(task_id, failure))
-                        .await
-                        .context("persist Durable task phase failure")?;
-                    return Ok(task.clone());
+                    return Err(error.context(format!("commit {} task phase", definition.kind())));
                 }
             }
             if task.state.status() != TaskStatus::Running {
@@ -1104,6 +1213,11 @@ fn count_worker_result(
     Ok(())
 }
 
+/// Whether the scheduler has to stop, which a dropped sender means as well.
+fn is_shutdown(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
 async fn wait_for_shutdown(shutdown: Option<&mut watch::Receiver<bool>>) {
     if let Some(shutdown) = shutdown {
         while !*shutdown.borrow_and_update() {
@@ -1124,11 +1238,35 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 async fn wait_for_deadline(deadline_ms: Option<u64>) {
-    if let Some(deadline_ms) = deadline_ms {
-        tokio::time::sleep(Duration::from_millis(deadline_ms.saturating_sub(now_ms()))).await;
-    } else {
-        std::future::pending::<()>().await;
+    // The clock behind a sleep stands still while the computer is suspended, so
+    // a deadline can pass long before a sleep until then ends. Look at the time
+    // again at least this often.
+    const MAX_SLEEP: Duration = Duration::from_secs(30);
+
+    let Some(deadline_ms) = deadline_ms else {
+        return std::future::pending().await;
+    };
+    loop {
+        let remaining = Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
+        if remaining.is_zero() {
+            return;
+        }
+        tokio::time::sleep(remaining.min(MAX_SLEEP)).await;
     }
+}
+
+/// How long to wait before the next use of a store that just failed: a second,
+/// or more after several `failures` in a row.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(1 << failures.min(6))
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown cause")
 }
 
 #[cfg(test)]

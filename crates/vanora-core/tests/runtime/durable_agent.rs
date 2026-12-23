@@ -278,6 +278,38 @@ async fn durable_dispatch_respects_layered_web_search_settings() -> anyhow::Resu
     Ok(())
 }
 
+/// The abort of a task can meet a tool that still waits for its turn or for an MCP server.
+#[tokio::test]
+async fn a_tool_aborted_before_it_runs_still_answers_its_call() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = run_config(directory.path(), PermissionMode::Allow);
+    let backend = DurableAgentBackend::new(&config, &VanoraSettings::default())?;
+    let (_abort, cancellation) = tokio::sync::watch::channel(true);
+    let result = backend
+        .tool_executor()
+        .execute(
+            DurableToolCall {
+                id: "find".to_owned(),
+                name: "tool_search".to_owned(),
+                input: json!({ "query": "records" }),
+                arguments_error: None,
+            },
+            DurableToolContext {
+                task_id: serde_json::from_value(json!(1))?,
+                conversation_id: ROOT_CONVERSATION_ID,
+                replay_key: "find".to_owned(),
+                cancellation,
+            },
+        )
+        .await?;
+    assert!(result.is_error);
+    let message = &result.model[0];
+    assert_eq!(message["type"], "tool_result");
+    assert_eq!(message["payload"]["id"], "find");
+    assert_eq!(message["payload"]["is_error"], true);
+    Ok(())
+}
+
 #[tokio::test]
 async fn committed_tool_result_is_reused_after_a_restart() {
     let directory = tempfile::tempdir().expect("temp dir");

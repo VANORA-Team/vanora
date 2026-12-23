@@ -87,6 +87,15 @@ pub type GenerationFuture<'a> = Pin<Box<dyn Future<Output = Result<GenerationSte
 /// between an upstream response and that memo write.
 pub trait GenerationEngine: Send + Sync + 'static {
     fn generate<'a>(&'a self, request: GenerationRequest) -> GenerationFuture<'a>;
+
+    /// Drop what the engine keeps for a conversation between two steps, because
+    /// the generation was aborted and the next step does not come.
+    fn release<'a>(
+        &'a self,
+        _conversation_id: ConversationId,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
 
 /// Replay contract declared by a tool executor.
@@ -255,6 +264,7 @@ impl TaskDefinition for GenerationTask {
                     }
                     Ok(generated) => {
                         if runtime.is_cancelled() {
+                            self.engine.release(task.conversation_id).await;
                             return Ok(TaskState::Terminal {
                                 outcome: TaskOutcome::Aborted {
                                     reason: Some("generation aborted".to_owned()),
@@ -292,6 +302,7 @@ impl TaskDefinition for GenerationTask {
                 match runtime.memo_or_store(&memo_name, memo).await {
                     Ok(stored) => serde_json::from_value::<GenerationMemo>(stored)?.step,
                     Err(error) if is_task_aborting(&error) => {
+                        self.engine.release(task.conversation_id).await;
                         return Ok(TaskState::Terminal {
                             outcome: TaskOutcome::Aborted {
                                 reason: Some("generation aborted".to_owned()),
@@ -377,6 +388,7 @@ impl TaskDefinition for GenerationTask {
                     },
                 )?;
             }
+            self.engine.release(task.conversation_id).await;
             Ok(TaskState::Terminal {
                 outcome: TaskOutcome::Aborted {
                     reason: task.abort_reason.clone(),

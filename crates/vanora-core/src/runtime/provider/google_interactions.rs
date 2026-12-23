@@ -25,6 +25,7 @@ use crate::runtime::{
     model::{
         Completion, Message, PiAssistantContent, PiInputContent, PiTextContent, PiThinkingContent,
         PiToolCall, ToolCall, ToolCallArgumentsStream, ToolSpec, developer_turn_text,
+        normalize_tool_call_arguments,
     },
     model_catalog::ModelRecord,
 };
@@ -460,16 +461,17 @@ impl Interaction {
                     name: name.clone(),
                     arguments: String::new(),
                 })?;
-                let arguments_error = if step["arguments"].is_null() {
-                    crate::runtime::model::missing_tool_arguments(&name).1
-                } else {
-                    None
+                let (arguments, arguments_error) = match &step["arguments"] {
+                    Value::Null => crate::runtime::model::missing_tool_arguments(&name),
+                    arguments @ Value::Object(_) => {
+                        normalize_tool_call_arguments(arguments.clone())
+                    }
+                    _ => (Value::Null, None),
                 };
-                let arguments = step["arguments"].as_object().cloned().unwrap_or_default();
                 PiAssistantContent::ToolCall(PiToolCall {
                     id,
                     name,
-                    arguments,
+                    arguments: arguments.as_object().cloned().unwrap_or_default(),
                     thought_signature: None,
                     namespace: None,
                     arguments_error,

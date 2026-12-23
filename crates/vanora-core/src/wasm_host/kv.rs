@@ -14,6 +14,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 
+use crate::runtime::storage::state::enable_wal;
 use crate::wasm_host::callbacks::{WasmError, WasmResult};
 
 /// Default per-plugin byte quota (`16 MiB`).
@@ -351,9 +352,10 @@ impl PluginKvStore {
             })?;
             conn.busy_timeout(Duration::from_secs(5))
                 .map_err(|err| WasmError::io_error(format!("sqlite busy_timeout failed: {err}")))?;
+            enable_wal(&conn)
+                .map_err(|err| WasmError::io_error(format!("sqlite WAL mode failed: {err}")))?;
             conn.execute_batch(
-                "PRAGMA journal_mode = WAL;\
-                 PRAGMA synchronous = NORMAL;\
+                "PRAGMA synchronous = NORMAL;\
                  CREATE TABLE IF NOT EXISTS plugin_kv (\
                      key TEXT PRIMARY KEY NOT NULL,\
                      value BLOB NOT NULL\

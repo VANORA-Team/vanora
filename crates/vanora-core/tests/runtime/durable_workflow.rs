@@ -19,8 +19,8 @@ use vanora_core::runtime::storage::durable::{
     DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture, DurableToolResult,
     EntryDraft, EntryHead, GenerationEngine, GenerationFuture, GenerationRequest, GenerationStep,
     GenerationTask, Harness, ROOT_CONVERSATION_ID, SubmissionCreate, SubmissionDispatch,
-    SubmissionKind, SubmissionStatus, TaskDefinition, TaskOutcome, TaskRecord, TaskRegistry,
-    TaskRequestConflict, TaskState, ToolReplayPolicy, ToolTask,
+    SubmissionId, SubmissionKind, SubmissionStatus, TaskDefinition, TaskOutcome, TaskRecord,
+    TaskRegistry, TaskRequestConflict, TaskState, ToolReplayPolicy, ToolTask,
 };
 
 const RESTART_LIMIT: u32 = 5;
@@ -297,6 +297,142 @@ async fn scheduler_admits_new_work_while_a_worker_is_busy() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// Calls one tool, then answers, and reports each step that it was asked for.
+struct ToolThenAnswer(mpsc::UnboundedSender<(SubmissionId, u32)>);
+
+impl GenerationEngine for ToolThenAnswer {
+    fn generate<'a>(&'a self, request: GenerationRequest) -> GenerationFuture<'a> {
+        Box::pin(async move {
+            let _ = self.0.send((request.submission_id, request.step));
+            Ok(match request.step {
+                0 => tool_calls_step("call-1", "read", json!({ "path": "a.txt" })),
+                _ => answer_step("finished"),
+            })
+        })
+    }
+}
+
+struct PanickingTools;
+
+impl DurableToolExecutor for PanickingTools {
+    fn replay_policy(&self, _tool_name: &str) -> ToolReplayPolicy {
+        ToolReplayPolicy::ReplaySafe
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _call: DurableToolCall,
+        _context: DurableToolContext,
+    ) -> DurableToolFuture<'a> {
+        async fn run() -> Result<DurableToolResult> {
+            panic!("the tool is broken")
+        }
+        Box::pin(run())
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_tool_fails_its_task_and_the_scheduler_goes_on() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (reached, mut steps) = mpsc::unbounded_channel();
+    let harness = open(
+        &directory.path().join("durable.sqlite"),
+        Arc::new(ToolThenAnswer(reached)),
+        Arc::new(PanickingTools),
+    );
+    let submissions = ["first", "second"].map(|request| {
+        submit(&harness, request, json!({ "prompt": request }))
+            .expect("submit")
+            .submission
+            .id
+    });
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let mut scheduler = {
+        let harness = harness.clone();
+        tokio::spawn(async move { harness.run_forever(1, receiver).await })
+    };
+
+    // With a single slot, work under way also has to come before new work.
+    let [first, second] = submissions;
+    for expected in [(first, 0), (first, 1), (second, 0), (second, 1)] {
+        let step = tokio::select! {
+            step = steps.recv() => step,
+            ended = &mut scheduler => panic!("the scheduler ended: {ended:?}"),
+        };
+        assert_eq!(step, Some(expected));
+    }
+    shutdown.send(true).expect("stop the scheduler");
+    scheduler
+        .await
+        .expect("scheduler join")
+        .expect("scheduler run");
+
+    for id in submissions {
+        let submission = harness.store().submission(id).expect("read submission");
+        assert_eq!(
+            submission.expect("submission exists").status,
+            SubmissionStatus::Done
+        );
+    }
+    let tools = harness.store().tasks(None).expect("tasks");
+    let failures = tools.iter().filter(|task| {
+        matches!(&task.state, TaskState::Terminal { outcome: TaskOutcome::Faulted { error } }
+            if error.message.contains("the tool is broken"))
+    });
+    assert_eq!(failures.count(), 2);
+}
+
+/// The paused clock lets the scheduler repeat what failed without real waits.
+#[tokio::test(start_paused = true)]
+async fn the_scheduler_waits_for_a_store_that_refuses_changes() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("durable.sqlite");
+    let (engine, mut reached) =
+        ScriptedEngine::new(vec![answer_step("lost"), answer_step("second")], Some(0));
+    let (tools, _tool_reached) = ScriptedTools::new(None);
+    let harness = open(&path, engine.clone(), tools);
+    let first = submit(&harness, "first", json!({ "prompt": "wait" })).expect("submit first");
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let mut scheduler = {
+        let harness = harness.clone();
+        tokio::spawn(async move { harness.run_forever(1, receiver).await })
+    };
+    assert_eq!(reached.recv().await, Some(0));
+
+    // A trigger stands in for a full disk.
+    let connection = rusqlite::Connection::open(&path).expect("open the store");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER no_space BEFORE UPDATE ON tasks
+             BEGIN SELECT RAISE(ABORT, 'no space left'); END;",
+        )
+        .expect("refuse changes");
+    engine.release.notify_one();
+    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+    connection
+        .execute_batch("DROP TRIGGER no_space;")
+        .expect("allow changes");
+
+    submit(&harness, "second", json!({ "prompt": "answer" })).expect("submit second");
+    let step = tokio::select! {
+        step = reached.recv() => step,
+        ended = &mut scheduler => panic!("the scheduler ended: {ended:?}"),
+    };
+    assert_eq!(step, Some(1));
+    shutdown.send(true).expect("stop the scheduler");
+    scheduler
+        .await
+        .expect("scheduler join")
+        .expect("scheduler run");
+    let TaskState::Terminal {
+        outcome: TaskOutcome::Faulted { error },
+    } = task(&harness, first.task.expect("scheduled task").id).state
+    else {
+        panic!("the task whose result could not be stored must fail");
+    };
+    assert!(error.message.contains("no space left"), "{error:?}");
 }
 
 #[tokio::test]

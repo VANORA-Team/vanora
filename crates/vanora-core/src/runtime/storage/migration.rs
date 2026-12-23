@@ -6,6 +6,7 @@ use std::{
     io::{ErrorKind, Write},
     net::IpAddr,
     path::{Path, PathBuf},
+    slice,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -13,7 +14,12 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use super::{cache, lock::DatabaseLock, state};
+use super::{
+    cache,
+    lock::DatabaseLock,
+    state,
+    transcript::{SessionError, SessionWriter},
+};
 use crate::runtime::{SessionId, SessionStore, daemon, settings, team, workflow};
 
 const LEGACY_DATABASES: &[&str] = &["grants.sqlite", "host-tasks.sqlite", "rpc-requests.sqlite"];
@@ -79,20 +85,11 @@ pub(crate) fn migrate_session_store_if_needed(store: &SessionStore) -> Result<()
         return Ok(());
     }
     let _storage = lock(&state::lock_path(&store.workflow_database()))?;
-    let ids = store.list_session_ids()?;
-    let _writers = ids
-        .iter()
-        .map(|id| store.try_session_writer(*id))
-        .collect::<Result<Vec<_>, _>>()
-        .with_context(|| {
-            format!(
-                "close Vanora sessions in {}",
-                store.sessions_dir().display()
-            )
-        })?;
+    let ids = [store.list_session_ids()?];
+    let _writers = lock_sessions(slice::from_ref(store), &ids)?;
     let mut retiring = Vec::new();
     import_workflow_history(store, &mut retiring)?;
-    clear_unused_session_locks(store, &ids)?;
+    clear_unused_session_locks(store, &ids[0])?;
     for path in &retiring {
         remove_file(path)?;
     }
@@ -189,12 +186,7 @@ pub fn migrate(directory: &Path, sessions_dir: Option<&Path>) -> Result<Report> 
         .iter()
         .map(SessionStore::list_session_ids)
         .collect::<Result<Vec<_>, _>>()?;
-    let _writers = stores
-        .iter()
-        .zip(&sessions)
-        .flat_map(|(store, ids)| ids.iter().map(|id| store.try_session_writer(*id)))
-        .collect::<Result<Vec<_>, _>>()
-        .context("close the Vanora sessions using this data directory")?;
+    let _writers = lock_sessions(&stores, &sessions)?;
 
     let mut retiring = Vec::new();
     import_state(directory, &mut retiring)?;
@@ -228,6 +220,91 @@ fn lock(path: &Path) -> Result<DatabaseLock> {
 
 fn lock_if_present(path: &Path) -> Result<Option<DatabaseLock>> {
     path.try_exists()?.then(|| lock(path)).transpose()
+}
+
+/// Locks that keep every other process from writing a session.
+struct SessionLocks {
+    _writers: Vec<SessionWriter>,
+    #[cfg(unix)]
+    _limit: Option<OpenFileLimit>,
+}
+
+/// Lock all `sessions` at once, each in the store at the same position. Every lock keeps a file
+/// open, and there can be more sessions than files that a process may open by default.
+fn lock_sessions(stores: &[SessionStore], sessions: &[Vec<SessionId>]) -> Result<SessionLocks> {
+    let count: usize = sessions.iter().map(Vec::len).sum();
+    #[cfg(unix)]
+    let limit = OpenFileLimit::raise(count);
+    let mut writers = Vec::with_capacity(count);
+    for (store, ids) in stores.iter().zip(sessions) {
+        for id in ids {
+            writers.push(store.try_session_writer(*id).map_err(|error| {
+                let advice = match &error {
+                    SessionError::WriterBusy(_) => format!(
+                        "close the Vanora sessions in {}",
+                        store.sessions_dir().display()
+                    ),
+                    #[cfg(unix)]
+                    SessionError::Io { source, .. }
+                        if source.raw_os_error() == Some(libc::EMFILE) =>
+                    {
+                        let needed = count + 256;
+                        format!(
+                            "the migration locks all {count} saved sessions, which takes more \
+                             open files than this process may have; allow at least {needed}, for \
+                             example with `ulimit -n {needed}`, and start Vanora again"
+                        )
+                    }
+                    _ => "lock the saved sessions".to_owned(),
+                };
+                anyhow::Error::new(error).context(advice)
+            })?);
+        }
+    }
+    Ok(SessionLocks {
+        _writers: writers,
+        #[cfg(unix)]
+        _limit: limit,
+    })
+}
+
+/// The limits on open files before they were raised. Dropping this puts them back, so that
+/// programs started later do not inherit an unusual one.
+#[cfg(unix)]
+struct OpenFileLimit(rustix::process::Rlimit);
+
+#[cfg(unix)]
+impl OpenFileLimit {
+    /// Let this process open `additional` more files, as far as the system allows it.
+    fn raise(additional: usize) -> Option<Self> {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+        let before = getrlimit(Resource::Nofile);
+        let soft = before.current?;
+        let wanted = soft
+            .saturating_add(additional as u64)
+            .min(before.maximum.unwrap_or(u64::MAX));
+        // macOS refuses more than the kernel gives any process, which the hard limit does not
+        // show. That is 10,240 or more.
+        [wanted, wanted.min(10_240)]
+            .into_iter()
+            .filter(|limit| *limit > soft)
+            .any(|limit| {
+                let raised = Rlimit {
+                    current: Some(limit),
+                    ..before
+                };
+                setrlimit(Resource::Nofile, raised).is_ok()
+            })
+            .then(|| Self(before))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OpenFileLimit {
+    fn drop(&mut self) {
+        let _ = rustix::process::setrlimit(rustix::process::Resource::Nofile, self.0);
+    }
 }
 
 fn remove_file(path: &Path) -> Result<bool> {

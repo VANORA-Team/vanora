@@ -33,6 +33,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -783,6 +784,13 @@ impl GenerationEngine for Engine {
     fn generate<'a>(&'a self, request: GenerationRequest) -> GenerationFuture<'a> {
         Box::pin(async move { self.runtime.generate(request).await })
     }
+
+    fn release<'a>(
+        &'a self,
+        conversation_id: ConversationId,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.runtime.evict_conversation(conversation_id))
+    }
 }
 
 struct Tools {
@@ -807,7 +815,36 @@ impl DurableToolExecutor for Tools {
         call: DurableToolCall,
         context: DurableToolContext,
     ) -> DurableToolFuture<'a> {
-        Box::pin(async move { self.runtime.execute_tool(call, context).await })
+        Box::pin(async move {
+            let (id, name) = (call.id.clone(), call.name.clone());
+            let error = match self.runtime.execute_tool(call, context).await {
+                Ok(result) => return Ok(result),
+                Err(error) => format!("{error:#}"),
+            };
+            // The transcript needs an answer to every call, also to one that
+            // was aborted or could not start.
+            let failed = model::ToolCall {
+                id,
+                name,
+                input: json!({}),
+                arguments_error: None,
+            };
+            let message = agent::tool_result_message_with_blocks_and_details(
+                &failed,
+                error.clone(),
+                true,
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            );
+            Ok(DurableToolResult {
+                output: json!({ "error": error }),
+                is_error: true,
+                model: vec![serde_json::to_value(&message)?],
+            })
+        })
     }
 }
 
@@ -850,6 +887,11 @@ fn transcript_messages(entries: &[EntryRecord]) -> Result<Vec<model::Message>> {
     let mut messages = Vec::new();
     for entry in entries {
         if entry.kind != AGENT_MESSAGE_ENTRY_KIND && entry.kind != AGENT_TOOL_RESULT_ENTRY_KIND {
+            continue;
+        }
+        // Earlier versions stored no message for a tool that was aborted before
+        // it ran.
+        if entry.kind == AGENT_TOOL_RESULT_ENTRY_KIND && entry.model.is_none() {
             continue;
         }
         let values = entry.model.as_ref().with_context(|| {
@@ -922,7 +964,8 @@ mod tests {
         let entries = vec![
             entry(1, AGENT_MESSAGE_ENTRY_KIND, Some(vec![user])),
             entry(2, "signal_received", None),
-            entry(3, AGENT_MESSAGE_ENTRY_KIND, Some(vec![assistant])),
+            entry(3, AGENT_TOOL_RESULT_ENTRY_KIND, None),
+            entry(4, AGENT_MESSAGE_ENTRY_KIND, Some(vec![assistant])),
         ];
         let messages = transcript_messages(&entries).unwrap();
         assert_eq!(messages.len(), 2);

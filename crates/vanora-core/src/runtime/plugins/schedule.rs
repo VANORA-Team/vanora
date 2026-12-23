@@ -1,12 +1,13 @@
 //! Plugin-owned one-shot timers driven by the Durable task scheduler.
 
 use std::{
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use anyhow::{Context, Result};
-use futures_util::future::BoxFuture;
+use anyhow::{Context, Result, anyhow};
+use futures_util::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -83,7 +84,15 @@ impl PluginScheduler {
     }
 
     pub(crate) async fn run(self: Arc<Self>, shutdown: watch::Receiver<bool>) -> Result<()> {
-        self.harness.run_forever(4, shutdown).await
+        let result = AssertUnwindSafe(self.harness.run_forever(4, shutdown))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("the scheduler panicked")));
+        // Nobody waits for the result before the host stops.
+        if let Err(error) = &result {
+            log::error!("plugin timers are not delivered until the next start: {error:#}");
+        }
+        result
     }
 
     pub(crate) async fn request(

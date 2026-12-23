@@ -1092,9 +1092,44 @@ pub(crate) fn parse_tool_call_arguments(name: &str, raw: &str) -> (Value, Option
     };
 
     match parsed {
-        Ok(Value::Object(object)) => (Value::Object(object), None),
-        Ok(_) => invalid_tool_call_arguments("Tool arguments must be a JSON object", raw),
+        Ok(arguments) => match tool_arguments_error(&arguments) {
+            None => (arguments, None),
+            Some(error) => invalid_tool_call_arguments(&error, raw),
+        },
         Err(error) => invalid_tool_call_arguments(&error.to_string(), raw),
+    }
+}
+
+/// Levels that tool arguments may be nested. The session file, the Durable
+/// store and the messages to clients wrap them in more JSON, and serde_json
+/// refuses to read a text of more than 127 levels.
+const MAX_ARGUMENT_LEVELS: usize = 64;
+
+/// Why a decoded payload cannot be used as tool arguments.
+fn tool_arguments_error(arguments: &Value) -> Option<String> {
+    if !arguments.is_object() {
+        return Some("Tool arguments must be a JSON object".to_owned());
+    }
+    nested_deeper_than(arguments, MAX_ARGUMENT_LEVELS).then(|| {
+        format!("Tool arguments must not be nested more than {MAX_ARGUMENT_LEVELS} levels deep")
+    })
+}
+
+fn nested_deeper_than(value: &Value, levels: usize) -> bool {
+    match value {
+        Value::Array(items) => {
+            levels == 0
+                || items
+                    .iter()
+                    .any(|item| nested_deeper_than(item, levels - 1))
+        }
+        Value::Object(fields) => {
+            levels == 0
+                || fields
+                    .values()
+                    .any(|field| nested_deeper_than(field, levels - 1))
+        }
+        _ => false,
     }
 }
 
@@ -1377,6 +1412,11 @@ impl StreamingJsonParser {
     }
 
     fn open_container(&mut self, value: Value, phase: StreamJsonPhase) {
+        // A complete call is refused, and an interrupted one is kept up to here.
+        if self.stack.len() == MAX_ARGUMENT_LEVELS {
+            self.done = true;
+            return;
+        }
         let slot = self.value_slot();
         self.place(slot.clone(), value.clone());
         self.stack.push(StreamJsonFrame {
@@ -1550,12 +1590,9 @@ fn pending_stream_json_scalar(token: &str) -> Option<Value> {
 /// Validate already-decoded provider arguments against Pi's object-only tool
 /// argument contract.
 pub(crate) fn normalize_tool_call_arguments(value: Value) -> (Value, Option<String>) {
-    match value {
-        Value::Object(object) => (Value::Object(object), None),
-        value => {
-            let raw = value.to_string();
-            invalid_tool_call_arguments("Tool arguments must be a JSON object", &raw)
-        }
+    match tool_arguments_error(&value) {
+        None => (value, None),
+        Some(error) => invalid_tool_call_arguments(&error, &value.to_string()),
     }
 }
 
@@ -1884,8 +1921,8 @@ mod tests {
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
     use super::{
-        RawImageContent, normalize_raw_images, prepare_queued_input, repair_json_strings,
-        user_entry_content,
+        RawImageContent, ToolCallArgumentsStream, normalize_raw_images, parse_tool_call_arguments,
+        prepare_queued_input, repair_json_strings, user_entry_content,
     };
     use serde_json::json;
 
@@ -1895,6 +1932,29 @@ mod tests {
         let repaired = repair_json_strings(raw);
         let parsed: serde_json::Value = serde_json::from_str(&repaired).unwrap();
         assert_eq!(parsed["text"], "line\nA");
+    }
+
+    #[test]
+    fn deeply_nested_tool_arguments_are_refused() {
+        let nested =
+            |levels: usize| format!("{}1{}", r#"{"a":"#.repeat(levels), "}".repeat(levels));
+        let (arguments, error) = parse_tool_call_arguments("lookup", &nested(64));
+        assert_eq!(
+            (arguments.to_string(), error),
+            (nested(64), None),
+            "ordinary arguments pass"
+        );
+        // serde_json reads up to 127 levels itself.
+        for levels in [65, 127, 1000] {
+            let raw = nested(levels);
+            let mut stream = ToolCallArgumentsStream::default();
+            stream.append(&raw);
+            let (arguments, error) = stream.finish("lookup");
+            assert_eq!(arguments, json!({}));
+            assert!(error.is_some_and(|error| error.contains(&raw)));
+            // An interrupted call keeps the part that is not too deep.
+            assert_eq!(stream.partial().to_string().matches('{').count(), 64);
+        }
     }
 
     #[test]

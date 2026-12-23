@@ -21,6 +21,9 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use uuid::Uuid;
 
+use super::nesting;
+use crate::file_replace;
+
 mod summary;
 
 /// Current on-disk schema version. Every JSONL record carries this version.
@@ -1184,7 +1187,7 @@ impl SessionStore {
     ) -> Result<Arc<SessionSnapshot>, SessionError> {
         let _lock = self.lock(id, LockKind::Shared)?;
         let path = self.session_path(id);
-        let mut file = File::open(&path).map_err(|source| {
+        let mut file = file_replace::open(&path, File::options().read(true)).map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
                 SessionError::SessionNotFound(id)
             } else {
@@ -1789,10 +1792,7 @@ impl SessionStore {
         };
         let mut buffer = Vec::new();
         for record in [
-            DiskRecord::Entry {
-                version: SESSION_SCHEMA_VERSION,
-                entry: entry.clone(),
-            },
+            DiskRecord::entry(&entry),
             DiskRecord::ActiveLeaf {
                 version: SESSION_SCHEMA_VERSION,
                 entry_id: Some(entry.id),
@@ -1801,7 +1801,7 @@ impl SessionStore {
             serde_json::to_writer(&mut buffer, &record).map_err(SessionError::Serialize)?;
             buffer.push(b'\n');
         }
-        let mut file = match OpenOptions::new().read(true).append(true).open(&path) {
+        let mut file = match file_replace::open(&path, File::options().read(true).append(true)) {
             Ok(file) => file,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(SessionError::io(path.clone(), source)),
@@ -1978,7 +1978,7 @@ impl SessionStore {
         path: &Path,
         expected_id: Option<SessionId>,
     ) -> Result<SessionSnapshot, SessionError> {
-        let file = File::open(path).map_err(|source| {
+        let file = file_replace::open(path, File::options().read(true)).map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
                 expected_id.map_or_else(
                     || SessionError::io(path.to_path_buf(), source),
@@ -2060,13 +2060,15 @@ impl SessionStore {
         let mut temp = NamedTempFile::new_in(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
 
+        let mut metadata = snapshot.metadata.clone();
+        nesting::limit(&mut metadata.0);
         serde_json::to_writer(
             &mut temp,
             &DiskRecord::Header {
                 version: SESSION_SCHEMA_VERSION,
                 id: snapshot.id,
                 created_at_ms: snapshot.created_at_ms,
-                metadata: snapshot.metadata.clone(),
+                metadata,
             },
         )
         .map_err(SessionError::Serialize)?;
@@ -2074,14 +2076,8 @@ impl SessionStore {
             .map_err(|source| SessionError::io(path.clone(), source))?;
 
         for entry in &snapshot.entries {
-            serde_json::to_writer(
-                &mut temp,
-                &DiskRecord::Entry {
-                    version: SESSION_SCHEMA_VERSION,
-                    entry: entry.clone(),
-                },
-            )
-            .map_err(SessionError::Serialize)?;
+            serde_json::to_writer(&mut temp, &DiskRecord::entry(entry))
+                .map_err(SessionError::Serialize)?;
             temp.write_all(b"\n")
                 .map_err(|source| SessionError::io(path.clone(), source))?;
         }
@@ -2100,7 +2096,7 @@ impl SessionStore {
             .sync_all()
             .map_err(|source| SessionError::io(path.clone(), source))?;
 
-        crate::file_replace::persist(temp, &path)
+        file_replace::persist(temp, &path)
             .map_err(|error| SessionError::io(path.clone(), error.error))?;
         sync_directory(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
@@ -2138,7 +2134,7 @@ impl SessionStore {
             return Ok(false);
         }
 
-        let mut file = match OpenOptions::new().read(true).append(true).open(path) {
+        let mut file = match file_replace::open(path, File::options().read(true).append(true)) {
             Ok(file) => file,
             // The load that produced `on_disk` succeeded, so a missing file
             // can only be recreated by a rewrite.
@@ -2163,14 +2159,8 @@ impl SessionStore {
 
         let mut buffer = Vec::new();
         for entry in &snapshot.entries[on_disk.entry_count..] {
-            serde_json::to_writer(
-                &mut buffer,
-                &DiskRecord::Entry {
-                    version: SESSION_SCHEMA_VERSION,
-                    entry: entry.clone(),
-                },
-            )
-            .map_err(SessionError::Serialize)?;
+            serde_json::to_writer(&mut buffer, &DiskRecord::entry(entry))
+                .map_err(SessionError::Serialize)?;
             buffer.push(b'\n');
         }
         serde_json::to_writer(
@@ -2197,13 +2187,7 @@ impl SessionStore {
         fs::create_dir_all(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
         let path = self.sessions_dir.join(format!("{id}.writer.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|source| SessionError::io(path.clone(), source))?;
+        let file = open_lock(&path)?;
         match FileExt::try_lock_exclusive(&file) {
             Ok(()) => Ok(SessionWriter {
                 _lock: SessionLock { file },
@@ -2219,13 +2203,7 @@ impl SessionStore {
         fs::create_dir_all(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
         let lock_path = self.sessions_dir.join(format!("{id}.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|source| SessionError::io(lock_path.clone(), source))?;
+        let file = open_lock(&lock_path)?;
         match kind {
             LockKind::Shared => file
                 .lock_shared()
@@ -2273,6 +2251,18 @@ impl SessionStore {
             Err(source) => Err(SessionError::io(self.sessions_dir.clone(), source)),
         }
     }
+}
+
+fn open_lock(path: &Path) -> Result<File, SessionError> {
+    file_replace::open(
+        path,
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true),
+    )
+    .map_err(|source| SessionError::io(path.to_path_buf(), source))
 }
 
 fn session_id_from_path(path: &Path) -> Option<SessionId> {
@@ -2376,6 +2366,15 @@ enum DiskRecord {
 }
 
 impl DiskRecord {
+    fn entry(entry: &SessionEntry) -> Self {
+        let mut entry = entry.clone();
+        nesting::limit(&mut entry.data);
+        Self::Entry {
+            version: SESSION_SCHEMA_VERSION,
+            entry,
+        }
+    }
+
     fn version(&self) -> u32 {
         match self {
             Self::Header { version, .. }
@@ -2418,7 +2417,7 @@ impl RecordValidator {
         if line.trim().is_empty() {
             return Ok(RecordLine::Blank);
         }
-        let record: DiskRecord = match serde_json::from_str(line) {
+        let record: DiskRecord = match nesting::from_str(line) {
             Ok(record) => record,
             // A crash during an append can leave a partial final record.
             // Ignore that tail and use the last complete checkpoint.
@@ -3093,6 +3092,119 @@ mod tests {
         file.write_all(b"\xe4\xb8\n").unwrap();
         assert!(store.load(session.id).is_err());
         assert!(store.session_summary(session.id).is_err());
+    }
+
+    /// serde_json hands over values that it cannot read again inside of a record.
+    #[test]
+    fn deeply_nested_data_does_not_make_a_session_unreadable() {
+        /// Undo that a deep part is stored as JSON text.
+        fn restored(value: &Value) -> Value {
+            match value {
+                Value::Array(items) => json!([restored(&items[0])]),
+                Value::String(text) if text != "end" => serde_json::from_str(text).unwrap(),
+                value => value.clone(),
+            }
+        }
+
+        let nested = |levels| (0..levels).fold(json!("end"), |value, _| json!([value]));
+        let call = |input: &Value| json!({"payload": {"tool_calls": [{"input": input}]}});
+        let (deep, shallow) = (nested(127), nested(60));
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+
+        // Earlier versions stored such a value as it was.
+        let old = SessionEntry {
+            id: EntryId::new(),
+            parent_id: None,
+            created_at_ms: 1,
+            kind: "message".to_owned(),
+            data: call(&deep),
+        };
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(store.session_path(session.id))
+            .unwrap();
+        for record in [
+            DiskRecord::Entry {
+                version: SESSION_SCHEMA_VERSION,
+                entry: old.clone(),
+            },
+            DiskRecord::ActiveLeaf {
+                version: SESSION_SCHEMA_VERSION,
+                entry_id: Some(old.id),
+            },
+        ] {
+            serde_json::to_writer(&mut file, &record).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        drop(file);
+
+        // The first append reads the log, the next two do not, and a new name rewrites the file.
+        for input in [&deep, &shallow, &deep] {
+            store.append(session.id, "message", call(input)).unwrap();
+            store.load(session.id).unwrap();
+            store.session_summary(session.id).unwrap();
+        }
+        store.set_display_name(session.id, "renamed").unwrap();
+
+        let loaded = store.load(session.id).unwrap();
+        let inputs = loaded
+            .entries
+            .iter()
+            .map(|entry| &entry.data["payload"]["tool_calls"][0]["input"])
+            .collect::<Vec<_>>();
+        assert_eq!(inputs[2], &shallow);
+        assert_eq!(
+            inputs.into_iter().map(restored).collect::<Vec<_>>(),
+            [deep.clone(), deep.clone(), shallow, deep]
+        );
+    }
+
+    /// Virus scanners and backup tools read a file that changed, and many do not let others write
+    /// to it in the meantime.
+    #[cfg(windows)]
+    #[test]
+    fn a_session_is_saved_while_another_program_reads_the_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let message = store.append(session.id, "message", json!(0)).unwrap();
+        let saved = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !saved.load(Ordering::Relaxed) {
+                    for entry in fs::read_dir(store.sessions_dir())
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                    {
+                        // Opening a file fails while the store writes to it.
+                        if let Ok(mut file) = File::options()
+                            .read(true)
+                            .share_mode(FILE_SHARE_READ)
+                            .open(entry.path())
+                        {
+                            let _ = file.read_to_end(&mut Vec::new());
+                        }
+                    }
+                }
+            });
+            // The two calls append in different ways. A single one can fall between two reads.
+            let result = (1..=25).try_for_each(|count| {
+                store.append(session.id, "message", json!(count))?;
+                store.append_label_change(session.id, message.id, Some("first"))?;
+                Ok::<_, SessionError>(())
+            });
+            saved.store(true, Ordering::Relaxed);
+            result
+        });
+        result.unwrap();
+        assert_eq!(store.load(session.id).unwrap().entries.len(), 51);
     }
 
     #[test]

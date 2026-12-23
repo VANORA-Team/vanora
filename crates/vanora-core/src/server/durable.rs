@@ -174,7 +174,7 @@ impl DurableManager {
         self.kinds.iter().any(|kind| kind.kind == AGENT_TASK_KIND)
     }
 
-    /// Submit one task to the server's root Durable conversation.
+    /// Submit one task. See [`Self::submit_with_request_id`].
     pub fn submit(
         &self,
         kind: &str,
@@ -185,11 +185,17 @@ impl DurableManager {
         self.submit_with_request_id(None, kind, input, background, abandon_on_restart)
     }
 
-    /// Submit or replay one task using a conversation-scoped request ID.
+    /// Submit or replay one task using a request ID, which names one task among
+    /// all kinds and conversations.
     ///
     /// Reusing a request ID with different content is a conflict. The agent
     /// workflow records the whole input as the submission payload, so a
     /// repeated request returns the original task and transcript entry.
+    ///
+    /// Every agent prompt starts a conversation of its own. Tasks run at the
+    /// same time, and in a shared conversation each would send the messages and
+    /// tool results of all others to its model. Other tasks belong to the root
+    /// conversation.
     pub fn submit_with_request_id(
         &self,
         request_id: Option<String>,
@@ -209,15 +215,16 @@ impl DurableManager {
             if background {
                 bail!("Durable agent tasks cannot be background tasks");
             }
-            let prompt = agent_prompt(&input)?;
+            let entry = crate::runtime::durable_agent::user_entry(&agent_prompt(&input)?)?;
+            let conversation = self.harness.store().create_conversation(None, None)?;
             let dispatch = self.harness.submit(
                 SubmissionCreate {
-                    conversation_id: ROOT_CONVERSATION_ID,
+                    conversation_id: conversation.id,
                     kind: SubmissionKind::Input,
                     request_id,
                     payload: Some(input),
                 },
-                Some(crate::runtime::durable_agent::user_entry(&prompt)?),
+                Some(entry),
                 abandon_on_restart,
             )?;
             let task = dispatch
@@ -298,10 +305,7 @@ impl DurableManager {
     ) -> Result<Option<DurableSubmission>> {
         // Agent submissions and direct tasks persist request IDs in separate
         // tables. Look in both so one key cannot be claimed by either kind.
-        let submission = self
-            .harness
-            .store()
-            .submission_by_request(ROOT_CONVERSATION_ID, request_id)?;
+        let submission = self.harness.store().submission_by_request(request_id)?;
         let task = self
             .harness
             .store()

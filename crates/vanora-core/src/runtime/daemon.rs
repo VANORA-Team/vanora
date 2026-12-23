@@ -188,13 +188,8 @@ pub fn lan_identity_path(data_dir: &Path, ip: std::net::IpAddr) -> PathBuf {
 /// Unknown fields, including `localEndpoints` written by newer servers, are
 /// ignored so older clients keep reading the document unchanged.
 pub fn read_daemon_endpoint(path: &Path) -> Result<Option<DaemonEndpoint>> {
-    let contents = match std::fs::read(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read Vanora daemon file {}", path.display()));
-        }
+    let Some(contents) = read_published(path)? else {
+        return Ok(None);
     };
     let endpoint = serde_json::from_slice(&contents)
         .with_context(|| format!("parse Vanora daemon file {}", path.display()))?;
@@ -203,17 +198,31 @@ pub fn read_daemon_endpoint(path: &Path) -> Result<Option<DaemonEndpoint>> {
 
 /// Reads a published discovery document including its typed local endpoints.
 pub fn read_daemon_discovery(path: &Path) -> Result<Option<DaemonDiscovery>> {
-    let contents = match std::fs::read(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read Vanora daemon file {}", path.display()));
-        }
+    let Some(contents) = read_published(path)? else {
+        return Ok(None);
     };
     let discovery = serde_json::from_slice(&contents)
         .with_context(|| format!("parse Vanora daemon file {}", path.display()))?;
     Ok(Some(discovery))
+}
+
+/// Reads the published document, or `None` when nothing has been published.
+///
+/// Windows denies access to a file that is being deleted while somebody still
+/// has it open, as when a Core stops, so this asks again for a moment.
+fn read_published(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut retry = crate::file_replace::Retry::default();
+    loop {
+        match std::fs::read(path) {
+            Ok(contents) => return Ok(Some(contents)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if retry.after(path, &error) => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read Vanora daemon file {}", path.display()));
+            }
+        }
+    }
 }
 
 /// Restricts the daemon directory to its owner and rejects symlinks.

@@ -37,7 +37,7 @@ use crate::runtime::{
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiImageContent,
         PiInputContent, PiTextContent, PiThinkingContent, PiToolCall, ToolCall,
-        ToolCallArgumentsStream, ToolSpec,
+        ToolCallArgumentsStream, ToolSpec, normalize_tool_call_arguments,
     },
 };
 
@@ -3826,10 +3826,10 @@ impl PartialToolCall {
         } else {
             (self.arguments.partial(), None)
         };
-        (
-            Value::Object(merge_tool_arguments(&self.initial_arguments, value)),
-            arguments_error,
-        )
+        let (arguments, initial_error) = normalize_tool_call_arguments(Value::Object(
+            merge_tool_arguments(&self.initial_arguments, value),
+        ));
+        (arguments, arguments_error.or(initial_error))
     }
 
     fn finish(self) -> Result<ToolCall> {

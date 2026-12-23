@@ -1303,6 +1303,40 @@ fn lists_sessions_after_migrating_legacy_relay_pairings() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The migration locks all sessions at once, and every lock is an open file.
+#[cfg(unix)]
+#[test]
+fn migrates_more_sessions_than_the_open_file_limit_allows() -> anyhow::Result<()> {
+    let project = TestProject::new();
+    let profile = project.1.join(".vanora");
+    let sessions = profile.join("sessions");
+    fs::create_dir_all(&sessions)?;
+    for _ in 0..200 {
+        fs::write(sessions.join(format!("{}.jsonl", SessionId::new())), "")?;
+    }
+    let legacy = profile.join("workspace-trust.json");
+    fs::write(&legacy, "{}")?;
+    let migrate = |limit: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", &format!("ulimit {limit} && exec \"$0\" migrate")])
+            .arg(env!("CARGO_BIN_EXE_vanora"))
+            .env_clear()
+            .env("HOME", &project.1)
+            .output()
+    };
+
+    // Without a higher hard limit there is nothing to raise.
+    let refused = migrate("-n 100")?;
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("open files"), "{message}");
+    assert!(legacy.exists());
+
+    successful_stdout(migrate("-S -n 100")?);
+    assert!(!legacy.exists());
+    Ok(())
+}
+
 #[test]
 fn searches_saved_conversations_in_the_tool_directory_without_a_provider() {
     let project = TestProject::new();

@@ -1,12 +1,14 @@
-//! Moves a finished temporary file to its final path.
+//! Moves a finished temporary file to its final path, and opens a file that others may be reading.
 //!
 //! Windows refuses to rename a file that another program has open without sharing deletion, and
-//! often refuses to replace a file that is open at all. Virus scanners, indexers and backup tools
+//! often refuses to replace a file that is open at all. It also refuses to open a file for writing
+//! while another program shares it only for reading. Virus scanners, indexers and backup tools
 //! open each changed file for a moment, so the functions here try again for a short time before
-//! they report the error. Other systems rename open files, and there the first result is final.
+//! they report the error. Other systems do not mind open files, and there the first result is
+//! final.
 
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io,
     path::Path,
 };
@@ -17,6 +19,8 @@ use std::{
 };
 
 use tempfile::{NamedTempFile, PersistError};
+#[cfg(windows)]
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 /// Replace `path` with `file`, like [`NamedTempFile::persist`].
 pub fn persist(mut file: NamedTempFile, path: &Path) -> Result<File, PersistError> {
@@ -51,8 +55,23 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Decides whether to repeat a failed move. The functions above cover the usual case; a caller
-/// that must check something before each attempt repeats the move itself.
+/// Open the file at `path`, like [`OpenOptions::open`].
+pub(crate) fn open(path: &Path, options: &OpenOptions) -> io::Result<File> {
+    let mut retry = Retry::default();
+    loop {
+        let error = match options.open(path) {
+            Ok(file) => return Ok(file),
+            Err(error) => error,
+        };
+        // Unlike a move, an open that is denied needs a permission that waiting does not bring.
+        if error.kind() == io::ErrorKind::PermissionDenied || !retry.after(path, &error) {
+            return Err(error);
+        }
+    }
+}
+
+/// Decides whether to repeat a failed move or open. The functions above cover the usual case; a
+/// caller that must check something before each attempt repeats the move itself.
 #[derive(Default)]
 pub(crate) struct Retry {
     #[cfg(windows)]
@@ -60,14 +79,14 @@ pub(crate) struct Retry {
 }
 
 impl Retry {
-    /// Wait a moment and return true if moving a file to `path` failed with `error` because
-    /// another program has one of the two files open, until the time for that runs out.
+    /// Wait a moment and return true if moving a file to `path` or opening it failed with `error`
+    /// because another program has one of the files open, until the time for that runs out.
     #[cfg(windows)]
     pub(crate) fn after(&mut self, path: &Path, error: &io::Error) -> bool {
         use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
         let locked = match error.raw_os_error().map(|code| code as u32) {
-            // The file to move is open.
+            // The file to move or to open is in use.
             Some(ERROR_SHARING_VIOLATION) => true,
             // The file to replace is open. Windows reports a directory or a read-only file in
             // the same way, and waiting does not change those.
@@ -84,7 +103,15 @@ impl Retry {
         if remaining.is_zero() {
             return false;
         }
-        thread::sleep(remaining.min(Duration::from_millis(20)));
+        let pause = || thread::sleep(remaining.min(Duration::from_millis(20)));
+        // Sessions are saved from async tasks, and the others on this thread must not wait too.
+        if Handle::try_current()
+            .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(pause);
+        } else {
+            pause();
+        }
         true
     }
 

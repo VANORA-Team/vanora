@@ -108,6 +108,79 @@ fn agent_input(prompt: &str) -> Value {
     json!({ "prompt": prompt })
 }
 
+/// Calls one tool and then answers. Records what the transcript of each step contained: the text
+/// of a prompt, and the kind of any other entry.
+#[derive(Default)]
+struct RecordingEngine(Mutex<Vec<String>>);
+
+impl GenerationEngine for RecordingEngine {
+    fn generate<'a>(&'a self, request: GenerationRequest) -> GenerationFuture<'a> {
+        Box::pin(async move {
+            let transcript = request
+                .transcript
+                .iter()
+                .map(|entry| {
+                    let message = entry.model.as_ref().and_then(|model| model.first());
+                    let prompt = message.and_then(|message| message["payload"].as_str());
+                    prompt.unwrap_or(&entry.kind)
+                })
+                .collect::<Vec<_>>();
+            let payload = request.submission.payload.as_ref().expect("task input");
+            let prompt = payload["prompt"].as_str().expect("task prompt");
+            self.0
+                .lock()
+                .expect("record lock")
+                .push(format!("{prompt}: {}", transcript.join(", ")));
+            if request.step > 0 {
+                return Ok(answer_step("done"));
+            }
+            Ok(GenerationStep::ToolCalls {
+                entry: EntryDraft {
+                    kind: "message".to_owned(),
+                    ..EntryDraft::default()
+                },
+                calls: vec![DurableToolCall {
+                    id: "call-1".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({}),
+                    arguments_error: None,
+                }],
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn each_agent_task_has_a_conversation_of_its_own() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let engine = Arc::new(RecordingEngine::default());
+    let manager = DurableManager::open_with_backends(
+        directory.path().join("durable.sqlite"),
+        engine.clone(),
+        Arc::new(NoTools),
+    )
+    .expect("open manager");
+    for prompt in ["first", "second"] {
+        manager
+            .submit(AGENT_TASK_KIND, agent_input(prompt), false, false)
+            .expect("submit");
+    }
+    // The scheduler has room for both tasks, so their steps alternate.
+    manager.run_until_idle().await.expect("run scheduler");
+
+    let mut steps = engine.0.lock().expect("record lock").clone();
+    steps.sort();
+    assert_eq!(
+        steps,
+        [
+            "first: first",
+            "first: first, message, tool_result",
+            "second: second",
+            "second: second, message, tool_result",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn agent_submission_validation_rejects_bad_input() {
     let directory = tempfile::tempdir().expect("temp dir");

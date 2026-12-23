@@ -22,6 +22,7 @@ use crate::runtime::storage::durable::{
     SubmissionStatus, TaskCreate, TaskOutcome, TaskOutcomeError, TaskRecord, TaskRequestConflict,
     TaskState, TaskStatus,
 };
+use crate::runtime::storage::nesting;
 
 const SCHEMA_VERSION: i64 = crate::runtime::storage::durable::DURABLE_SCHEMA_VERSION as i64;
 /// IDs reserved per write of `durable_metadata.next_id`. A restart skips the
@@ -83,6 +84,8 @@ CREATE TABLE IF NOT EXISTS submissions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS submissions_by_request
     ON submissions(conversation_id, request_id) WHERE request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS submissions_by_request_id
+    ON submissions(request_id, id) WHERE request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS submissions_by_conversation ON submissions(conversation_id, id);
 CREATE INDEX IF NOT EXISTS submissions_by_status ON submissions(status, id);
 CREATE TABLE IF NOT EXISTS task_memos (
@@ -719,14 +722,17 @@ impl DurableStore {
         })
     }
 
-    /// Find an admitted request by its conversation-scoped idempotency key.
-    pub fn submission_by_request(
-        &self,
-        conversation_id: ConversationId,
-        request_id: &str,
-    ) -> Result<Option<SubmissionRecord>> {
+    /// Find the first request that was admitted with this ID in any conversation.
+    pub fn submission_by_request(&self, request_id: &str) -> Result<Option<SubmissionRecord>> {
         let db = self.db()?;
-        load_submission_by_request(&db.connection, conversation_id, request_id)
+        let record = db
+            .connection
+            .prepare_cached(
+                "SELECT record FROM submissions WHERE request_id = ?1 ORDER BY id LIMIT 1",
+            )?
+            .query_row([request_id], |row| row.get::<_, String>(0))
+            .optional()?;
+        record.map(|record| decode(&record)).transpose()
     }
 
     /// Read a durable submission by ID.
@@ -1096,20 +1102,23 @@ impl DurableStore {
         Ok(tasks)
     }
 
-    /// A page of pending tasks in creation order, read through the status index.
+    /// A page of pending tasks in creation order, read through the status index:
+    /// either those `owned` by another task or those that stand alone.
     ///
     /// The records omit memos: the scheduler only claims them, and a claim
     /// compares against a record loaded the same way.
     pub(crate) fn pending_tasks(
         &self,
+        owned: bool,
         after: Option<DurableTaskId>,
         limit: usize,
     ) -> Result<Vec<TaskRecord>> {
         let db = self.db()?;
         load_tasks(
             &db.connection,
-            "SELECT record FROM tasks WHERE status = 'pending' AND id > ?1 ORDER BY id LIMIT ?2",
-            params![after.map_or(0, DurableTaskId::get), sql_limit(limit)],
+            "SELECT record FROM tasks WHERE status = 'pending' AND (owner_id IS NOT NULL) = ?1
+             AND id > ?2 ORDER BY id LIMIT ?3",
+            params![owned, after.map_or(0, DurableTaskId::get), sql_limit(limit)],
         )
     }
 
@@ -2616,11 +2625,13 @@ fn abort_tasks(
 }
 
 fn encode(value: &impl Serialize) -> Result<String> {
-    serde_json::to_string(value).context("serialize Durable record")
+    let mut record = serde_json::to_value(value).context("serialize Durable record")?;
+    nesting::limit(&mut record);
+    serde_json::to_string(&record).context("serialize Durable record")
 }
 
 fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
-    serde_json::from_str(value).context("decode Durable record")
+    nesting::from_str(value).context("decode Durable record")
 }
 
 fn now_ms() -> u64 {

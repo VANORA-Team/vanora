@@ -615,7 +615,13 @@ matching wrappers using JSON values):
   (optional `abandonOnRestart: true` aborts with reason `restart` on restart;
   `background: true`, blank `prompt`, or unknown kind returns `400`). Returns
   `task`, `submission`, and `entry`. Transcript entries live in `durable.sqlite`
-  (`/v2/durable/conversations/1/entries`) as `message` and `tool_result` records.
+  (`/v2/durable/conversations/{conversationId}/entries`, with the
+  `conversationId` of the task) as `message` and `tool_result` records.
+  - Every submission starts a conversation of its own, so a task sees only its
+    own prompt, messages, and tool results. Up to eight tasks run at the same
+    time and share the workspace. A task cannot continue an earlier
+    conversation. Its history is not compacted, so it ends with
+    `generation_failed` once it exceeds the model's context window.
   - Reuses the server's provider, model, workspace, permissions, MCP servers,
     and subagent config. The [platform defaults](sandbox.md) apply. Without an
     interactive frontend, any call needing approval or `ask` fails closed. Background

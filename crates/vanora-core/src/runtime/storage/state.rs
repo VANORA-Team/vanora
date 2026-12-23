@@ -4,11 +4,12 @@ use std::{
     fs::{self, OpenOptions},
     io::ErrorKind,
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use super::schema;
@@ -19,6 +20,7 @@ pub(crate) struct StoredRelayIdentity {
 }
 
 const VERSION: i64 = 2;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA: &str = "
 CREATE TABLE workspace_trust (
@@ -155,7 +157,48 @@ pub(super) fn open_private(path: &Path) -> Result<Connection> {
         }
     }
     let connection = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-    connection.busy_timeout(Duration::from_secs(5))?;
-    connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    enable_wal(&connection)?;
+    connection.execute_batch("PRAGMA synchronous=FULL;")?;
     Ok(connection)
+}
+
+/// Several processes can open a new database at once. SQLite does not apply the busy timeout to
+/// the switch of its journal mode, but fails if another connection is just using the file.
+pub(crate) fn enable_wal(connection: &Connection) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match connection.execute_batch("PRAGMA journal_mode=WAL;") {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_database_can_be_opened_by_several_at_once() -> Result<()> {
+    // Most rounds, but not all, make one opener meet another that switches the journal mode.
+    for _ in 0..10 {
+        let directory = tempfile::tempdir()?;
+        let database = path(directory.path());
+        let start = std::sync::Barrier::new(8);
+        thread::scope(|scope| {
+            let openers = [(); 8].map(|()| {
+                scope.spawn(|| {
+                    start.wait();
+                    open(&database).map(drop)
+                })
+            });
+            openers
+                .into_iter()
+                .try_for_each(|opener| opener.join().expect("the opener finishes"))
+        })?;
+    }
+    Ok(())
 }
