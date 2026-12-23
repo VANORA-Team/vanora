@@ -550,10 +550,12 @@ impl ToolCommandExecutor for PluginCommandExecutor {
                 .get("exitCode")
                 .and_then(Value::as_i64)
                 .and_then(|c| i32::try_from(c).ok());
+            let truncated = val.get("truncated").and_then(Value::as_bool);
             Ok(ToolCommandOutput {
                 stdout,
                 stderr,
                 exit_code,
+                truncated: truncated.unwrap_or(false),
             })
         })
     }

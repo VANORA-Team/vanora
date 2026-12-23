@@ -52,16 +52,16 @@ impl CommandJob {
 const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
 /// Upper bound on in-memory stdout/stderr/combined capture for one-shot commands
 /// so a runaway subprocess cannot exhaust host memory while we drain its pipes.
-const MAX_CAPTURED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CAPTURED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Reads a pty reader thread may queue before it waits for its session task.
 /// The bound turns a stalled session into backpressure on the child instead of
 /// unbounded buffering; at 8 KiB per read it still covers the retained output.
 const PTY_READ_QUEUE_CHUNKS: usize = 64;
-const MAX_ACTIVE_SESSIONS: usize = 32;
+pub(super) const MAX_ACTIVE_SESSIONS: usize = 32;
 /// When the session table is full, keep this many of the most recently used
 /// exited sessions and evict older ones, so a model cannot wedge itself by
 /// leaving drained-looking sessions behind.
-const MAX_PROTECTED_EXITED_SESSIONS: usize = 8;
+pub(super) const MAX_PROTECTED_EXITED_SESSIONS: usize = 8;
 const POST_EXIT_OUTPUT_IDLE: Duration = Duration::from_millis(100);
 const PROCESS_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// A terminal's cursor position query. ConPTY sends it before the command
@@ -136,6 +136,21 @@ pub struct ToolCommandOutput {
     pub stderr: Vec<u8>,
     /// None means the process ended without a normal exit code.
     pub exit_code: Option<i32>,
+    /// Whether a stream reached the capture limit, so that its rest is missing.
+    pub truncated: bool,
+}
+
+impl ToolCommandOutput {
+    /// Streams that were captured up to [`MAX_CAPTURED_OUTPUT_BYTES`].
+    pub(super) fn captured(stdout: Vec<u8>, stderr: Vec<u8>, exit_code: Option<i32>) -> Self {
+        let truncated = stdout.len().max(stderr.len()) >= MAX_CAPTURED_OUTPUT_BYTES;
+        Self {
+            stdout,
+            stderr,
+            exit_code,
+            truncated,
+        }
+    }
 }
 
 /// Information returned when a persistent command session is started.
@@ -903,11 +918,11 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
             let output =
                 execute_local_command(self.shell, request, OutputCapture::Separate, strip_env)
                     .await?;
-            Ok(ToolCommandOutput {
-                stdout: output.stdout,
-                stderr: output.stderr,
-                exit_code: exit_code_from_status(output.status),
-            })
+            Ok(ToolCommandOutput::captured(
+                output.stdout,
+                output.stderr,
+                exit_code_from_status(output.status),
+            ))
         })
     }
 
@@ -2169,7 +2184,7 @@ async fn collect_child_output<'a>(
     })
 }
 
-fn append_capped(buffer: &mut Vec<u8>, bytes: &[u8], cap: usize) {
+pub(super) fn append_capped(buffer: &mut Vec<u8>, bytes: &[u8], cap: usize) {
     let remaining = cap.saturating_sub(buffer.len());
     if remaining == 0 {
         return;

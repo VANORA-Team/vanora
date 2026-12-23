@@ -38,10 +38,11 @@ use tokio::sync::{mpsc, oneshot};
 use crate::runtime::{
     CancellationToken,
     tool_command::{
-        CommandConfinement, DesktopLaunch, LocalToolCommandExecutor, ToolCommandCompletion,
+        CommandConfinement, DesktopLaunch, LocalToolCommandExecutor, MAX_ACTIVE_SESSIONS,
+        MAX_CAPTURED_OUTPUT_BYTES, MAX_PROTECTED_EXITED_SESSIONS, ToolCommandCompletion,
         ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback,
         ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
-        ToolCommandSessionStatus,
+        ToolCommandSessionStatus, append_capped,
     },
     tool_fs::ToolPath,
     tool_shell::ToolShell,
@@ -679,11 +680,11 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             })
             .await
             .context("sandbox command task failed")??;
-            Ok(ToolCommandOutput {
-                stdout: output.stdout,
-                stderr: output.stderr,
-                exit_code: output.exit_code,
-            })
+            Ok(ToolCommandOutput::captured(
+                output.stdout,
+                output.stderr,
+                output.exit_code,
+            ))
         })
     }
 
@@ -734,7 +735,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         let pool = Arc::clone(&self.pool);
         let mode = self.current_mode();
         Box::pin(async move {
-            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (sender, mut receiver) = mpsc::channel(MAX_UNREAD_CHUNKS);
             let stop = StopOnDrop::new();
             let worker_stop = stop.flag();
             let worker = tokio::task::spawn_blocking(move || {
@@ -775,11 +776,11 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             return self.local.start_session(request);
         }
         Box::pin(async move {
-            let id = format!(
-                "sbx-{}-{}",
-                std::process::id(),
-                self.next_session_id.fetch_add(1, Ordering::Relaxed)
-            );
+            // Refuse before anything runs. Commands that start at the same
+            // time are counted again below.
+            admit_session(&mut self.sessions.lock().unwrap_or_else(PoisonError::into_inner))?;
+            let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            let id = format!("sbx-{}-{sequence}", std::process::id());
             let config = Arc::clone(&self.config);
             let pool = Arc::clone(&self.pool);
             let shared = Arc::new(SandboxSessionShared::new(id.clone(), self.tracker.clone()));
@@ -831,6 +832,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                 let worker = spawn_session_worker(handle, sandbox, worker_shared, input_rx)
                     .inspect_err(|_| shared.tracker.remove(&shared.id))?;
                 Ok(SandboxSession {
+                    sequence,
                     grant,
                     mode,
                     shared,
@@ -856,7 +858,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                 {
                     bail!("the session's permission settings changed");
                 }
-                prune_sessions(&mut sessions, None);
+                admit_session(&mut sessions)?;
                 sessions.insert(id.clone(), Arc::clone(&session));
             }
             let snapshot = session
@@ -1424,7 +1426,7 @@ struct SlowStartNotice {
 }
 
 impl SlowStartNotice {
-    fn start(sender: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+    fn start(sender: mpsc::Sender<Vec<u8>>) -> Self {
         let ready = Arc::new((StdMutex::new(false), std::sync::Condvar::new()));
         let waiting = Arc::clone(&ready);
         let _ = std::thread::Builder::new()
@@ -1436,7 +1438,7 @@ impl SlowStartNotice {
                     .wait_timeout_while(guard, SLOW_START, |ready| !*ready)
                     .unwrap_or_else(PoisonError::into_inner);
                 if !*guard {
-                    let _ = sender.send(
+                    let _ = sender.blocking_send(
                         b"vanora-sandbox: still preparing the sandbox for this command.\n".to_vec(),
                     );
                 }
@@ -1483,12 +1485,14 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// How many chunks of a streamed command's output may wait for the client.
+/// A command can write without end, and faster than a client reads.
+const MAX_UNREAD_CHUNKS: usize = 64;
+
 enum OneShotCapture {
     Separate,
     Combined,
-    Stream {
-        sender: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    },
+    Stream { sender: mpsc::Sender<Vec<u8>> },
 }
 
 struct OneShotOutput {
@@ -1574,17 +1578,20 @@ impl OneShotSink {
         let excess = self.tail.len().saturating_sub(OUTPUT_TAIL_BYTES);
         self.tail.drain(..excess);
         match capture {
-            OneShotCapture::Separate => match stream {
-                SandboxStream::Stdout => self.stdout.extend_from_slice(&bytes),
-                SandboxStream::Stderr => self.stderr.extend_from_slice(&bytes),
-            },
+            OneShotCapture::Separate => {
+                let captured = match stream {
+                    SandboxStream::Stdout => &mut self.stdout,
+                    SandboxStream::Stderr => &mut self.stderr,
+                };
+                append_capped(captured, &bytes, MAX_CAPTURED_OUTPUT_BYTES);
+            }
             OneShotCapture::Combined => {
                 if let Some(combined) = &mut self.combined {
-                    combined.extend_from_slice(&bytes);
+                    append_capped(combined, &bytes, MAX_CAPTURED_OUTPUT_BYTES);
                 }
             }
             OneShotCapture::Stream { sender } => {
-                if sender.send(bytes).is_err() {
+                if sender.blocking_send(bytes).is_err() {
                     return Ok(false);
                 }
             }
@@ -1670,6 +1677,15 @@ fn run_one_shot(
             let _ = workload.cancel("sandbox command authority revoked");
             failure = Some(error);
             break;
+        }
+        // Leave more output with the command until the client catches up, and
+        // keep checking meanwhile whether the command may still run.
+        if let OneShotCapture::Stream { sender } = &capture
+            && sender.capacity() == 0
+            && !sender.is_closed()
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
         }
         match workload.next_event() {
             Ok(SandboxEvent::Stdout { bytes, .. }) => {
@@ -1879,7 +1895,8 @@ impl SandboxSessionShared {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.append(stream, bytes);
         }
-        self.notify.notify_one();
+        // A reader and the completion watcher can wait at the same time.
+        self.notify.notify_waiters();
     }
 
     fn mark_timed_out(&self) {
@@ -1888,7 +1905,7 @@ impl SandboxSessionShared {
             .unwrap_or_else(PoisonError::into_inner)
             .timed_out = true;
         self.tracker.mark_timed_out(&self.id);
-        self.notify.notify_one();
+        self.notify.notify_waiters();
     }
 
     fn finish(&self, exit_code: Option<i32>, timed_out: bool) {
@@ -1962,6 +1979,8 @@ enum SessionInput {
 /// workload handle, which keep the sandbox host (and with it the engine and
 /// the PTY master) alive until the command ends.
 struct SandboxSession {
+    /// Orders the sessions by their start.
+    sequence: u64,
     grant: Option<Arc<ScopedGrant>>,
     mode: SandboxMode,
     shared: Arc<SandboxSessionShared>,
@@ -2021,6 +2040,30 @@ impl SandboxSession {
 /// was just drained still reports its end once, as the local executor's do.
 fn prune_sessions(sessions: &mut HashMap<String, Arc<SandboxSession>>, keep: Option<&str>) {
     sessions.retain(|id, session| keep == Some(id.as_str()) || session.is_live());
+}
+
+/// Makes room for one more session, within the limits of the local executor.
+/// A command that was reported by its completion notification can leave
+/// output that nobody reads, so the oldest finished sessions go first.
+fn admit_session(sessions: &mut HashMap<String, Arc<SandboxSession>>) -> Result<()> {
+    prune_sessions(sessions, None);
+    if sessions.len() >= MAX_ACTIVE_SESSIONS {
+        let mut finished = sessions
+            .iter()
+            .filter(|(_, session)| session.is_finished())
+            .map(|(id, session)| (session.sequence, id.clone()))
+            .collect::<Vec<_>>();
+        finished.sort_unstable();
+        let evict = finished.len().saturating_sub(MAX_PROTECTED_EXITED_SESSIONS);
+        for (_, id) in finished.into_iter().take(evict) {
+            sessions.remove(&id);
+        }
+    }
+    anyhow::ensure!(
+        sessions.len() < MAX_ACTIVE_SESSIONS,
+        "at most {MAX_ACTIVE_SESSIONS} running command sessions can be retained at once; read or terminate existing sessions before starting another"
+    );
+    Ok(())
 }
 
 struct StartedSandboxSessionGuard {
@@ -2336,6 +2379,11 @@ mod tests {
             catch [UnauthorizedAccessException] {}
             git status --short -- example.txt
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $arguments = git rev-parse --sq-quote HEAD^ ^main 'a|b' --format=%h,%s -- 'two words'
+            if ($arguments -cne " 'HEAD^' '^main' 'a|b' '--format=%h,%s' '--' 'two words'") { exit 4 }
+            if (('input' | git stripspace) -cne 'input') { exit 5 }
+            git rev-parse --verify --quiet HEAD
+            if ($?) { exit 6 }
             [IO.File]::WriteAllText("$env:TEMP\fresh-command.cmd", '@echo batch')
             [IO.File]::WriteAllText("$env:TEMP\fresh-command.ps1", 'throw "wrong launcher"')
             $env:PATH = "$env:TEMP;$env:PATH"
@@ -2421,56 +2469,62 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn downgrade_cancels_more_permissive_sessions_and_keeps_stricter_ones() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
-        let (ro_tx, mut ro_rx) = mpsc::unbounded_channel();
-        let tracker = crate::runtime::tool_command::BackgroundProcessTracker::default();
-        let write_session = Arc::new(SandboxSession {
+    /// A session without a command. The test reports what a command would do.
+    fn session(
+        id: &str,
+        sequence: u64,
+        mode: SandboxMode,
+    ) -> (Arc<SandboxSession>, mpsc::UnboundedReceiver<SessionInput>) {
+        let (input, requests) = mpsc::unbounded_channel();
+        let session = SandboxSession {
+            sequence,
             grant: None,
-            mode: SandboxMode::WorkspaceWrite,
-            shared: Arc::new(SandboxSessionShared::new(
-                "sbx-write".to_owned(),
-                tracker.clone(),
-            )),
-            input: write_tx,
+            mode,
+            shared: Arc::new(SandboxSessionShared::new(id.to_owned(), Default::default())),
+            input,
             worker: StdMutex::new(None),
-        });
-        let ro_session = Arc::new(SandboxSession {
-            grant: None,
-            mode: SandboxMode::ReadOnly,
-            shared: Arc::new(SandboxSessionShared::new(
-                "sbx-ro".to_owned(),
-                tracker.clone(),
-            )),
-            input: ro_tx,
-            worker: StdMutex::new(None),
-        });
-        let executor = SandboxCommandExecutor {
+        };
+        (Arc::new(session), requests)
+    }
+
+    fn executor_with(
+        workspace: &Path,
+        sessions: impl IntoIterator<Item = Arc<SandboxSession>>,
+    ) -> SandboxCommandExecutor {
+        SandboxCommandExecutor {
             config: Arc::new(
                 SandboxAuthority::resolve(SandboxExecutorConfig {
                     managed_checkout: None,
-                    workspace_root: dir.path().to_path_buf(),
+                    workspace_root: workspace.to_path_buf(),
                     settings: SandboxSettings::default(),
                     session_network: None,
-                    settings_file: dir.path().join(SETTINGS_FILE_NAME),
+                    settings_file: workspace.join(SETTINGS_FILE_NAME),
                     workspace_trusted: true,
                     git_safe_directories: Vec::new(),
                 })
                 .unwrap(),
             ),
             mode: Arc::new(StdMutex::new(SandboxMode::WorkspaceWrite)),
-            sessions: Arc::new(StdMutex::new(HashMap::from([
-                ("sbx-write".to_owned(), write_session),
-                ("sbx-ro".to_owned(), ro_session),
-            ]))),
-            tracker,
+            sessions: Arc::new(StdMutex::new(
+                sessions
+                    .into_iter()
+                    .map(|session| (session.shared.id.clone(), session))
+                    .collect(),
+            )),
+            tracker: Default::default(),
             next_session_id: AtomicU64::new(0),
             local: Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default()),
             pool: SandboxPool::new(),
             strip_sensitive_env: AtomicBool::new(false),
-        };
+        }
+    }
+
+    #[test]
+    fn downgrade_cancels_more_permissive_sessions_and_keeps_stricter_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (write_session, mut write_rx) = session("sbx-write", 0, SandboxMode::WorkspaceWrite);
+        let (ro_session, mut ro_rx) = session("sbx-ro", 1, SandboxMode::ReadOnly);
+        let executor = executor_with(dir.path(), [write_session, ro_session]);
 
         executor.cancel_sessions_more_permissive_than(SandboxMode::ReadOnly);
 
@@ -2478,5 +2532,87 @@ mod tests {
         assert!(ro_rx.try_recv().is_err());
         assert!(!executor.session_available("sbx-write"));
         assert!(executor.session_available("sbx-ro"));
+    }
+
+    /// The watcher of a background command waits for the same changes as a
+    /// read. It must not take the only wake-up of a single line of output.
+    #[tokio::test(start_paused = true)]
+    async fn output_ends_a_read_while_the_completion_is_watched() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (session, _requests) = session("sbx-0", 0, SandboxMode::WorkspaceWrite);
+        let shared = Arc::clone(&session.shared);
+        let executor = executor_with(dir.path(), [session]);
+        let queue = crate::runtime::queue::AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        let completion = ToolCommandCompletion {
+            target: queue.background_sender().context("background input")?,
+            failure_note: Default::default(),
+        };
+        assert!(
+            executor
+                .watch_session_completion("sbx-0", completion)
+                .await?
+        );
+        // The watcher starts to wait before the read does.
+        tokio::task::yield_now().await;
+        let read = executor.read_session("sbx-0", Duration::from_secs(30));
+        let print = async {
+            tokio::task::yield_now().await;
+            shared.push(SandboxStream::Stdout, b"ready\n".to_vec());
+        };
+        let (snapshot, ()) =
+            tokio::join!(tokio::time::timeout(Duration::from_secs(1), read), print);
+        let snapshot = snapshot.context("the read waited for its whole time")??;
+        assert_eq!(snapshot.stdout, b"ready\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_table_drops_old_finished_sessions_and_never_running_ones() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let limit = MAX_ACTIVE_SESSIONS as u64;
+        let new_session = |n: u64, finished: bool| {
+            let (session, _) = session(&format!("sbx-{n}"), n, SandboxMode::WorkspaceWrite);
+            session
+                .shared
+                .push(SandboxStream::Stdout, b"unread".to_vec());
+            if finished {
+                session.shared.finish(Some(0), false);
+            }
+            session
+        };
+        let executor = executor_with(dir.path(), (0..limit).map(|n| new_session(n, n % 2 == 0)));
+        let request = ToolCommandSessionStart {
+            command: "exit 0".to_owned(),
+            working_directory: ToolPath::new(dir.path().to_string_lossy().into_owned()),
+            initial_wait: Duration::ZERO,
+            timeout: None,
+            tty: false,
+            sandbox_permissions: crate::runtime::tool_command::SandboxPermissions::UseDefault,
+        };
+        // No command can start without its workspace. Only the table matters.
+        dir.close()?;
+
+        assert!(executor.start_session(request.clone()).await.is_err());
+        let kept = (0..limit)
+            .filter(|n| executor.session_available(&format!("sbx-{n}")))
+            .collect::<Vec<_>>();
+        let first_kept = limit - 2 * MAX_PROTECTED_EXITED_SESSIONS as u64;
+        let expected = (0..limit)
+            .filter(|n| n % 2 == 1 || *n >= first_kept)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, expected);
+
+        for n in limit..2 * limit - kept.len() as u64 {
+            let session = new_session(n, false);
+            let mut sessions = executor.sessions.lock().unwrap();
+            sessions.insert(session.shared.id.clone(), session);
+        }
+        let error = executor.start_session(request).await.unwrap_err();
+        assert!(
+            error.to_string().contains("running command sessions"),
+            "{error:#}"
+        );
+        Ok(())
     }
 }

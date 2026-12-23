@@ -445,7 +445,7 @@ impl PluginActions {
             "stdout": String::from_utf8_lossy(&output.stdout),
             "stderr": String::from_utf8_lossy(&output.stderr),
             "exitCode": output.exit_code,
-            "truncated": false,
+            "truncated": output.truncated,
         }))
     }
 }

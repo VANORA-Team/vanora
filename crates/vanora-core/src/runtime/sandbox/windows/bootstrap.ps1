@@ -32,21 +32,54 @@ if (Get-Command python.exe -CommandType Application -ErrorAction Ignore) {
 
 # On a secondary drive Git for Windows cannot canonicalize the current
 # directory. Only bind the exact worktree which the host has already trusted.
-# A native launcher keeps Git's -- path separator intact in PowerShell 5.
+# Do not use a batch file for this. cmd.exe would change ^, | and % arguments.
 if ($env:GIT_CONFIG_COUNT -eq '1' -and
     $PWD.Path.Replace('\','/') -eq $env:GIT_CONFIG_VALUE_0 -and
     $PWD.Drive.Name -ne [IO.Path]::GetPathRoot($env:SystemRoot).Substring(0,1)) {
-    $gitLauncher = Join-Path $env:TEMP 'vanora-git.cmd'
-    [IO.File]::WriteAllText($gitLauncher, @'
-@echo off
-if /I "%CD:\=/%"=="%GIT_CONFIG_VALUE_0%" goto worktree
-git.exe %*
-exit /b %errorlevel%
-:worktree
-git.exe -C "%TEMP%" "--git-dir=%CD%\.git" "--work-tree=%CD%" %*
-'@
-    )
-    Set-Alias git $gitLauncher
+    function Invoke-VanoraGit {
+        Set-StrictMode -Off
+        # PowerShell gives a program its arguments as they are written. A
+        # function does not see the first -- and gets %h,%s or -L:name:file in
+        # parts. Put them together again from the text of this call.
+        $read = 'NonPublic,Instance,GetField,GetProperty'
+        $call = $MyInvocation.GetType().InvokeMember('ScriptPosition', $read, $null, $MyInvocation, $null).Text
+        $written = @([Management.Automation.Language.Parser]::ParseInput($call, [ref]$null, [ref]$null).Find({
+            $args[0] -is [Management.Automation.Language.CommandAst] }, $true).CommandElements | Select-Object -Skip 1)
+        if (@($written | Where-Object Splatted).Count -gt 1) { throw 'Pass at most one @list to git.' }
+        $splatted = $args.Count
+        foreach ($item in $written) {
+            if (!$item.Splatted -and $item.ParameterName -ne '-') { $splatted -= 1 + [bool]$item.Argument }
+        }
+        $list = @(); $next = 0
+        foreach ($item in $written) {
+            if ($item.ParameterName -eq '-') { $list += '--'; continue }
+            $count = if ($item.Splatted) { $splatted } else { 1 + [bool]$item.Argument }
+            if (!$count) { continue }
+            $value = @($args[$next..($next + $count - 1)]); $next += $count
+            if ($item.Argument) {
+                if ($item.Argument.Elements) { $value[1] = $value[1] -join ',' }
+                if ($item.Extent.Text -notmatch '^\S+:\s') { $value = -join $value }
+            } elseif ($item.Elements -and ($item.Elements.Extent.Text -join ',') -ceq $item.Extent.Text) {
+                $value = @($value[0] | ForEach-Object { "$_" }) -join ','
+            }
+            $list += $value
+        }
+        if (!$written) { $list = $args }
+        $bind = @()
+        if ($PWD.Path.Replace('\','/') -eq $env:GIT_CONFIG_VALUE_0) {
+            $bind = '-C', $env:TEMP, "--git-dir=$PWD\.git", "--work-tree=$PWD"
+        }
+        if ($MyInvocation.ExpectingInput) { $input | git.exe @bind @list } else { git.exe @bind @list }
+        if ($LASTEXITCODE) {
+            # Only this makes $? report the failure to the caller of a function.
+            $target = $ExecutionContext
+            foreach ($name in '_context', 'CurrentCommandProcessor', 'CommandRuntime', 'PipelineProcessor') {
+                $target = $target.GetType().InvokeMember($name, $read, $null, $target, $null)
+            }
+            $null = $target.GetType().InvokeMember('ExecutionFailed', 'NonPublic,Instance,SetProperty', $null, $target, @($true))
+        }
+    }
+    Set-Alias git Invoke-VanoraGit
 }
 
 # pnpm canonicalizes its temporary directory and project even for --version.

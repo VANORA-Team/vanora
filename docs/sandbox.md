@@ -101,6 +101,11 @@ access and hide entries from `ls`, `find` and `grep`. Use `denyWrite` to
 prevent changes. File tools refuse hard links when the applicable rules
 cannot exclude a protected alias.
 
+In WSL, keep projects below your Linux home directory. A Windows drive such as
+`/mnt/c` also finds `.git` under other spellings, such as `.GIT`, which the
+sandbox cannot protect. In `workspace-write` mode commands are refused there
+while `.git` or `.vanora` is missing.
+
 On Linux, newly created matches for `denyWrite` globs can
 remain visible until the command exits. On Windows, MXC protects exact
 paths in existing directories. New nested directories are checked on the
@@ -128,7 +133,10 @@ cargo build --release --locked -p vanora
   apply to the workspace.
 - **Windows** builds include the Microsoft MXC Rust SDK. When running
   `vanora.exe` from a writable workspace, the sandbox protects the executable
-  as read-only and applies the usual workspace policy to other files.
+  as read-only and applies the usual workspace policy to other files. Windows
+  could load a library that a command puts beside the executable. Terminal
+  commands therefore start from a private copy of `vanora.exe` in the
+  temporary directory.
 
 ### Windows installation
 
