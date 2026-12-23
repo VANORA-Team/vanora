@@ -434,18 +434,42 @@ impl RunConfig {
 
     /// Refresh stored, environment, and model-configured authentication for a new worker.
     /// Callers' explicit endpoint and credential overrides take precedence.
+    ///
+    /// A sign-in that has ended and a provider that cannot be reached do not
+    /// keep a conversation from opening: it can be read without them, and
+    /// `/login` needs one. The first request refreshes again and reports why
+    /// that fails.
     pub async fn refresh_provider_auth(&mut self) -> anyhow::Result<()> {
         let model_config = crate::runtime::ModelConfig::load_default_shared()?;
         let provider = model_config
             .provider_kind(self.provider.id())?
             .unwrap_or_else(|| self.provider.clone());
-        let auth = crate::runtime::resolve_provider_auth(
+        let refreshed = crate::runtime::resolve_provider_auth(
             provider.clone(),
             self.api_key_override.clone(),
             self.base_url_override.as_deref(),
             true,
         )
-        .await?;
+        .await;
+        let auth = match refreshed {
+            Ok(auth) => auth,
+            Err(error) => {
+                let stored = crate::runtime::check_provider_auth(
+                    provider.clone(),
+                    self.api_key_override.clone(),
+                    self.base_url_override.as_deref(),
+                    true,
+                )
+                .await;
+                match stored {
+                    Ok(auth) if auth.configured => {
+                        log::warn!("vanora: {error:#}");
+                        auth
+                    }
+                    _ => return Err(error),
+                }
+            }
+        };
         let auth =
             crate::runtime::apply_configured_model_auth(&provider, &self.model, auth).await?;
         self.provider = provider;

@@ -165,7 +165,9 @@ Workspace & capacity HTTP routes (owner or paired device):
   (defaults to startup dir) or create directories.
 - `GET /v2/workspaces/sessions?path=...` / `POST /v2/workspaces/sessions`: list
   (with `listRevision`, see [session list changes](#session-list-changes)) or
-  create sessions in a directory.
+  create sessions in a directory. If a session cannot be opened, the error
+  `session_open_failed` gives the owner the reason in `message`. A provider
+  sign-in that has ended does not prevent it; the first prompt reports that.
 - `GET /v2/sessions/{session_id}/workspace`: return canonical directory and trust.
 - `GET /v2/workspaces/trust?path=...`: read trust.
 - `PUT /v2/workspaces/trust` (`path`, `trusted`): update trust (`409` if

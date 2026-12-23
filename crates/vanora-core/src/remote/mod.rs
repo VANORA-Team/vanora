@@ -255,9 +255,19 @@ impl fmt::Display for ProtocolVersionMismatchError {
 
 impl Error for ProtocolVersionMismatchError {}
 
-fn error_body_code(status: StatusCode, body: &[u8]) -> Option<RemoteServerHttpErrorCode> {
-    const MAX_ERROR_BODY_BYTES: usize = 4096;
+const MAX_ERROR_BODY_BYTES: usize = 4096;
 
+/// The reason in the body of an error. It can come from another computer, so
+/// it keeps no characters that could control the terminal that shows it.
+fn error_body_reason(body: &[u8]) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let reason = body["error"]["message"]
+        .as_str()?
+        .replace(char::is_control, " ");
+    (!reason.trim().is_empty()).then_some(reason)
+}
+
+fn error_body_code(status: StatusCode, body: &[u8]) -> Option<RemoteServerHttpErrorCode> {
     #[derive(Deserialize)]
     struct ErrorBody<'a> {
         code: &'a str,
@@ -1447,6 +1457,31 @@ impl RemotePeer {
             );
         }
         Ok(response)
+    }
+
+    /// [`Self::check_response`], whose error also has the reason that the
+    /// server gives in the body.
+    async fn check_response_with_reason(
+        mut response: reqwest::Response,
+    ) -> Result<reqwest::Response> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let mut body = Vec::new();
+        while body.len() <= MAX_ERROR_BODY_BYTES
+            && let Ok(Some(chunk)) = response.chunk().await
+        {
+            body.extend_from_slice(&chunk);
+        }
+        let error = anyhow::Error::new(RemoteServerHttpError::from_response(
+            response.status(),
+            response.headers(),
+            Some(&body),
+        ));
+        Err(match error_body_reason(&body) {
+            Some(reason) => error.context(reason),
+            None => error,
+        })
     }
 
     async fn get_json<T>(&self, request: reqwest::RequestBuilder) -> Result<T>

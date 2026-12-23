@@ -587,6 +587,87 @@ async fn whole_core_options_configure_a_conversation_in_the_running_core() -> an
     Ok(())
 }
 
+// A Core renews the sign-in of a conversation that it opens. The terminal needs a conversation to
+// offer `/login`, so a sign-in that has ended must not keep it from opening one.
+#[tokio::test]
+async fn a_conversation_opens_although_its_sign_in_has_ended() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use axum::{Router, http::StatusCode, routing::post};
+    use vanora_core::protocol::{RpcCommand, RpcInputRecord};
+
+    let project = TestProject::new();
+    let core = Core(&project);
+    let user = project.1.join(".vanora");
+    fs::create_dir_all(&user)?;
+    fs::write(
+        user.join("auth.json"),
+        json!({"anthropic": {
+            "type": "oauth", "access": "ended-access", "refresh": "ended-refresh", "expires": 1
+        }})
+        .to_string(),
+    )?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let token_url = format!("http://{}/token", listener.local_addr()?);
+    let refusal = || async { (StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#) };
+    let app = Router::new().route("/token", post(refusal));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let status = core
+        .command()
+        .env("ANTHROPIC_OAUTH_TOKEN_URL", &token_url)
+        .args([
+            "remote-control",
+            "start",
+            "--listen",
+            "127.0.0.1:0",
+            "--tool-dir",
+        ])
+        .arg(&project.0)
+        .stdout(Stdio::null())
+        .status()?;
+    assert!(status.success(), "the Core did not start");
+    let endpoint =
+        vanora_core::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+            .context("the Core published no endpoint")?;
+    let owner = vanora_core::remote::RemotePeer::new(&endpoint.url, endpoint.token)?;
+    let folder = project.0.to_string_lossy();
+
+    let session = owner.create_workspace_session(&folder).await?;
+    let (mut writer, mut reader) = owner.connect_session(&session).await?.into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Prompt {
+            id: Some("prompt".to_owned()),
+            message: "hello".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+            intent: None,
+        }))
+        .await?;
+    // The request that needs the sign-in says what is wrong with it.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let record = reader
+                .receive_record()
+                .await?
+                .context("the session ended")?;
+            if serde_json::to_string(&record)?.contains("invalid_grant") {
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await
+    .context("the prompt did not fail with the reason")??;
+
+    // What really keeps a conversation from opening is named as well.
+    let launch = ["--provider", "nobody"].map(str::to_owned);
+    let error = owner
+        .create_workspace_session_with_launch(&folder, &launch)
+        .await
+        .expect_err("there is no such provider");
+    assert!(format!("{error:#}").contains("nobody"), "{error:#}");
+    server.abort();
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires a private network interface"]
 async fn lan_remote_disable_keeps_core_and_pairings_for_reenable() -> anyhow::Result<()> {

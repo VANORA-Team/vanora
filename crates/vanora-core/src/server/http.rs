@@ -1350,6 +1350,9 @@ pub(crate) enum SessionHttpError {
     ProjectPluginTrustChanged,
     NoVerifiedPluginSignatures,
     RequestIdConflict,
+    /// A conversation could not be opened. The reason is missing if the client
+    /// may not see it.
+    OpenFailed(Option<String>),
     Status(StatusCode),
     Access(SessionAccessError),
 }
@@ -1391,6 +1394,14 @@ impl IntoResponse for SessionHttpError {
                 StatusCode::CONFLICT,
                 "request_id_conflict",
                 "requestId was already used for a different workspace session operation",
+                false,
+            ),
+            Self::OpenFailed(reason) => session_http_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "session_open_failed",
+                reason.as_deref().unwrap_or(
+                    "The conversation could not be opened. The log of this Core says why",
+                ),
                 false,
             ),
             Self::Status(status) => status.into_response(),

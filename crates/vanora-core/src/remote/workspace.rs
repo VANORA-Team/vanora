@@ -2,12 +2,16 @@
 
 use crate::protocol::{
     SessionListItem,
-    workspace::{HostWorkspace, WorkspacePathRequest, WorkspaceTrustStatus, WorkspaceTrustUpdate},
+    workspace::{
+        HostWorkspace, WorkspacePathRequest, WorkspaceSessionRequest, WorkspaceTrustStatus,
+        WorkspaceTrustUpdate,
+    },
 };
 use anyhow::{Context, Result};
 
 use crate::remote::{
-    CreatedSessionResponse, RemotePeer, SessionListResponse, check_protocol_version,
+    CreatedSessionResponse, MAX_JSON_RESPONSE_BYTES, RemotePeer, SessionListResponse,
+    check_protocol_version, read_json_with_limit,
 };
 
 impl RemotePeer {
@@ -90,34 +94,35 @@ impl RemotePeer {
         path: &str,
         launch: &[String],
     ) -> Result<String> {
-        let url = self.endpoint(&["v2", "workspaces", "sessions"])?;
-        let response: CreatedSessionResponse = self
-            .get_json(self.http.post(url).json(
-                &crate::protocol::workspace::WorkspaceSessionRequest {
-                    path: path.to_owned(),
-                    launch: launch.to_vec(),
-                    resume: None,
-                },
-            ))
-            .await
-            .context("create remote workspace session")?;
-        response.into_session_id()
+        self.open_workspace_session(&WorkspaceSessionRequest {
+            path: path.to_owned(),
+            launch: launch.to_vec(),
+            resume: None,
+        })
+        .await
+        .context("create remote workspace session")
     }
 
     /// Open the saved conversation `session_id` in `path` rather than the
     /// folder it recorded. One a client already has open keeps its folder.
     pub async fn reopen_session_in(&self, session_id: &str, path: &str) -> Result<String> {
+        self.open_workspace_session(&WorkspaceSessionRequest {
+            path: path.to_owned(),
+            launch: Vec::new(),
+            resume: Some(session_id.to_owned()),
+        })
+        .await
+        .context("reopen the conversation in another folder")
+    }
+
+    async fn open_workspace_session(&self, request: &WorkspaceSessionRequest) -> Result<String> {
         let url = self.endpoint(&["v2", "workspaces", "sessions"])?;
         let response: CreatedSessionResponse = self
-            .get_json(self.http.post(url).json(
-                &crate::protocol::workspace::WorkspaceSessionRequest {
-                    path: path.to_owned(),
-                    launch: Vec::new(),
-                    resume: Some(session_id.to_owned()),
-                },
-            ))
-            .await
-            .context("reopen the conversation in another folder")?;
+            .request_with(self.http.post(url).json(request), async |response| {
+                let response = Self::check_response_with_reason(response).await?;
+                read_json_with_limit(response, MAX_JSON_RESPONSE_BYTES).await
+            })
+            .await?;
         response.into_session_id()
     }
 }

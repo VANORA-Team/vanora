@@ -269,10 +269,7 @@ async fn open_workspace_session(
             SessionAccessError::InUse(_) => {
                 SessionHttpError::Access(SessionAccessError::InUse(session_id))
             }
-            SessionAccessError::Failed(error) => {
-                eprintln!("vanora: remote workspace operation: {error:#}");
-                StatusCode::INTERNAL_SERVER_ERROR.into()
-            }
+            SessionAccessError::Failed(error) => open_failed(&principal, &error),
         })?;
         let resumed_id = session.session_id();
         if let Some(request_id) = request_id {
@@ -351,10 +348,17 @@ async fn open_workspace_session(
             {
                 return Ok(session_id);
             }
-            eprintln!("vanora: remote workspace operation: {error:#}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR.into())
+            Err(open_failed(&principal, &error))
         }
     }
+}
+
+/// The reason can name files of this computer, so only its owner sees it.
+fn open_failed(principal: &AuthenticatedPrincipal, error: &anyhow::Error) -> SessionHttpError {
+    eprintln!("vanora: remote workspace operation: {error:#}");
+    SessionHttpError::OpenFailed(
+        matches!(principal, AuthenticatedPrincipal::Owner).then(|| format!("{error:#}")),
+    )
 }
 
 #[derive(Serialize)]
