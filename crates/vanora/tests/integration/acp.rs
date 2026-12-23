@@ -589,6 +589,90 @@ async fn an_answer_given_after_its_turn_resumes_the_conversation() {
     client.close_process().await;
 }
 
+/// A call that waits for an answer fails when the editor declines the form or
+/// cannot show one, and the turn goes on.
+#[tokio::test]
+async fn a_question_the_editor_does_not_answer_fails_its_call() {
+    for forms in [true, false] {
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let models = test_models(project.path(), &listener);
+        // The model calls `ask` directly instead of loading it first.
+        std::fs::create_dir(home.path().join(".vanora")).unwrap();
+        std::fs::write(
+            home.path().join(".vanora/settings.json"),
+            r#"{"toolExposure":"full"}"#,
+        )
+        .unwrap();
+        let mut client = Client::start(home.path(), &models);
+        client
+            .init(if forms {
+                json!({"elicitation": {"form": {}}})
+            } else {
+                json!({})
+            })
+            .await;
+        client
+            .request(
+                "new",
+                "session/new",
+                json!({"cwd":project.path(),"mcpServers":[]}),
+            )
+            .await;
+        let session = client.result("new").await["sessionId"].clone();
+        client
+            .request(
+                "ask",
+                "session/prompt",
+                json!({"sessionId":session,"prompt":[{"type":"text","text":"Ask me for a color"}]}),
+            )
+            .await;
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        request_body(&mut socket).await;
+        reply(
+            &mut socket,
+            vec![tool_delta(
+                "ask-color",
+                "ask",
+                json!({"questions":[{"question":"Which color?"}],"blocking":true}),
+            )],
+            "tool_calls",
+        )
+        .await;
+        if forms {
+            let question = loop {
+                let frame = client.next().await;
+                if frame["method"] == "elicitation/create" {
+                    break frame;
+                }
+                assert_eq!(frame["method"], "session/update", "{frame}");
+            };
+            client
+                .send(json!({"jsonrpc":"2.0","id":question["id"],"result":{"action":"decline"}}))
+                .await;
+        }
+
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+            .await
+            .expect("the unanswered question kept its turn waiting")
+            .unwrap();
+        let next = request_body(&mut socket).await;
+        assert!(next["messages"].to_string().contains("dismissed"), "{next}");
+        reply(
+            &mut socket,
+            vec![json!({"role":"assistant","content":"I will pick one."})],
+            "stop",
+        )
+        .await;
+        assert_eq!(client.result("ask").await["stopReason"], "end_turn");
+        client.close_process().await;
+    }
+}
+
 // Approval options are opaque to an ACP client. Exercise separate handshakes
 // against a trusted workspace so ordinary permission support cannot opt it in.
 #[cfg(target_os = "linux")]

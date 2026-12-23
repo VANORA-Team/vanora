@@ -12,9 +12,11 @@ use crate::protocol::browser_use::{
 use bidi::Bidi;
 use driver::{Driver, Started};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::browser_use::{
-    NavigationPolicy, is_controllable_url, validate_landing_url, validate_navigation_url,
+    NAVIGATION_TIMEOUT, NavigationPolicy, finish_open, is_controllable_url, must_leave_page,
+    navigation_failure, validate_landing_url, validate_navigation_url,
 };
 
 const PAGE_SNAPSHOT: &str = include_str!("firefox/snapshot.js");
@@ -227,8 +229,8 @@ impl Firefox {
             .map_err(after_dispatch)?
             .to_owned();
         self.bidi.watch(&context);
-        let nav = self.navigate(&context, url).await;
-        finalize_open_navigation(nav, || async {
+        let navigation = self.navigate(&context, url).await;
+        finish_open(navigation, || async {
             self.observations.remove(&context);
             self.bidi
                 .command("browsingContext.close", json!({"context": context}))
@@ -241,55 +243,66 @@ impl Firefox {
     async fn navigate(&mut self, context: &str, url: &str) -> Result<Reply, Failure> {
         validate_navigation_url(url, self.policy).await?;
         self.observations.remove(context);
-        let result = self
+        self.bidi.deadline = Some(Instant::now() + NAVIGATION_TIMEOUT);
+        let loaded = self.load(context, url).await;
+        self.bidi.deadline = None;
+        match loaded {
+            Ok(tab) => Ok(Reply::Tab {
+                tab,
+                delivery: Delivery::Delivered,
+            }),
+            Err(error) if must_leave_page(&error) => {
+                self.leave_page(context).await.map_err(after_dispatch)?;
+                Err(error)
+            }
+            Err(error) => Err(navigation_failure(error, self.bidi.is_connected())),
+        }
+    }
+
+    async fn load(&mut self, context: &str, url: &str) -> Result<Tab, Failure> {
+        let result = match self
             .bidi
             .command(
                 "browsingContext.navigate",
                 json!({"context": context, "url": url, "wait": "interactive"}),
             )
             .await
-            .map_err(|error| operation_failed(error, ErrorCode::NavigationFailed))?;
-        // Navigation may redirect. Validate both the BiDi-confirmed URL and the live document URL.
-        let Some(confirmed_url) = result["url"].as_str() else {
-            return Err(Failure::unknown(
-                ErrorCode::ProtocolError,
-                "Firefox did not confirm the URL of the navigation",
-            ));
-        };
-        if let Err(error) = validate_landing_url(confirmed_url, self.policy).await {
-            if let Err(scrub_error) = self
-                .bidi
-                .command(
-                    "browsingContext.navigate",
-                    json!({"context": context, "url": "about:blank", "wait": "interactive"}),
-                )
-                .await
-            {
-                return Err(after_dispatch(scrub_error));
-            }
-            return Err(finalize_post_navigation_error(error));
-        }
-        let tab = match self.tab(context).await {
-            Ok(tab) => tab,
-            Err(error) if error.code == ErrorCode::PermissionDenied => {
-                if let Err(scrub_error) = self
-                    .bidi
-                    .command(
-                        "browsingContext.navigate",
-                        json!({"context": context, "url": "about:blank", "wait": "interactive"}),
-                    )
-                    .await
+        {
+            Ok(result) => result,
+            // Without an answer the page may still be loading.
+            Err(error) if error.delivery == Delivery::Unknown => return Err(error),
+            Err(error) => {
+                // Do not leave a page of Firefox itself behind. It is out of scope for requests.
+                let contexts = self.contexts(Some(context)).await?;
+                if contexts
+                    .first()
+                    .is_some_and(|(_, url)| !is_controllable_url(url, self.policy))
                 {
-                    return Err(after_dispatch(scrub_error));
+                    self.leave_page(context).await?;
                 }
-                return Err(error);
+                return Err(Failure {
+                    code: ErrorCode::NavigationFailed,
+                    message: error.message,
+                    delivery: Delivery::Delivered,
+                });
             }
-            Err(error) => return Err(operation_failed(error, ErrorCode::NavigationFailed)),
         };
-        Ok(Reply::Tab {
-            tab,
-            delivery: Delivery::Delivered,
-        })
+        // Navigation may redirect. Validate both the BiDi-confirmed URL and the live document URL.
+        let confirmed_url = result["url"].as_str().ok_or_else(outside_scope)?;
+        validate_landing_url(confirmed_url, self.policy).await?;
+        self.tab(context).await
+    }
+
+    /// Replace a page that must not or cannot stay with an empty one.
+    async fn leave_page(&mut self, context: &str) -> Result<(), Failure> {
+        self.bidi.deadline = None;
+        self.bidi
+            .command(
+                "browsingContext.navigate",
+                json!({"context": context, "url": "about:blank", "wait": "interactive"}),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn tab(&mut self, context: &str) -> Result<Tab, Failure> {
@@ -569,7 +582,8 @@ impl Firefox {
             )
             .await;
         if let Err(error) = result {
-            if self.bidi.is_connected() {
+            // Without an answer the browser stops, and that releases the input.
+            if error.delivery == Delivery::NotSent {
                 let _ = self
                     .bidi
                     .command("input.releaseActions", json!({"context": context}))
@@ -747,33 +761,6 @@ fn target_changed() -> Failure {
 
 fn after_dispatch(error: Failure) -> Failure {
     Failure::unknown(error.code, error.message)
-}
-
-fn finalize_post_navigation_error(error: Failure) -> Failure {
-    if error.code == ErrorCode::PermissionDenied {
-        error
-    } else {
-        after_dispatch(error)
-    }
-}
-
-async fn finalize_open_navigation<CloseFut>(
-    nav: Result<Reply, Failure>,
-    close: impl FnOnce() -> CloseFut,
-) -> Result<Reply, Failure>
-where
-    CloseFut: std::future::Future<Output = Result<(), Failure>>,
-{
-    match nav {
-        Ok(reply) => Ok(reply),
-        Err(error) if error.code == ErrorCode::PermissionDenied => {
-            if let Err(close_error) = close().await {
-                return Err(after_dispatch(close_error));
-            }
-            Err(error)
-        }
-        Err(error) => Err(after_dispatch(error)),
-    }
 }
 
 fn operation_failed(error: Failure, default: ErrorCode) -> Failure {

@@ -5,9 +5,9 @@ use std::{
     time::Duration,
 };
 
-use crate::browser_use::Browser;
+use crate::browser_use::{Browser, ends_browser};
 use crate::protocol::browser_use::{
-    Delivery, Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, TOOL_NAME, is_tool_name,
+    Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, TOOL_NAME, is_tool_name,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -245,16 +245,7 @@ impl BrowserControl {
                 result.unwrap_or_else(|_| Err(interrupted(ErrorCode::TimedOut, mutating)))
             }
         };
-        if result.as_ref().is_err_and(|error| {
-            error.delivery == Delivery::Unknown
-                || matches!(
-                    error.code,
-                    ErrorCode::Cancelled
-                        | ErrorCode::TimedOut
-                        | ErrorCode::Disconnected
-                        | ErrorCode::ProtocolError
-                )
-        }) {
+        if result.as_ref().is_err_and(ends_browser) {
             self.cancel_permit(None);
             let _ = stop_active(&mut active).await;
         }

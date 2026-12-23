@@ -603,14 +603,14 @@ impl X11Backend {
             }
             Input::Type { text } => {
                 self.check_focus(window).map_err(unsafe_target)?;
-                let keys = Keymap::read(&self.connection)
-                    .and_then(|map| map.text(text))
-                    .map_err(keyboard_error)?;
+                let keymap = Keymap::read(&self.connection).map_err(keyboard_error)?;
+                let keys = keymap.text(text).map_err(keyboard_error)?;
                 self.check_pressed(keys.iter().flat_map(Key::codes))
                     .map_err(unsafe_target)?;
                 for key in keys {
                     check_cancelled(cancelled)?;
                     self.check_focus(window)?;
+                    keymap.check_unchanged(&self.connection)?;
                     self.press_key(&key, 0, cancelled)?;
                 }
                 Ok(())

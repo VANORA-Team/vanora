@@ -1485,6 +1485,36 @@ fn write_json_line(output: &mut impl Write, value: &impl serde::Serialize) -> Re
     Ok(())
 }
 
+/// Forward blocking stdin reads from a detached OS thread. A read by
+/// `tokio::io::stdin` keeps the runtime from shutting down, and with it the
+/// process, until the client writes another line or closes the pipe.
+fn spawn_stdin_reader() -> tokio::io::DuplexStream {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    let handle = tokio::runtime::Handle::current();
+    thread::Builder::new()
+        .name("vanora-stdin".into())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut locked = stdin.lock();
+            let mut buffer = [0_u8; 8 * 1024];
+            loop {
+                match locked.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        if handle.block_on(writer.write_all(&buffer[..count])).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = handle.block_on(writer.shutdown());
+        })
+        .expect("spawn stdin reader thread");
+    reader
+}
+
 fn unix_timestamp_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1948,7 +1978,7 @@ enum TerminalInteraction {
 /// Ask the terminal each request from `receiver` and send its answer, with
 /// the request's ID, to `answers`.
 fn spawn_interaction_worker(
-    mut receiver: tokio::sync::mpsc::UnboundedReceiver<TerminalInteraction>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<TerminalInteraction>,
     answers: tokio::sync::mpsc::UnboundedSender<(u64, InteractionResponse)>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
@@ -1964,7 +1994,7 @@ fn spawn_interaction_worker(
         };
         // Read stdin on its own thread so a prompt can be withdrawn while the
         // terminal waits for an answer.
-        let (line_sender, mut line_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (line_sender, lines) = tokio::sync::mpsc::unbounded_channel();
         thread::spawn(move || {
             let stdin = io::stdin();
             for line in stdin.lock().lines() {
@@ -1975,60 +2005,86 @@ fn spawn_interaction_worker(
             }
         });
 
-        runtime.block_on(async move {
-            let mut queued = std::collections::VecDeque::new();
-            'requests: loop {
-                // Drop lines typed for a prompt that was already answered or
-                // withdrawn; they are not answers to the next prompt.
-                while line_receiver.try_recv().is_ok() {}
-                let (request_id, kind) = match queued.pop_front() {
-                    Some(request) => request,
-                    None => match receiver.recv().await {
-                        Some(TerminalInteraction::Request(request)) => (request.id, request.kind),
-                        Some(TerminalInteraction::Withdrawn(_)) => continue,
-                        None => break,
-                    },
-                };
-                // A form asks its questions one line at a time.
-                let mut lines = Vec::new();
-                for step in 0..interaction_prompt_steps(&kind) {
-                    if !print_interaction_prompt(&kind, step) {
-                        break 'requests;
-                    }
-                    let input = loop {
-                        tokio::select! {
-                            event = receiver.recv() => match event {
-                                Some(TerminalInteraction::Request(request)) => {
-                                    queued.push_back((request.id, request.kind));
-                                }
-                                Some(TerminalInteraction::Withdrawn(id)) if id == request_id => {
-                                    eprintln!("\n[prompt withdrawn]");
-                                    break None;
-                                }
-                                Some(TerminalInteraction::Withdrawn(id)) => {
-                                    queued.retain(|(pending, _)| *pending != id);
-                                }
-                                None => break None,
-                            },
-                            line = line_receiver.recv() => match line {
-                                Some(line) => break Some(line),
-                                None => break None,
-                            },
-                        }
-                    };
-                    let Some(input) = input else {
-                        continue 'requests;
-                    };
-                    lines.push(input);
-                }
-                let response = build_interaction_response(&kind, &lines);
-                if answers.send((request_id, response)).is_err() {
-                    eprintln!("vanora: could not deliver interaction response: the run ended");
-                    break;
-                }
-            }
-        });
+        runtime.block_on(answer_interactions(receiver, lines, answers));
     })
+}
+
+/// Put each request from `receiver` to the user and send what the next of
+/// `lines` answer. Once the input has ended nobody can decide any more, so
+/// the current request and every later one is refused.
+async fn answer_interactions(
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<TerminalInteraction>,
+    mut lines: tokio::sync::mpsc::UnboundedReceiver<String>,
+    answers: tokio::sync::mpsc::UnboundedSender<(u64, InteractionResponse)>,
+) {
+    let mut queued = std::collections::VecDeque::new();
+    'requests: loop {
+        let (request_id, kind) = match queued.pop_front() {
+            Some(request) => request,
+            None => match receiver.recv().await {
+                Some(TerminalInteraction::Request(request)) => (request.id, request.kind),
+                Some(TerminalInteraction::Withdrawn(_)) => continue,
+                None => break,
+            },
+        };
+        // Drop lines typed before this prompt is shown; they do not answer it.
+        while lines.try_recv().is_ok() {}
+        // A form asks its questions one line at a time.
+        let steps = interaction_prompt_steps(&kind);
+        let mut replies = Vec::with_capacity(steps);
+        while replies.len() < steps && print_interaction_prompt(&kind, replies.len()) {
+            let input = loop {
+                tokio::select! {
+                    event = receiver.recv() => match event {
+                        Some(TerminalInteraction::Request(request)) => {
+                            queued.push_back((request.id, request.kind));
+                        }
+                        Some(TerminalInteraction::Withdrawn(id)) if id == request_id => {
+                            eprintln!("\n[prompt withdrawn]");
+                            continue 'requests;
+                        }
+                        Some(TerminalInteraction::Withdrawn(id)) => {
+                            queued.retain(|(pending, _)| *pending != id);
+                        }
+                        None => break 'requests,
+                    },
+                    line = lines.recv() => break line,
+                }
+            };
+            let Some(input) = input else {
+                eprintln!("\n[input ended, request refused]");
+                break;
+            };
+            replies.push(input);
+        }
+        let response = if replies.len() == steps {
+            build_interaction_response(&kind, &replies)
+        } else {
+            refused_interaction(&kind)
+        };
+        if answers.send((request_id, response)).is_err() {
+            eprintln!("vanora: could not deliver interaction response: the run ended");
+            break;
+        }
+    }
+}
+
+/// The reply to a request that nobody can decide: an approval is denied, and
+/// a question is dismissed, which fails the call that waits for it.
+fn refused_interaction(kind: &InteractionKind) -> InteractionResponse {
+    match kind {
+        InteractionKind::Question { .. } => InteractionResponse::Answers(Vec::new()),
+        InteractionKind::Permission { .. } => {
+            InteractionResponse::Permission(PermissionDecision::Deny)
+        }
+        InteractionKind::PlanApproval { .. } => InteractionResponse::Plan(PlanDecision::Deny),
+        InteractionKind::HostCoordination { .. } => InteractionResponse::HostCoordination(
+            crate::protocol::host_task::HostCoordinationResponse {
+                value: None,
+                error: Some("Host coordination requires the terminal interface.".to_owned()),
+            },
+        ),
+    }
 }
 
 /// How many lines answer `kind`: one per question of a form, one otherwise.
@@ -2176,12 +2232,7 @@ fn build_interaction_response(kind: &InteractionKind, lines: &[String]) -> Inter
             };
             InteractionResponse::Plan(decision)
         }
-        InteractionKind::HostCoordination { .. } => InteractionResponse::HostCoordination(
-            crate::protocol::host_task::HostCoordinationResponse {
-                value: None,
-                error: Some("Host coordination requires the terminal interface.".to_owned()),
-            },
-        ),
+        InteractionKind::HostCoordination { .. } => refused_interaction(kind),
     }
 }
 
@@ -2724,6 +2775,49 @@ mod tests {
                 AskAnswer::text("ship it"),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn the_end_of_input_refuses_the_current_and_every_later_request() {
+        let (requests, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (input, lines) = tokio::sync::mpsc::unbounded_channel();
+        let (answers, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let answering = tokio::spawn(answer_interactions(receiver, lines, answers));
+        drop(input);
+        let permission = InteractionKind::Permission {
+            reason: None,
+            prefix_rule: None,
+            tool_name: "bash".to_owned(),
+            input: serde_json::json!({"command": "ls"}),
+            requested_by: None,
+            owner_only: false,
+            once_only: false,
+        };
+        let question = InteractionKind::ask(vec![crate::runtime::AskQuestion::free_text("Why?")]);
+        for (id, kind) in [(1, permission), (2, question)] {
+            requests
+                .send(TerminalInteraction::Request(Box::new(
+                    crate::protocol::InteractionRequestMessage {
+                        message_type: crate::protocol::InteractionRequestType::Request,
+                        id,
+                        kind,
+                        deferred: false,
+                        submission_ref: None,
+                        tool_call_id: None,
+                    },
+                )))
+                .expect("the requests are still read");
+        }
+        assert_eq!(
+            replies.recv().await,
+            Some((1, InteractionResponse::Permission(PermissionDecision::Deny)))
+        );
+        assert_eq!(
+            replies.recv().await,
+            Some((2, InteractionResponse::Answers(Vec::new())))
+        );
+        drop(requests);
+        answering.await.expect("the loop ends with the run");
     }
 
     #[cfg(feature = "tui")]

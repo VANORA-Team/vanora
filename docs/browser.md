@@ -26,6 +26,12 @@ before retrying; Vanora never replays unacknowledged writes. Cancelling a
 command while awaiting a reply retires the connection before sending another
 command.
 
+A page that cannot be loaded, starts a download, or takes longer than 20 seconds
+returns `navigation_failed`, and the browser stays open with its other tabs.
+With delivery `unknown` the page may still be loading, so look at the tab again
+later. The browser only stops when its connection is lost or when input was not
+acknowledged.
+
 Screenshots are passed directly to image-capable models. Snapshots and pixel
 buffers are transient observations; persisted tool results keep only operation
 metadata.

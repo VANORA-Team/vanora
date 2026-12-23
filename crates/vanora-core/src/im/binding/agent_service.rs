@@ -81,7 +81,7 @@ impl BindingActor {
             .agent
             .clone()
             .context("missing agent service")?;
-        let session_id = self.ensure_session().await?;
+        let mut session_id = self.ensure_session().await?;
         let mut request = InboundRequest::new_for_member(
             session_id.clone(),
             RpcCommand::Prompt {
@@ -129,7 +129,13 @@ impl BindingActor {
                 if decision.action == AgentAction::Prompt {
                     *body = text;
                 }
-                self.stage_and_send(event_id, request).await?;
+                let prompted = self.submit_prompt(event_id, request).await?;
+                if prompted != session_id {
+                    session_id = prompted;
+                    if event.owner {
+                        service.authorize_outlet(self, &session_id);
+                    }
+                }
             }
             AgentAction::Ignore | AgentAction::Reply => {
                 if decision.action == AgentAction::Reply {

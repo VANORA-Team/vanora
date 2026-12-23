@@ -56,8 +56,12 @@ impl Session {
                 .filter(|value| !value.is_empty())
         };
         let instance = lookup(platform.instance_env).unwrap_or_else(|| id.to_owned());
+        // A connection kept from before a network change can swallow a post, and
+        // then nobody knows whether it arrived. A new one fails to connect
+        // instead, so the post can be sent again.
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(25))
             .user_agent(concat!("Vanora/", env!("CARGO_PKG_VERSION")))
@@ -165,7 +169,36 @@ impl Session {
         }
     }
 
-    pub fn send(&mut self, record: BridgeRecord) -> Result<()> {
+    /// The next post that finished, once the account receives nothing any more.
+    pub async fn next_reply(&mut self) -> Option<ActionReply> {
+        loop {
+            if let Ok(Ok(reply)) = self.tasks.join_next().await? {
+                return Some(reply);
+            }
+        }
+    }
+
+    pub fn send(&mut self, record: BridgeRecord) {
+        let id = record.action_id().unwrap_or_default().to_owned();
+        if let Err(error) = self.post(record) {
+            // The account itself is fine, so only this action fails.
+            self.tasks.spawn(async move {
+                Ok(ActionReply {
+                    reply_to: id,
+                    message_id: None,
+                    ok: false,
+                    error: Some(ActionError {
+                        code: error_code::INVALID_REQUEST.into(),
+                        message: error.to_string(),
+                        permanent: true,
+                        retry_after_ms: None,
+                    }),
+                })
+            });
+        }
+    }
+
+    fn post(&mut self, record: BridgeRecord) -> Result<()> {
         let BridgeRecord::Post(post) = record else {
             bail!("basic chat supports text posts only")
         };

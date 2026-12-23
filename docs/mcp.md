@@ -357,6 +357,8 @@ and append `[vanora sessionId: <id>]` to the text output.
   concurrently in memory (concurrent calls to the same `sessionId` are
   rejected). Unless `--no-session` is set, sessions persist to `SessionStore`
   with an exclusive writer lock and rehydrate on `vanora_reply` after restart.
+  A rehydrated session keeps the `sandbox` and `developerInstructions` it was
+  started with, within the startup ceiling of the running server.
 - **Recursion guard:** self-referential `vanora --mode mcp` entries in
   `mcp.json` are stripped, and child stdio MCP servers receive
   `VANORA_MCP_SERVER_DEPTH=1`.

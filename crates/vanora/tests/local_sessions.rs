@@ -4457,11 +4457,12 @@ async fn json_admin_subcommands_cover_auth_plugin_trust_sandbox_and_im_setup() {
         .write_all(b"{\"type\":\"answer\",\"id\":1,\"value\":\"sk-ant-test-key-12345\"}\n")
         .await
         .expect("write api key answer");
-    drop(login_stdin);
-    let login_out = login_child
-        .wait_with_output()
+    // A client may leave its end of the pipe open; the command still finishes.
+    let login_out = tokio::time::timeout(Duration::from_secs(30), login_child.wait_with_output())
         .await
+        .expect("auth login waited for its input to close")
         .expect("wait for auth login");
+    drop(login_stdin);
     assert!(
         login_out.status.success(),
         "auth login failed: stdout={} stderr={}",

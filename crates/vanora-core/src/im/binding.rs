@@ -58,6 +58,16 @@ const DEFAULT_MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const OUTBOUND_ATTEMPTS: u32 = 4;
 const OUTBOUND_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const OUTBOUND_MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// Pauses between single attempts once a chat could not be reached.
+const OUTAGE_INITIAL_PAUSE: Duration = Duration::from_secs(2);
+const OUTAGE_MAX_PAUSE: Duration = Duration::from_secs(30);
+/// Chat content that could not be sent for this long is outdated.
+const OUTBOUND_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+/// The most posts one chat gets after it could not be reached.
+const MAX_WAITING_POSTS: usize = 50;
+/// How often an adapter may fail the same action before the next one gets its
+/// turn. With the pauses this takes about a quarter of an hour.
+const MAX_REFUSALS: u32 = 32;
 const NOTICE_LIMIT_CHARS: usize = 300;
 /// Platforms show a typing indicator for about five seconds.
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
@@ -240,12 +250,41 @@ struct OutboundRequest {
     /// Why the record breaks the adapter's declared capabilities. A rejected
     /// record is reported as failed without reaching the adapter.
     rejected: Option<String>,
-    /// The record comes from the outbox of a previous run, so its persisted
-    /// copy must be dropped even when it is never sent.
+    /// The outbox already holds the record, from a previous run or an earlier
+    /// attempt, so its persisted copy must be dropped even when it is never
+    /// sent.
     recovered: bool,
     /// Commit notification for the SQLite outbox write queued when this action
     /// was enqueued, awaited before handing the action to the adapter.
     persisted: Option<oneshot::Receiver<Result<()>>>,
+    /// When the action was queued.
+    created_ms: i64,
+    /// How often an adapter took the action and failed it for a passing reason.
+    refusals: u32,
+}
+
+/// Why an action was not delivered, although a later attempt may succeed.
+struct PassingFailure {
+    code: Option<String>,
+    error: String,
+    retry_after: Option<Duration>,
+    /// The adapter took the action, so the reason can also be the action.
+    refused: bool,
+}
+
+impl PassingFailure {
+    fn into_outcome(self) -> SendOutcome {
+        SendOutcome::Failed {
+            code: self.code,
+            error: self.error,
+        }
+    }
+}
+
+/// The time between attempts while actions fail for passing reasons.
+struct Outage {
+    pause: Duration,
+    retry_at: Instant,
 }
 
 /// Start a binding actor and its ordered outbound worker.
@@ -311,6 +350,10 @@ pub(crate) fn spawn_worker(
 /// a backlog of streaming edits collapses to the latest content. Actions are
 /// paced under the adapter's declared limits; while an edit waits, newer
 /// edits can still replace it.
+///
+/// An action that changes chat content and fails for a passing reason, such as
+/// a lost network, stays at the front of the queue and in the outbox until it
+/// is delivered or outdated.
 async fn run_outbound(
     channel: Arc<Channel>,
     state: Arc<State>,
@@ -319,6 +362,7 @@ async fn run_outbound(
 ) {
     let mut queue: VecDeque<OutboundRequest> = VecDeque::new();
     let mut pacer = ChatPacer::default();
+    let mut outage: Option<Outage> = None;
     let mut closed = false;
     loop {
         if queue.is_empty() {
@@ -339,6 +383,11 @@ async fn run_outbound(
         if closed && report.upgrade().is_none_or(|sender| sender.is_closed()) {
             break;
         }
+        if outage.is_some() {
+            for (action_id, outcome) in trim_waiting(&mut queue, &state) {
+                report_outcome(&report, action_id, outcome);
+            }
+        }
         let Some(front) = queue.front() else {
             continue;
         };
@@ -346,7 +395,13 @@ async fn run_outbound(
         let skip = front.rejected.is_some() || is_superseded(&front.record, &queue);
         if !skip {
             let limits = channel.current_capabilities().limits;
-            let wait = pacer.delay(&kind, &limits, Instant::now());
+            let now = Instant::now();
+            let wait = pacer.delay(&kind, &limits, now).max(
+                outage
+                    .as_ref()
+                    .map(|outage| outage.retry_at.saturating_duration_since(now))
+                    .unwrap_or_default(),
+            );
             if !wait.is_zero() {
                 if closed {
                     sleep(wait).await;
@@ -362,7 +417,7 @@ async fn run_outbound(
                 continue;
             }
         }
-        let Some(request) = queue.pop_front() else {
+        let Some(mut request) = queue.pop_front() else {
             continue;
         };
         let action_id = request.action_id.clone();
@@ -380,20 +435,101 @@ async fn run_outbound(
             SendOutcome::Superseded
         } else {
             sleep_until(channel.reserve_slot()).await;
-            let outcome = deliver(&channel, &state, request).await;
+            let attempts = if outage.is_some() {
+                1
+            } else {
+                OUTBOUND_ATTEMPTS
+            };
+            let delivery = deliver(&channel, &state, &mut request, attempts).await;
             pacer.record(&kind, Instant::now());
-            outcome
+            match delivery {
+                Ok(outcome) => {
+                    outage = None;
+                    outcome
+                }
+                Err(failure) if is_durable_outbound(&request.record) => {
+                    if outage.is_none() {
+                        eprintln!(
+                            "vanora im: channel {} cannot deliver now and tries again: {}",
+                            channel.name, failure.error
+                        );
+                    }
+                    let pause = outage
+                        .map_or(OUTAGE_INITIAL_PAUSE, |outage| outage.pause * 2)
+                        .min(OUTAGE_MAX_PAUSE)
+                        .max(failure.retry_after.unwrap_or_default());
+                    outage = Some(Outage {
+                        pause,
+                        retry_at: Instant::now() + pause,
+                    });
+                    request.refusals += u32::from(failure.refused);
+                    let age = crate::im::state::now_ms() - request.created_ms;
+                    if request.refusals < MAX_REFUSALS && age < OUTBOUND_MAX_AGE_MS {
+                        queue.push_front(request);
+                        continue;
+                    }
+                    state.complete_outbox(&action_id);
+                    failure.into_outcome()
+                }
+                // Signs of activity mean nothing any more by the next attempt.
+                Err(failure) => failure.into_outcome(),
+            }
         };
-        let Some(report) = report.upgrade() else {
-            break;
-        };
-        if report
-            .send(ActorMessage::Sent { action_id, outcome })
-            .is_err()
-        {
+        if !report_outcome(&report, action_id, outcome) {
             break;
         }
     }
+}
+
+/// Tell the actor how its action ended. Returns whether the actor still runs.
+fn report_outcome(
+    report: &mpsc::WeakUnboundedSender<ActorMessage>,
+    action_id: String,
+    outcome: SendOutcome,
+) -> bool {
+    report.upgrade().is_some_and(|report| {
+        report
+            .send(ActorMessage::Sent { action_id, outcome })
+            .is_ok()
+    })
+}
+
+/// Forget what a chat that cannot be reached should not get later: signs of
+/// activity, edits that a later one replaces, and the oldest of too many posts.
+fn trim_waiting(
+    queue: &mut VecDeque<OutboundRequest>,
+    state: &State,
+) -> Vec<(String, SendOutcome)> {
+    let mut kept = VecDeque::with_capacity(queue.len());
+    let mut forgotten = Vec::new();
+    let mut posts = 0;
+    while let Some(request) = queue.pop_back() {
+        let outcome = match &request.record {
+            BridgeRecord::Post(_) if posts < MAX_WAITING_POSTS => {
+                posts += 1;
+                None
+            }
+            BridgeRecord::Edit(_) if is_superseded(&request.record, &kept) => {
+                Some(SendOutcome::Superseded)
+            }
+            BridgeRecord::Edit(_) | BridgeRecord::Delete(_) => None,
+            _ => Some(SendOutcome::Failed {
+                code: None,
+                error: "the chat could not be reached in time".to_owned(),
+            }),
+        };
+        match outcome {
+            None => kept.push_front(request),
+            Some(outcome) => {
+                if is_durable_outbound(&request.record) {
+                    state.complete_outbox(&request.action_id);
+                }
+                forgotten.push((request.action_id, outcome));
+            }
+        }
+    }
+    *queue = kept;
+    forgotten
 }
 
 /// Whether a later queued edit replaces the whole content of this edit.
@@ -417,15 +553,20 @@ fn same_message(first: &EditAction, second: &EditAction) -> bool {
 /// Decode the outbox entries of a previous run for replay, oldest first.
 ///
 /// An edit that a later entry edits again would only flash stale content, so
-/// only the latest edit of each message is replayed. Returns the records to
-/// replay and the IDs of the entries to drop, which includes entries that no
-/// longer decode.
+/// only the latest edit of each message is replayed. A chat that was out of
+/// reach for long gets only its latest posts. Returns the records to replay
+/// and the IDs of the entries to drop, which includes entries that no longer
+/// decode.
 pub fn recovery_plan(entries: Vec<OutboxEntry>) -> (Vec<BridgeRecord>, Vec<String>) {
+    let outdated_ms = crate::im::state::now_ms() - OUTBOUND_MAX_AGE_MS;
     let mut dropped = Vec::new();
     let mut decoded = Vec::new();
     for entry in entries {
         match serde_json::from_str::<BridgeRecord>(&entry.payload) {
-            Ok(record) if record.action_id() == Some(entry.action_id.as_str()) => {
+            Ok(record)
+                if record.action_id() == Some(entry.action_id.as_str())
+                    && entry.created_ms > outdated_ms =>
+            {
                 decoded.push(record)
             }
             _ => dropped.push(entry.action_id),
@@ -433,10 +574,19 @@ pub fn recovery_plan(entries: Vec<OutboxEntry>) -> (Vec<BridgeRecord>, Vec<Strin
     }
     let mut replay = Vec::with_capacity(decoded.len());
     for (index, record) in decoded.iter().enumerate() {
+        let mut later = decoded[index + 1..].iter();
         let superseded = match record {
-            BridgeRecord::Edit(edit) => decoded[index + 1..]
-                .iter()
+            BridgeRecord::Edit(edit) => later
                 .any(|later| matches!(later, BridgeRecord::Edit(next) if same_message(next, edit))),
+            BridgeRecord::Post(post) => {
+                later
+                    .filter(|later| {
+                        matches!(later, BridgeRecord::Post(next)
+                            if same_chat_location(&next.chat, &post.chat))
+                    })
+                    .count()
+                    >= MAX_WAITING_POSTS
+            }
             _ => false,
         };
         if superseded {
@@ -448,28 +598,28 @@ pub fn recovery_plan(entries: Vec<OutboxEntry>) -> (Vec<BridgeRecord>, Vec<Strin
     (replay, dropped)
 }
 
-/// Ensure one outbound action is persisted, deliver it, and retry non-permanent failures.
-async fn deliver(channel: &Channel, state: &State, request: OutboundRequest) -> SendOutcome {
-    let OutboundRequest {
-        record,
-        recovered,
-        persisted,
-        ..
-    } = request;
-    let Some(action_id) = record.action_id().map(str::to_owned) else {
-        return SendOutcome::Failed {
+/// Ensure one outbound action is persisted, deliver it, and retry non-permanent
+/// failures up to `attempts` times.
+async fn deliver(
+    channel: &Channel,
+    state: &State,
+    request: &mut OutboundRequest,
+    attempts: u32,
+) -> std::result::Result<SendOutcome, PassingFailure> {
+    let Some(action_id) = request.record.action_id().map(str::to_owned) else {
+        return Ok(SendOutcome::Failed {
             code: Some(crate::im::channel::error_code::INVALID_REQUEST.to_owned()),
             error: "bridge record has no action id".to_owned(),
-        };
+        });
     };
     // Typing indicators and button answers mean nothing after a restart, so
     // only actions that change chat content are kept for recovery.
-    let durable = is_durable_outbound(&record);
-    if durable {
+    let durable = is_durable_outbound(&request.record);
+    if durable && !request.recovered {
         // Durable records are queued into SQLite at enqueue time; await that
         // commit here (or fall back to recording directly when constructed
         // without enqueue persistence).
-        if let Some(committed) = persisted {
+        if let Some(committed) = request.persisted.take() {
             match committed.await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -479,73 +629,100 @@ async fn deliver(channel: &Channel, state: &State, request: OutboundRequest) -> 
                     eprintln!("vanora im: persist action {action_id}: outbox writer stopped");
                 }
             }
-        } else if !recovered
-            && let Err(error) = state
-                .record_outbox(&action_id, &channel.instance, record.clone())
-                .await
+        } else if let Err(error) = state
+            .record_outbox(&action_id, &channel.instance, request.record.clone())
+            .await
         {
             eprintln!("vanora im: persist action {action_id}: {error:#}");
         }
+        // Another attempt must not write it again: the entry keeps its age.
+        request.recovered = true;
     }
-    let outcome = send_with_retries(channel, &record).await;
+    let outcome = send_with_retries(channel, &request.record, attempts).await?;
     // Every outcome ends the action: it was delivered, failed for good, or
     // may already have taken effect.
     if durable {
         state.complete_outbox(&action_id);
     }
-    outcome
+    Ok(outcome)
 }
 
-/// Send one action, retrying non-permanent failures.
-async fn send_with_retries(channel: &Channel, record: &BridgeRecord) -> SendOutcome {
+/// Send one action, retrying non-permanent failures up to `attempts` times.
+async fn send_with_retries(
+    channel: &Channel,
+    record: &BridgeRecord,
+    attempts: u32,
+) -> std::result::Result<SendOutcome, PassingFailure> {
     let mut backoff = OUTBOUND_INITIAL_BACKOFF;
-    let mut last_error = String::from("adapter did not reply");
-    let mut last_code = None;
-    for attempt in 0..OUTBOUND_ATTEMPTS {
-        match channel.send(record.clone()).await {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let failure = match channel.send(record.clone()).await {
             Ok(reply) if reply.ok => {
-                return SendOutcome::Sent {
+                return Ok(SendOutcome::Sent {
                     message_id: reply.message_id,
-                };
+                });
             }
             Ok(ActionReply {
-                ok: false,
-                error: Some(error),
-                ..
-            }) => {
-                if error.permanent {
-                    return SendOutcome::Failed {
-                        code: Some(error.code),
-                        error: error.message,
-                    };
-                }
-                last_code = Some(error.code);
-                last_error = error.message;
-                if let Some(delay) = error.retry_after_ms {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
+                error: Some(error), ..
+            }) if error.permanent || (error.code == OUTCOME_UNKNOWN && !is_idempotent(record)) => {
+                return Ok(SendOutcome::Failed {
+                    code: Some(error.code),
+                    error: error.message,
+                });
             }
-            Ok(_) => last_error = "adapter rejected the action".to_owned(),
-            Err(error) => {
-                // The adapter may already have posted. Sending the same post
-                // again would duplicate it; edits and deletes are idempotent.
-                if error.downcast_ref::<OutcomeUnknown>().is_some() && !is_idempotent(record) {
-                    return SendOutcome::Failed {
-                        code: Some(OUTCOME_UNKNOWN.to_owned()),
-                        error: format!("{error:#}"),
-                    };
-                }
-                last_error = format!("{error:#}");
+            Ok(ActionReply {
+                error: Some(error), ..
+            }) => PassingFailure {
+                code: Some(error.code),
+                error: error.message,
+                retry_after: error.retry_after_ms.map(Duration::from_millis),
+                // A built-in account only reports a failed connection or a
+                // rate limit this way. Neither is the fault of the post.
+                refused: !channel.is_builtin(),
+            },
+            // Nothing says that a later attempt could end differently.
+            Ok(_) if attempt >= attempts => {
+                return Ok(SendOutcome::Failed {
+                    code: None,
+                    error: "adapter rejected the action".to_owned(),
+                });
             }
+            Ok(_) => PassingFailure {
+                code: None,
+                error: "adapter rejected the action".to_owned(),
+                retry_after: None,
+                refused: true,
+            },
+            // The action already waited for a connection in vain.
+            Err(error) if error.downcast_ref::<OutcomeUnknown>().is_none() => {
+                return Err(PassingFailure {
+                    code: None,
+                    error: format!("{error:#}"),
+                    retry_after: None,
+                    refused: false,
+                });
+            }
+            // The adapter may already have posted. Sending the same post
+            // again would duplicate it; edits and deletes are idempotent.
+            Err(error) if !is_idempotent(record) => {
+                return Ok(SendOutcome::Failed {
+                    code: Some(OUTCOME_UNKNOWN.to_owned()),
+                    error: format!("{error:#}"),
+                });
+            }
+            Err(error) => PassingFailure {
+                code: None,
+                error: format!("{error:#}"),
+                retry_after: None,
+                refused: true,
+            },
+        };
+        if attempt >= attempts {
+            return Err(failure);
         }
-        if attempt + 1 < OUTBOUND_ATTEMPTS {
-            sleep(backoff).await;
-            backoff = (backoff * 2).min(OUTBOUND_MAX_BACKOFF);
-        }
-    }
-    SendOutcome::Failed {
-        code: last_code,
-        error: last_error,
+        sleep(backoff + failure.retry_after.unwrap_or_default()).await;
+        backoff = (backoff * 2).min(OUTBOUND_MAX_BACKOFF);
     }
 }
 
@@ -745,7 +922,7 @@ struct BindingActor {
     /// Whether the current session socket accepts commands.
     session_ready: bool,
     /// Last session rejection reported by the server while connecting.
-    last_rejection: Option<(u16, String)>,
+    last_rejection: Option<RemoteServerHttpError>,
     busy: bool,
     run: Option<RunState>,
     /// Settled runs may still be waiting for an adapter's post receipt when a
@@ -1305,9 +1482,12 @@ impl BindingActor {
                 }
                 crate::remote::RemoteSessionConnectionStatus::Rejected { error } => {
                     self.session_ready = false;
-                    self.last_rejection = Some((error.status(), error.to_string()));
+                    self.last_rejection = Some(error);
                     eprintln!("vanora im: session access rejected: {error}");
-                    self.post_text(&format!("Session access rejected: {error}"));
+                    // The next prompt replaces a missing session and says so.
+                    if !self.session_is_missing() {
+                        self.post_text(&format!("Session access rejected: {error}"));
+                    }
                 }
                 crate::remote::RemoteSessionConnectionStatus::Connected { .. }
                 | crate::remote::RemoteSessionConnectionStatus::Connecting { .. }
@@ -2265,16 +2445,18 @@ impl BindingActor {
     ) -> Result<()> {
         match command {
             ChatCommand::Help => self.post_text(commands::HELP),
-            ChatCommand::New => self.new_session(event_id).await?,
+            ChatCommand::New => {
+                self.new_session(event_id, "").await?;
+            }
             ChatCommand::Use(prefix) => self.use_session(&prefix).await?,
             ChatCommand::Sessions => {
                 let current = self.session_id.clone();
                 let sessions = self.peer.list_session_summaries().await?;
                 self.post_text(&commands::sessions_text(current.as_deref(), &sessions));
             }
-            ChatCommand::Status => self.show_status().await?,
+            ChatCommand::Status => self.show_status(event_id).await?,
             ChatCommand::Abort => self.abort(event_id).await?,
-            ChatCommand::Model(argument) => self.model(argument.as_deref()).await?,
+            ChatCommand::Model(argument) => self.model(argument.as_deref(), event_id).await?,
             ChatCommand::Interaction(command) => {
                 return self.reply_command(command, event_id, sender).await;
             }
@@ -2287,7 +2469,8 @@ impl BindingActor {
         Ok(())
     }
 
-    async fn new_session(&mut self, event_id: &str) -> Result<()> {
+    /// Move the chat to a new session and announce it after `reason`.
+    async fn new_session(&mut self, event_id: &str, reason: &str) -> Result<String> {
         let request_id = self.inbound_request_id("session-new", event_id);
         let session_id = self
             .peer
@@ -2296,10 +2479,10 @@ impl BindingActor {
             .context("create a new session")?;
         self.bind_session(&session_id).await?;
         self.post_text(&format!(
-            "Started session `{}`.",
+            "{reason}Started session `{}`.",
             commands::short_id(&session_id)
         ));
-        Ok(())
+        Ok(session_id)
     }
 
     async fn use_session(&mut self, prefix: &str) -> Result<()> {
@@ -2386,8 +2569,8 @@ impl BindingActor {
         self.members.clear();
     }
 
-    async fn show_status(&mut self) -> Result<()> {
-        let session_id = self.ensure_session().await?;
+    async fn show_status(&mut self, event_id: &str) -> Result<()> {
+        let session_id = self.live_session(event_id).await?;
         let response = self
             .query(RpcCommand::GetState {
                 id: Some(format!("im-query-{}", Uuid::new_v4())),
@@ -2430,10 +2613,10 @@ impl BindingActor {
         Ok(())
     }
 
-    async fn model(&mut self, argument: Option<&str>) -> Result<()> {
+    async fn model(&mut self, argument: Option<&str>, event_id: &str) -> Result<()> {
         match argument {
             None => {
-                self.ensure_session().await?;
+                self.live_session(event_id).await?;
                 let models = self
                     .query(RpcCommand::GetAvailableModels {
                         id: Some(format!("im-query-{}", Uuid::new_v4())),
@@ -2463,7 +2646,7 @@ impl BindingActor {
                     self.post_text("Usage: `/model <provider>/<model>`");
                     return Ok(());
                 };
-                self.ensure_session().await?;
+                self.live_session(event_id).await?;
                 let response = self
                     .query(RpcCommand::SetModel {
                         id: Some(format!("im-query-{}", Uuid::new_v4())),
@@ -2530,16 +2713,18 @@ impl BindingActor {
         event_id: &str,
         member: Option<InboundMember>,
     ) -> Result<()> {
-        self.submit_inbound(
-            event_id,
+        let session_id = self.ensure_session().await?;
+        let request = InboundRequest::new_for_member(
+            session_id,
             RpcCommand::ReplyInteraction {
                 id: Some(format!("im-{}", Uuid::new_v4())),
                 interaction_id,
                 response,
             },
             member,
-        )
-        .await
+        );
+        self.stage_inbound(event_id, &request).await?;
+        self.send_inbound(event_id, request).await
     }
 
     async fn complete_inbound(&self, event_id: &str) -> Result<()> {
@@ -2595,22 +2780,27 @@ impl BindingActor {
         Ok(true)
     }
 
-    async fn submit_inbound(
+    /// Send a new prompt to the chat's session, and return the session that
+    /// got it: a new one if the chat's own does not exist any more.
+    async fn submit_prompt(
         &mut self,
         event_id: &str,
-        command: RpcCommand,
-        member: Option<InboundMember>,
-    ) -> Result<()> {
-        let session_id = self.ensure_session().await?;
-        let request = InboundRequest::new_for_member(session_id, command, member);
-        self.stage_and_send(event_id, request).await
+        mut request: InboundRequest,
+    ) -> Result<String> {
+        self.stage_inbound(event_id, &request).await?;
+        let session_id = self.live_session(event_id).await?;
+        if request.session_id != session_id {
+            request.session_id.clone_from(&session_id);
+            self.stage_inbound(event_id, &request).await?;
+        }
+        self.send_inbound(event_id, request).await?;
+        Ok(session_id)
     }
 
-    async fn stage_and_send(&mut self, event_id: &str, request: InboundRequest) -> Result<()> {
+    async fn stage_inbound(&self, event_id: &str, request: &InboundRequest) -> Result<()> {
         self.state
             .stage_inbound_async(self.key.clone(), event_id.to_owned(), request.clone())
-            .await?;
-        self.send_inbound(event_id, request).await
+            .await
     }
 
     async fn send_inbound(&mut self, event_id: &str, request: InboundRequest) -> Result<()> {
@@ -2895,6 +3085,25 @@ impl BindingActor {
         Ok(session_id)
     }
 
+    /// The chat's session, ready for commands. If it does not exist any more,
+    /// the chat moves to a new one. A session that exists but cannot be opened
+    /// now stays the chat's session.
+    async fn live_session(&mut self, event_id: &str) -> Result<String> {
+        let session_id = self.ensure_session().await?;
+        let ready = self.await_ready().await;
+        if self.session_is_missing() {
+            return self
+                .new_session(event_id, "The previous session no longer exists. ")
+                .await;
+        }
+        ready.map(|()| session_id)
+    }
+
+    fn session_is_missing(&self) -> bool {
+        self.last_rejection
+            .is_some_and(|error| error.code() == Some(RemoteServerHttpErrorCode::SessionNotFound))
+    }
+
     /// Wait until the session socket accepts commands.
     async fn await_ready(&mut self) -> Result<()> {
         if self.session_ready {
@@ -2902,8 +3111,8 @@ impl BindingActor {
         }
         let deadline = Instant::now() + QUERY_TIMEOUT;
         while !self.session_ready {
-            if let Some((status, error)) = self.last_rejection.clone()
-                && (matches!(status, 404 | 410) || is_missing_session_error(&error))
+            if let Some(error) = self.last_rejection
+                && self.session_is_missing()
             {
                 return Err(unrecoverable_inbound(format!(
                     "the bound session no longer exists: {error}"
@@ -2941,8 +3150,9 @@ impl BindingActor {
         member: Option<InboundMember>,
         intent: Option<MessageIntent>,
     ) -> Result<()> {
-        self.submit_inbound(
-            event_id,
+        let session_id = self.ensure_session().await?;
+        let request = InboundRequest::new_for_member(
+            session_id,
             RpcCommand::Prompt {
                 id: Some(format!("im-{}", Uuid::new_v4())),
                 message,
@@ -2951,8 +3161,9 @@ impl BindingActor {
                 intent,
             },
             member,
-        )
-        .await
+        );
+        self.submit_prompt(event_id, request).await?;
+        Ok(())
     }
 
     fn start_run(&mut self, prompt_id: &str, run_id: &str) {
@@ -3090,6 +3301,8 @@ impl BindingActor {
             rejected,
             recovered: false,
             persisted,
+            created_ms: crate::im::state::now_ms(),
+            refusals: 0,
         };
         if self.outbound.send(request).is_err() {
             // No acknowledgement will arrive, so do not wait for one.
@@ -3119,6 +3332,8 @@ impl BindingActor {
             rejected: None,
             recovered: true,
             persisted: None,
+            created_ms: crate::im::state::now_ms(),
+            refusals: 0,
         };
         if self.outbound.send(request).is_ok() {
             self.actions.insert(action_id, PendingAction::Recovered);
@@ -3263,15 +3478,6 @@ fn spool_path(spool_root: Option<&Path>, path: &Path) -> Option<PathBuf> {
     candidate.starts_with(root).then_some(candidate)
 }
 
-fn is_missing_session_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("not found")
-        || lower.contains("404")
-        || lower.contains("deleted")
-        || lower.contains("no such session")
-        || lower.contains("does not exist")
-}
-
 fn requires_mention(kind: ChatKind) -> bool {
     matches!(kind, ChatKind::Group | ChatKind::Channel)
 }
@@ -3363,32 +3569,20 @@ mod tests {
             rejected: None,
             recovered: false,
             persisted: None,
+            created_ms: crate::im::state::now_ms(),
+            refusals: 0,
         }
     }
 
-    fn entry(record: &BridgeRecord) -> OutboxEntry {
-        OutboxEntry {
-            action_id: record.action_id().expect("action id").to_owned(),
-            payload: serde_json::to_string(record).expect("encode"),
-            created_ms: 0,
-        }
-    }
-
-    #[test]
-    fn recovery_replays_only_the_latest_edit_of_each_message() {
-        let older = edit_request("a1", "m1", "partial").record;
-        let post = BridgeRecord::Post(Box::new(PostAction {
-            id: "a2".to_owned(),
-            chat: BindingKey::new(
-                "echo",
-                &ChatRef {
-                    id: "chat".to_owned(),
-                    thread_id: None,
-                    kind: ChatKind::Dm,
-                    title: None,
-                },
-            )
-            .chat(),
+    fn post(id: &str, chat_id: &str) -> BridgeRecord {
+        BridgeRecord::Post(Box::new(PostAction {
+            id: id.to_owned(),
+            chat: ChatRef {
+                id: chat_id.to_owned(),
+                thread_id: None,
+                kind: ChatKind::Dm,
+                title: None,
+            },
             document: Document {
                 markdown: "text".to_owned(),
                 buttons: Vec::new(),
@@ -3396,7 +3590,21 @@ mod tests {
             },
             reply_to: None,
             options: ActionOptions::default(),
-        }));
+        }))
+    }
+
+    fn entry(record: &BridgeRecord) -> OutboxEntry {
+        OutboxEntry {
+            action_id: record.action_id().expect("action id").to_owned(),
+            payload: serde_json::to_string(record).expect("encode"),
+            created_ms: crate::im::state::now_ms(),
+        }
+    }
+
+    #[test]
+    fn recovery_replays_only_the_latest_edit_of_each_message() {
+        let older = edit_request("a1", "m1", "partial").record;
+        let post = post("a2", "chat");
         let other = edit_request("a3", "m2", "other message").record;
         let newer = edit_request("a4", "m1", "complete").record;
         let garbled = OutboxEntry {
@@ -3415,6 +3623,20 @@ mod tests {
         assert_eq!(replayed, ["a2", "a3", "a4"], "oldest to newest");
         dropped.sort();
         assert_eq!(dropped, ["a1", "a5"], "superseded and unreadable");
+    }
+
+    #[test]
+    fn recovery_does_not_flood_a_chat_after_a_long_outage() {
+        let mut outdated = entry(&post("outdated", "busy"));
+        outdated.created_ms -= OUTBOUND_MAX_AGE_MS;
+        let mut entries = vec![outdated, entry(&post("quiet", "other"))];
+        entries.extend(
+            (0..=MAX_WAITING_POSTS).map(|index| entry(&post(&format!("p{index}"), "busy"))),
+        );
+        let (replay, dropped) = recovery_plan(entries);
+        assert_eq!(dropped, ["outdated", "p0"]);
+        assert_eq!(replay.len(), MAX_WAITING_POSTS + 1);
+        assert_eq!(replay[0].action_id(), Some("quiet"));
     }
 
     fn test_state() -> (tempfile::TempDir, Arc<State>) {
@@ -3578,6 +3800,126 @@ mod tests {
         let sent = records.lock().expect("records").clone();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].action_id(), Some("new"));
+    }
+
+    /// Queue one recorded post per ID for an outbound worker of `channel`.
+    async fn deliver_posts(
+        channel: Channel,
+        state: &Arc<State>,
+        ids: &[&str],
+    ) -> (
+        mpsc::UnboundedSender<ActorMessage>,
+        mpsc::UnboundedReceiver<ActorMessage>,
+    ) {
+        let (report, reports) = mpsc::unbounded_channel();
+        let (outbound, receiver) = mpsc::unbounded_channel();
+        for id in ids {
+            let mut request = edit_request(id, "", "");
+            request.record = post(id, "chat");
+            request.recovered = true;
+            state
+                .record_outbox(id, "test", request.record.clone())
+                .await
+                .expect("persist");
+            outbound.send(request).expect("queue");
+        }
+        tokio::spawn(run_outbound(
+            Arc::new(channel),
+            state.clone(),
+            report.downgrade(),
+            receiver,
+        ));
+        (report, reports)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn posts_wait_in_order_for_the_end_of_an_outage() {
+        let (directory, state) = test_state();
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let online = connected.clone();
+        let (channel, records) = Channel::failing(
+            editable_capabilities(),
+            directory.path().to_path_buf(),
+            move |_| {
+                (!online.load(std::sync::atomic::Ordering::Relaxed))
+                    .then(|| Err(anyhow::anyhow!("not connected")))
+            },
+        );
+        let (_report, mut reports) = deliver_posts(channel, &state, &["a1", "a2"]).await;
+        sleep(Duration::from_secs(60 * 60)).await;
+        assert_eq!(
+            state.pending_outbox("test").await.expect("outbox").len(),
+            2,
+            "both posts are kept"
+        );
+        connected.store(true, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..2 {
+            let Some(ActorMessage::Sent { outcome, .. }) = reports.recv().await else {
+                panic!("expected an outcome");
+            };
+            assert!(matches!(outcome, SendOutcome::Sent { .. }), "{outcome:?}");
+        }
+        let sent: Vec<_> = records
+            .lock()
+            .expect("records")
+            .iter()
+            .filter_map(|record| record.action_id().map(str::to_owned))
+            .collect();
+        assert_eq!(sent, ["a1", "a2"]);
+        assert!(
+            state
+                .pending_outbox("test")
+                .await
+                .expect("outbox")
+                .is_empty()
+        );
+    }
+
+    /// A post that may have been published is not sent again, and one that the
+    /// adapter keeps failing does not hold up the chat for good.
+    #[tokio::test(start_paused = true)]
+    async fn posts_in_doubt_or_refused_too_often_are_given_up() {
+        let (directory, state) = test_state();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let log = attempts.clone();
+        let (channel, _) = Channel::failing(
+            editable_capabilities(),
+            directory.path().to_path_buf(),
+            move |record| {
+                let id = record.action_id().expect("action id").to_owned();
+                log.lock().expect("attempts").push(id.clone());
+                match id.as_str() {
+                    "doubtful" => Some(Err(anyhow::Error::new(OutcomeUnknown))),
+                    "refused" => Some(Ok(ActionReply {
+                        reply_to: id,
+                        ok: false,
+                        message_id: None,
+                        error: Some(crate::im::channel::ActionError {
+                            code: crate::im::channel::error_code::TRANSIENT.to_owned(),
+                            message: "try again".to_owned(),
+                            retry_after_ms: None,
+                            permanent: false,
+                        }),
+                    })),
+                    _ => None,
+                }
+            },
+        );
+        let (_report, mut reports) =
+            deliver_posts(channel, &state, &["doubtful", "refused", "fine"]).await;
+        let mut delivered = Vec::new();
+        for _ in 0..3 {
+            let Some(ActorMessage::Sent { outcome, .. }) = reports.recv().await else {
+                panic!("expected an outcome");
+            };
+            delivered.push(matches!(outcome, SendOutcome::Sent { .. }));
+        }
+        assert_eq!(delivered, [false, false, true]);
+        let attempts = attempts.lock().expect("attempts");
+        let count = |id: &str| attempts.iter().filter(|attempt| *attempt == id).count();
+        assert_eq!(count("doubtful"), 1);
+        assert!(count("refused") > OUTBOUND_ATTEMPTS as usize);
+        assert_eq!(count("fine"), 1);
     }
 
     #[tokio::test]

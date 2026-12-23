@@ -176,6 +176,9 @@ to verify backend capabilities.
   `target_unsafe`).
 - **Windows:** keyboard, paste, and focus-following wheel input require the
   foreground window to fit inside the shared display.
+- **Linux X11:** typed text follows the active keyboard layout and Caps Lock. If
+  the active layout cannot produce a character, the action fails with
+  `capability_unavailable` and nothing is typed; switch the layout or paste.
 
 ### Accessibility snapshots and `invoke`
 

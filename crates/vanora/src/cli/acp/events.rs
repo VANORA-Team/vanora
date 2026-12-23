@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::protocol::ask::AskAnswer;
+use crate::protocol::ask::{AskAnswer, AskQuestion, validate_answers};
 use crate::runtime::{
     AgentEvent, AssistantStreamEvent, InteractionKind, InteractionResponse, PermissionDecision,
     PlanDecision, SessionSnapshot, TodoStatus,
@@ -393,12 +393,7 @@ impl TurnEvents {
                     call: Some(InteractionCall {
                         method: "elicitation/create",
                         params,
-                        reply: ReplyKind::Question(
-                            questions
-                                .iter()
-                                .map(|question| question.options.is_empty())
-                                .collect(),
-                        ),
+                        reply: ReplyKind::Question(questions.into_owned()),
                         synthetic: None,
                     }),
                 }
@@ -498,17 +493,19 @@ enum ReplyKind {
     ScopedPermission,
     ResourcePermission,
     Plan,
-    Question(Vec<bool>),
+    Question(Vec<AskQuestion>),
 }
 
 impl InteractionCall {
-    pub(super) fn resolve(&self, response: Option<&Value>) -> Option<InteractionResponse> {
+    /// What the editor's `response` tells the Core. Anything but a decision
+    /// it offered denies an approval, and dismisses a question.
+    pub(super) fn resolve(&self, response: Option<&Value>) -> InteractionResponse {
         let selected = response.and_then(|response| {
             (response["outcome"]["outcome"] == "selected")
                 .then(|| response["outcome"]["optionId"].as_str())
                 .flatten()
         });
-        Some(match &self.reply {
+        match &self.reply {
             ReplyKind::ScopedPermission => InteractionResponse::Permission(match selected {
                 Some("scoped-once") => PermissionDecision::AllowScopedOnce,
                 _ => PermissionDecision::Deny,
@@ -531,34 +528,12 @@ impl InteractionCall {
                 Some("continue") => PlanDecision::KeepPlanning,
                 _ => PlanDecision::Deny,
             }),
-            ReplyKind::Question(fields) => {
-                let response = response.filter(|response| response["action"] == "accept")?;
-                let content = &response["content"];
-                let answers = fields
-                    .iter()
-                    .enumerate()
-                    .map(|(index, free_text)| {
-                        let value = &content[format!("answer{index}")];
-                        if *free_text {
-                            value.as_str().map(AskAnswer::text)
-                        } else if let Some(selected) = value.as_str() {
-                            Some(AskAnswer::option(selected))
-                        } else {
-                            let selected = value
-                                .as_array()?
-                                .iter()
-                                .map(|value| value.as_str().map(str::to_owned))
-                                .collect::<Option<Vec<_>>>()?;
-                            Some(AskAnswer {
-                                selected,
-                                text: None,
-                            })
-                        }
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                InteractionResponse::Answers(answers)
-            }
-        })
+            ReplyKind::Question(questions) => InteractionResponse::Answers(
+                response
+                    .and_then(|response| form_answers(questions, response))
+                    .unwrap_or_default(),
+            ),
+        }
     }
 
     pub(super) fn finish(&self, success: bool) -> Option<Value> {
@@ -566,6 +541,40 @@ impl InteractionCall {
             .as_deref()
             .map(|id| tool_update(id, if success { "completed" } else { "failed" }, Vec::new()))
     }
+}
+
+/// The answers of an accepted form, one per question. `None` if the user
+/// declined it, or if an answer does not fit its question: the Core refuses
+/// such a reply and keeps waiting.
+fn form_answers(questions: &[AskQuestion], response: &Value) -> Option<Vec<AskAnswer>> {
+    if response["action"] != "accept" {
+        return None;
+    }
+    let content = &response["content"];
+    let answers = questions
+        .iter()
+        .enumerate()
+        .map(|(index, question)| {
+            let value = &content[format!("answer{index}")];
+            if question.options.is_empty() {
+                value.as_str().map(AskAnswer::text)
+            } else if let Some(selected) = value.as_str() {
+                Some(AskAnswer::option(selected))
+            } else {
+                let selected = value
+                    .as_array()?
+                    .iter()
+                    .map(|value| value.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(AskAnswer {
+                    selected,
+                    text: None,
+                })
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    validate_answers(questions, &answers).ok()?;
+    Some(answers)
 }
 
 pub(super) fn replay(
@@ -866,7 +875,6 @@ mod tests {
                     call.resolve(Some(
                         &json!({"outcome":{"outcome":"selected", "optionId":id}}),
                     ))
-                    .unwrap()
                 };
                 if tool == "request_permissions" {
                     let tool_call = &call.params["toolCall"];

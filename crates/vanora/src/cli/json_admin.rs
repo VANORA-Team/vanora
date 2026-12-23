@@ -28,7 +28,7 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-use crate::cli::{user_config_dir, write_json_line};
+use crate::cli::{spawn_stdin_reader, user_config_dir, write_json_line};
 
 // ============================================================================
 // `vanora auth <list|login|logout>`
@@ -526,7 +526,7 @@ async fn run_auth_login(
     };
     tokio::pin!(flow);
 
-    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin_lines = BufReader::new(spawn_stdin_reader()).lines();
     let mut stdin_open = true;
     let mut next_id = 1u64;
     let mut pending: Option<(u64, bool, oneshot::Sender<String>)> = None;

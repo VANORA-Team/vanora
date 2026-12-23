@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::browser_use::{
-    NavigationPolicy, is_controllable_url, profile::Profile, validate_landing_url,
-    validate_navigation_url,
+    NAVIGATION_TIMEOUT, NavigationPolicy, finish_open, is_controllable_url, must_leave_page,
+    navigation_failure, profile::Profile, validate_landing_url, validate_navigation_url,
 };
 
 use self::{process::Process, transport::Cdp};
@@ -274,80 +274,76 @@ impl Chromium {
         let tab_id = required_string(&result, "targetId")
             .map_err(as_unknown)?
             .to_owned();
-        let nav = self.navigate(&tab_id, url).await;
-        finalize_open_navigation(nav, || self.close_target(&tab_id)).await
+        let navigation = self.navigate(&tab_id, url).await;
+        finish_open(navigation, || self.close_target(&tab_id)).await
     }
 
     async fn navigate(&mut self, tab_id: &str, url: &str) -> Result<Reply, Failure> {
         validate_navigation_url(url, self.policy).await?;
         let session = self.attach(tab_id).await?;
-        self.document(&session).await?;
+        let previous = self.document(&session).await?;
         self.invalidate_refs(tab_id);
+        self.cdp().deadline = Some(Instant::now() + NAVIGATION_TIMEOUT);
+        let loaded = self.load(tab_id, &session, &previous, url).await;
+        self.cdp().deadline = None;
+        match loaded {
+            Ok(tab) => Ok(Reply::Tab {
+                tab,
+                delivery: Delivery::Delivered,
+            }),
+            Err(error) if must_leave_page(&error) => {
+                self.leave_page(&session).await.map_err(as_unknown)?;
+                Err(error)
+            }
+            Err(error) => Err(navigation_failure(error, self.cdp().is_usable())),
+        }
+    }
+
+    /// Load `url` in place of `previous` and wait until the page can be read.
+    async fn load(
+        &mut self,
+        tab_id: &str,
+        session: &str,
+        previous: &Document,
+        url: &str,
+    ) -> Result<Tab, Failure> {
         let result = self
             .cdp()
             .action(
-                Some(&session),
+                Some(session),
                 "Page.navigate",
                 json!({"url":url}),
                 ErrorCode::NavigationFailed,
             )
             .await?;
-        if result.get("errorText").is_some() || result["isDownload"].as_bool() == Some(true) {
-            return Err(Failure::unknown(
-                ErrorCode::NavigationFailed,
-                "Chromium could not navigate to a document.",
-            ));
-        }
-        if let Some(loader) = result["loaderId"].as_str()
-            && let Err(error) = self.wait_for_navigation(&session, loader).await
-        {
-            if error.code == ErrorCode::PermissionDenied {
-                if let Err(scrub_error) = self
-                    .cdp()
-                    .action(
-                        Some(&session),
-                        "Page.navigate",
-                        json!({"url":"about:blank"}),
-                        ErrorCode::NavigationFailed,
-                    )
-                    .await
-                {
-                    return Err(as_unknown(scrub_error));
-                }
-                return Err(error);
+        let error = result["errorText"].as_str();
+        if error.is_some() || result["isDownload"].as_bool() == Some(true) {
+            // An aborted request, such as a download, keeps the previous page. After any
+            // other one Chromium shows an error page, which is out of scope for requests.
+            if error.is_some_and(|error| error != "net::ERR_ABORTED") {
+                self.leave_page(session).await?;
             }
-            return Err(as_unknown(error));
+            return Err(Failure {
+                code: ErrorCode::NavigationFailed,
+                message: "Chromium could not navigate to a document.".to_owned(),
+                delivery: Delivery::Delivered,
+            });
         }
-        let tab = match self.tab(tab_id).await {
-            Ok(tab) => tab,
-            Err(error) if error.code == ErrorCode::PermissionDenied => {
-                if let Err(scrub_error) = self
-                    .cdp()
-                    .action(
-                        Some(&session),
-                        "Page.navigate",
-                        json!({"url":"about:blank"}),
-                        ErrorCode::NavigationFailed,
-                    )
-                    .await
-                {
-                    return Err(as_unknown(scrub_error));
-                }
-                return Err(finalize_post_navigation_error(error));
-            }
-            Err(error) => return Err(as_unknown(error)),
-        };
-        Ok(Reply::Tab {
-            tab,
-            delivery: Delivery::Delivered,
-        })
+        if result["loaderId"].is_string() {
+            self.wait_for_navigation(session, previous).await?;
+        }
+        self.tab(tab_id).await
     }
 
-    async fn wait_for_navigation(&mut self, session: &str, loader: &str) -> Result<(), Failure> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    async fn wait_for_navigation(
+        &mut self,
+        session: &str,
+        previous: &Document,
+    ) -> Result<(), Failure> {
         loop {
+            // A page can send the tab on to another one while it loads.
             let document = self.document(session).await?;
-            if document.loader == loader {
+            if document.loader != previous.loader {
                 let state = self
                     .evaluate(
                         session,
@@ -355,12 +351,27 @@ impl Chromium {
                         "document.readyState",
                         ErrorCode::NavigationFailed,
                     )
-                    .await?;
-                if matches!(state.as_str(), Some("complete" | "interactive")) {
-                    return Ok(());
+                    .await;
+                match state {
+                    Ok(state) if matches!(state.as_str(), Some("complete" | "interactive")) => {
+                        return Ok(());
+                    }
+                    Err(error)
+                        if !matches!(
+                            error.code,
+                            ErrorCode::TargetChanged | ErrorCode::NavigationFailed
+                        ) =>
+                    {
+                        return Err(error);
+                    }
+                    _ => {}
                 }
             }
-            if Instant::now() >= deadline {
+            if self
+                .cdp()
+                .deadline
+                .is_none_or(|deadline| Instant::now() >= deadline)
+            {
                 return Err(Failure::new(
                     ErrorCode::TimedOut,
                     "Chromium did not finish navigating.",
@@ -368,6 +379,20 @@ impl Chromium {
             }
             sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Replace a page that must not or cannot stay with an empty one.
+    async fn leave_page(&mut self, session: &str) -> Result<(), Failure> {
+        let cdp = self.cdp();
+        cdp.deadline = None;
+        cdp.query(
+            Some(session),
+            "Page.navigate",
+            json!({"url":"about:blank"}),
+            ErrorCode::ProtocolError,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn close(&mut self, tab_id: &str) -> Result<Reply, Failure> {
@@ -650,33 +675,6 @@ fn target_changed() -> Failure {
 fn as_unknown(mut failure: Failure) -> Failure {
     failure.delivery = Delivery::Unknown;
     failure
-}
-
-fn finalize_post_navigation_error(error: Failure) -> Failure {
-    if error.code == ErrorCode::PermissionDenied {
-        error
-    } else {
-        as_unknown(error)
-    }
-}
-
-async fn finalize_open_navigation<CloseFut>(
-    nav: Result<Reply, Failure>,
-    close: impl FnOnce() -> CloseFut,
-) -> Result<Reply, Failure>
-where
-    CloseFut: std::future::Future<Output = Result<(), Failure>>,
-{
-    match nav {
-        Ok(reply) => Ok(reply),
-        Err(error) if error.code == ErrorCode::PermissionDenied => {
-            if let Err(close_error) = close().await {
-                return Err(as_unknown(close_error));
-            }
-            Err(error)
-        }
-        Err(error) => Err(as_unknown(error)),
-    }
 }
 
 fn delivered() -> Reply {

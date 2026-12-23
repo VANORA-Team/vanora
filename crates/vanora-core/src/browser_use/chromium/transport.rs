@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tokio::{
     fs::File as AsyncFile,
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -17,6 +17,10 @@ pub(super) struct Cdp {
     write: AsyncFile,
     command_id: u64,
     pending: bool,
+    /// What has arrived of the next frame. A command can time out in the middle of one.
+    frame: Vec<u8>,
+    /// While a page loads, the time by which its commands need a reply.
+    pub(super) deadline: Option<Instant>,
     documents: HashMap<String, u64>,
 }
 
@@ -27,8 +31,15 @@ impl Cdp {
             write: AsyncFile::from_std(write),
             command_id: 0,
             pending: false,
+            frame: Vec::new(),
+            deadline: None,
             documents: HashMap::new(),
         }
+    }
+
+    /// Whether the pipe can carry another command.
+    pub(super) fn is_usable(&self) -> bool {
+        !self.pending
     }
 
     pub(super) fn track(&mut self, session: &str) {
@@ -93,21 +104,33 @@ impl Cdp {
         // Cancellation can leave bytes or a late reply on the pipe. Keep it retired unless
         // the matching response was consumed, including when the caller drops this future.
         self.pending = true;
-        let response = timeout(COMMAND_TIMEOUT, self.exchange(id, session, &frame))
-            .await
-            .map_err(|_| {
-                failure(
-                    ErrorCode::TimedOut,
-                    "Chromium did not acknowledge the command.",
-                )
-            })?
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidData => failure(
-                    ErrorCode::ProtocolError,
-                    "Invalid Chromium debugging response.",
-                ),
-                _ => failure(ErrorCode::Disconnected, "Chromium debugging pipe closed."),
-            })?;
+        if !matches!(
+            timeout(COMMAND_TIMEOUT, self.send(&frame)).await,
+            Ok(Ok(()))
+        ) {
+            return Err(failure(
+                ErrorCode::Disconnected,
+                "Chromium debugging pipe closed.",
+            ));
+        }
+        let limit = self.deadline.map_or(COMMAND_TIMEOUT, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let Ok(response) = timeout(limit, self.receive(id, session)).await else {
+            // The command went out completely, and a late reply is recognized by its ID.
+            self.pending = false;
+            return Err(failure(
+                ErrorCode::TimedOut,
+                "Chromium did not acknowledge the command.",
+            ));
+        };
+        let response = response.map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData => failure(
+                ErrorCode::ProtocolError,
+                "Invalid Chromium debugging response.",
+            ),
+            _ => failure(ErrorCode::Disconnected, "Chromium debugging pipe closed."),
+        })?;
         self.pending = false;
         if response.get("error").is_some() {
             let code = if response["error"]["code"].as_i64() == Some(-32601) {
@@ -127,20 +150,21 @@ impl Cdp {
         })
     }
 
-    async fn exchange(
-        &mut self,
-        id: u64,
-        session: Option<&str>,
-        frame: &[u8],
-    ) -> io::Result<Value> {
+    async fn send(&mut self, frame: &[u8]) -> io::Result<()> {
         self.write.write_all(frame).await?;
-        self.write.flush().await?;
-        let mut message = Vec::new();
+        self.write.flush().await
+    }
+
+    async fn receive(&mut self, id: u64, session: Option<&str>) -> io::Result<Value> {
         loop {
-            self.read_frame(&mut message).await?;
+            let message = self.read_frame().await?;
             let value: Value = serde_json::from_slice(&message)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             if value.get("id").is_some() {
+                if value["id"].as_u64().is_some_and(|reply| reply < id) {
+                    // An earlier command timed out before this.
+                    continue;
+                }
                 if value["id"].as_u64() != Some(id) || value["sessionId"].as_str() != session {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -153,8 +177,7 @@ impl Cdp {
         }
     }
 
-    async fn read_frame(&mut self, frame: &mut Vec<u8>) -> io::Result<()> {
-        frame.clear();
+    async fn read_frame(&mut self) -> io::Result<Vec<u8>> {
         loop {
             let bytes = self.read.fill_buf().await?;
             if bytes.is_empty() {
@@ -162,16 +185,16 @@ impl Cdp {
             }
             let end = bytes.iter().position(|byte| *byte == 0);
             let count = end.unwrap_or(bytes.len());
-            if frame.len() + count > MAX_FRAME_BYTES {
+            if self.frame.len() + count > MAX_FRAME_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Oversized CDP frame",
                 ));
             }
-            frame.extend_from_slice(&bytes[..count]);
+            self.frame.extend_from_slice(&bytes[..count]);
             self.read.consume(count + usize::from(end.is_some()));
             if end.is_some() {
-                return Ok(());
+                return Ok(std::mem::take(&mut self.frame));
             }
         }
     }
@@ -197,5 +220,56 @@ impl Cdp {
         if changed && let Some(generation) = self.documents.get_mut(session) {
             *generation += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::fd::OwnedFd as Owned;
+    #[cfg(windows)]
+    use std::os::windows::io::OwnedHandle as Owned;
+
+    use super::*;
+
+    /// A slow page delays the reply to its navigation. The pipe carries further
+    /// commands, and the late reply is not taken for the reply to one of them.
+    #[tokio::test]
+    async fn a_command_that_times_out_leaves_the_pipe_usable() {
+        let (read, mut replies) = io::pipe().unwrap();
+        let (_commands, write) = io::pipe().unwrap();
+        let mut cdp = Cdp::new(
+            File::from(Owned::from(read)),
+            File::from(Owned::from(write)),
+        );
+        cdp.deadline = Some(Instant::now());
+        let slow = cdp
+            .action(
+                Some("tab"),
+                "Page.navigate",
+                json!({}),
+                ErrorCode::NavigationFailed,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(slow.code, ErrorCode::TimedOut);
+        assert!(cdp.is_usable());
+        cdp.deadline = None;
+        replies
+            .write_all(
+                b"{\"id\":0,\"sessionId\":\"tab\",\"result\":{}}\0{\"id\":1,\"result\":{\"product\":\"Test\"}}\0",
+            )
+            .unwrap();
+        let version = cdp
+            .query(
+                None,
+                "Browser.getVersion",
+                json!({}),
+                ErrorCode::LaunchFailed,
+            )
+            .await
+            .unwrap();
+        assert_eq!(version["product"], "Test");
     }
 }

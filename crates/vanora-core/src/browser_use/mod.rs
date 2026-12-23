@@ -20,6 +20,9 @@ use url::{Host, Url};
 
 const MAX_URL_BYTES: usize = 16 * 1024;
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a page may take to load. The whole request must fit in the time
+/// that the browser tool gives it.
+const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(20);
 const ALLOW_PRIVATE_NETWORKS_ENV: &str = "VANORA_BROWSER_ALLOW_PRIVATE_NETWORKS";
 
 /// Controls which network origins a managed browser session is allowed to visit.
@@ -99,14 +102,7 @@ impl Browser {
             )),
         };
 
-        if result.as_ref().is_err_and(|failure| {
-            failure.delivery == Delivery::Unknown
-                || matches!(
-                    failure.code,
-                    ErrorCode::Disconnected | ErrorCode::TimedOut | ErrorCode::ProtocolError
-                )
-        }) {
-            // Retiring the process releases any input state left by a lost acknowledgement.
+        if result.as_ref().is_err_and(ends_browser) {
             let _ = self.stop().await;
         }
         result
@@ -134,6 +130,70 @@ impl Browser {
             Some(Backend::Firefox(browser)) => browser.version(),
             None => "",
         }
+    }
+}
+
+/// Whether the browser must stop after `failure`: its connection is lost, or
+/// input was not acknowledged, and only the end of the process releases what
+/// that left behind. A page that did not load is no reason to stop.
+pub(crate) fn ends_browser(failure: &Failure) -> bool {
+    connection_lost(failure)
+        || (failure.delivery == Delivery::Unknown && failure.code != ErrorCode::NavigationFailed)
+}
+
+fn connection_lost(failure: &Failure) -> bool {
+    matches!(
+        failure.code,
+        ErrorCode::Disconnected
+            | ErrorCode::TimedOut
+            | ErrorCode::ProtocolError
+            | ErrorCode::Cancelled
+    )
+}
+
+/// Whether the page of a navigation must not stay open, because its address is
+/// blocked or could not be checked.
+fn must_leave_page(failure: &Failure) -> bool {
+    failure.code == ErrorCode::PermissionDenied
+        || (failure.code == ErrorCode::NavigationFailed && failure.delivery == Delivery::NotSent)
+}
+
+/// What a failure means after the browser took a navigation. While the browser
+/// is `connected`, the page did not load, or is still loading if the delivery
+/// is unknown.
+fn navigation_failure(failure: Failure, connected: bool) -> Failure {
+    if !connected {
+        return Failure::unknown(failure.code, failure.message);
+    }
+    Failure {
+        code: ErrorCode::NavigationFailed,
+        delivery: match failure.delivery {
+            Delivery::Delivered => Delivery::Delivered,
+            Delivery::NotSent | Delivery::Unknown => Delivery::Unknown,
+        },
+        message: failure.message,
+    }
+}
+
+/// Close the new tab of an `open` request whose page did not load. A page that
+/// may still be loading keeps its tab.
+async fn finish_open<Closing>(
+    navigation: Result<Reply, Failure>,
+    close: impl FnOnce() -> Closing,
+) -> Result<Reply, Failure>
+where
+    Closing: Future<Output = Result<(), Failure>>,
+{
+    match navigation {
+        Err(failure) if failure.delivery != Delivery::Unknown => match close().await {
+            Err(error)
+                if failure.code == ErrorCode::PermissionDenied || connection_lost(&error) =>
+            {
+                Err(Failure::unknown(error.code, error.message))
+            }
+            _ => Err(failure),
+        },
+        navigation => navigation,
     }
 }
 
@@ -492,6 +552,37 @@ mod tests {
             "http://user:pass@127.0.0.1:8080/",
             opt_in
         ));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_does_not_load_leaves_the_browser_running() {
+        let refused = Failure {
+            code: ErrorCode::NavigationFailed,
+            message: "refused".to_owned(),
+            delivery: Delivery::Delivered,
+        };
+        let no_reply = || Failure::unknown(ErrorCode::TimedOut, "no reply");
+        for (failure, closes_tab, ends) in [
+            (navigation_failure(refused, true), true, false),
+            // This page may still be loading.
+            (navigation_failure(no_reply(), true), false, false),
+            (navigation_failure(no_reply(), false), false, true),
+            (
+                Failure::unknown(ErrorCode::InputFailed, "in doubt"),
+                false,
+                true,
+            ),
+        ] {
+            let closed = std::cell::Cell::new(false);
+            let failure = finish_open(Err(failure), || async {
+                closed.set(true);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(closed.get(), closes_tab, "{failure:?}");
+            assert_eq!(ends_browser(&failure), ends, "{failure:?}");
+        }
     }
 
     #[tokio::test]

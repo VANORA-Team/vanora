@@ -28,7 +28,10 @@ use tokio::{
     time::{Instant, interval_at, timeout},
 };
 
-use crate::runtime::{CancellationToken, SessionId, permissions::SandboxMode};
+use crate::runtime::{
+    AgentSession, CancellationToken, SessionId, SessionSnapshot, permissions::SandboxMode,
+    persistence::append_session_entry,
+};
 
 pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
@@ -79,6 +82,48 @@ pub struct VanoraToolRequest {
     pub model: Option<String>,
     #[serde(default, rename = "developerInstructions")]
     pub developer_instructions: Option<String>,
+}
+
+const SESSION_REQUEST_ENTRY_KIND: &str = "mcp_session_request";
+
+/// What the `vanora` call that started a session asked for. It is saved with
+/// the session, so a server that opens the session again keeps to it.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct McpSessionRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub developer_instructions: Option<String>,
+}
+
+impl McpSessionRequest {
+    /// Save what was asked for with the new session of `agent`.
+    pub fn record(&self, agent: &AgentSession) -> Result<()> {
+        if *self != Self::default() {
+            append_session_entry(
+                agent.persistence.as_ref(),
+                &agent.read_snapshot,
+                SESSION_REQUEST_ENTRY_KIND,
+                serde_json::to_value(self)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// What was asked for when the session in `snapshot` was started. It holds
+    /// on every branch of the session. Other sessions have no such record.
+    pub fn recorded(snapshot: &SessionSnapshot) -> Result<Self> {
+        let entry = snapshot
+            .entries
+            .iter()
+            .rfind(|entry| entry.kind == SESSION_REQUEST_ENTRY_KIND);
+        match entry {
+            Some(entry) => serde_json::from_value(entry.data.clone())
+                .context("read the request that started this session"),
+            None => Ok(Self::default()),
+        }
+    }
 }
 
 /// Parameters accepted by the `vanora_reply` MCP tool.

@@ -499,6 +499,8 @@ impl State {
             .transpose()
     }
 
+    /// Record a delivery before it is sent. A prompt that moves to another
+    /// session is recorded again.
     pub(crate) fn stage_inbound(
         &self,
         binding: &BindingKey,
@@ -510,7 +512,7 @@ impl State {
         let transaction = connection.transaction().context("stage IM delivery")?;
         transaction
             .execute(
-                "INSERT INTO inbound_requests (instance, event_id, created_ms, payload) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO inbound_requests (instance, event_id, created_ms, payload) VALUES (?1, ?2, ?3, ?4)",
                 params![binding.instance, event_id, request.first_attempt_ms, payload],
             )
             .context("record IM delivery before sending")?;

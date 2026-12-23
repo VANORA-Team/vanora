@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 
-use crate::cli::TerminalInteraction;
 use crate::cli::headless_core::HeadlessCore;
 use crate::cli::headless_prompts::{InteractionAnswers, PromptClient, RunEvents};
+use crate::cli::{TerminalInteraction, refused_interaction};
 use crate::runtime::{
     AgentSession, CancellationToken, EditorBuffers, InteractionResponse, RawImageContent,
     RunConfig, SessionId, SessionReadHandle, ToolFileSystemFuture,
@@ -452,6 +452,21 @@ async fn forward_interactions(
     let mut pending = HashMap::<u64, PendingInteraction>::new();
     let mut responses = JoinSet::new();
     let id_text = id.to_string();
+    let answer = |key: u64, response: InteractionResponse| {
+        if answers.send((key, response)).is_err() {
+            return false;
+        }
+        // A turn in progress sends the answer itself; once the session is
+        // idle, as after a turn that left a question open, this sends it
+        // without waiting for the next one.
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            if let Some(client) = client.lock().await.as_mut() {
+                let _ = client.flush_answers().await;
+            }
+        });
+        true
+    };
     loop {
         tokio::select! {
             biased;
@@ -468,6 +483,9 @@ async fn forward_interactions(
                         let cancel = request.cancellation_handle();
                         let task = responses.spawn(async move { (key, request.block_task().await) });
                         pending.insert(key, PendingInteraction { call, cancel, task });
+                    } else {
+                        // The editor cannot ask this, so no answer will come.
+                        answer(key, refused_interaction(&request.kind));
                     }
                 }
                 Some(TerminalInteraction::Withdrawn(key)) => {
@@ -485,19 +503,7 @@ async fn forward_interactions(
                 if let Ok((key, result)) = result
                     && let Some(interaction) = pending.remove(&key)
                 {
-                    let response = interaction.call.resolve(result.as_ref().ok());
-                    let accepted = response.is_some_and(|response| answers.send((key, response)).is_ok());
-                    if accepted {
-                        // A turn in progress sends the answer itself; once the
-                        // session is idle, as after a turn that left a question
-                        // open, this sends it without waiting for the next one.
-                        let client = Arc::clone(&client);
-                        tokio::spawn(async move {
-                            if let Some(client) = client.lock().await.as_mut() {
-                                let _ = client.flush_answers().await;
-                            }
-                        });
-                    }
+                    let accepted = answer(key, interaction.call.resolve(result.as_ref().ok()));
                     if let Some(update) = interaction.call.finish(accepted) {
                         let _ = notify(&connection, id, update);
                     }

@@ -11,7 +11,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::TerminalInteraction;
-use crate::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
+use crate::protocol::{InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord};
 use crate::remote::{RemoteSessionReader, RemoteSessionWriter};
 use crate::runtime::{AgentEvent, InteractionResponse};
 
@@ -198,14 +198,7 @@ impl PromptClient {
             let record = match next {
                 Next::Record(record) => record,
                 Next::Answer(interaction_id, response) => {
-                    self.writer
-                        .send_record(RpcInputRecord::Command(RpcCommand::ReplyInteraction {
-                            id: None,
-                            interaction_id,
-                            response,
-                        }))
-                        .await
-                        .context("send an answer to the headless Core")?;
+                    self.answer(interaction_id, response).await?;
                     continue;
                 }
                 Next::Cancelled => {
@@ -243,13 +236,7 @@ impl PromptClient {
                         return Ok(());
                     }
                 }
-                RpcOutputRecord::InteractionRequest(request) => {
-                    if let Some(terminal) = &self.terminal {
-                        let _ = terminal
-                            .requests
-                            .send(TerminalInteraction::Request(Box::new(request)));
-                    }
-                }
+                RpcOutputRecord::InteractionRequest(request) => self.ask(request).await?,
                 RpcOutputRecord::InteractionResolved(resolved) => {
                     if let Some(terminal) = &self.terminal {
                         let _ = terminal
@@ -259,6 +246,36 @@ impl PromptClient {
                 }
             }
         }
+    }
+
+    /// Hand `request` to whoever answers the conversation's requests. When
+    /// they are gone it is refused, because the run would wait forever for an
+    /// answer that nobody can give.
+    async fn ask(&mut self, request: InteractionRequestMessage) -> Result<()> {
+        let Some(terminal) = &self.terminal else {
+            return Ok(());
+        };
+        let interaction_id = request.id;
+        let refusal = super::refused_interaction(&request.kind);
+        if terminal
+            .requests
+            .send(TerminalInteraction::Request(Box::new(request)))
+            .is_ok()
+        {
+            return Ok(());
+        }
+        self.answer(interaction_id, refusal).await
+    }
+
+    async fn answer(&mut self, interaction_id: u64, response: InteractionResponse) -> Result<()> {
+        self.writer
+            .send_record(RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                id: None,
+                interaction_id,
+                response,
+            }))
+            .await
+            .context("send an answer to the headless Core")
     }
 
     /// Send `command` and return its reply. Answers to approvals and
@@ -298,14 +315,7 @@ impl PromptClient {
             .as_mut()
             .and_then(|terminal| terminal.answers.try_recv().ok())
         {
-            self.writer
-                .send_record(RpcInputRecord::Command(RpcCommand::ReplyInteraction {
-                    id: None,
-                    interaction_id,
-                    response,
-                }))
-                .await
-                .context("send an answer to the headless Core")?;
+            self.answer(interaction_id, response).await?;
         }
         Ok(())
     }
@@ -335,14 +345,7 @@ impl PromptClient {
             };
             match next {
                 Err((interaction_id, response)) => {
-                    self.writer
-                        .send_record(RpcInputRecord::Command(RpcCommand::ReplyInteraction {
-                            id: None,
-                            interaction_id,
-                            response,
-                        }))
-                        .await
-                        .context("send an answer to the headless Core")?;
+                    self.answer(interaction_id, response).await?;
                 }
                 Ok(record) => match record
                     .context("read from the headless Core")?
@@ -353,13 +356,7 @@ impl PromptClient {
                     {
                         return Ok(response);
                     }
-                    RpcOutputRecord::InteractionRequest(request) => {
-                        if let Some(terminal) = &self.terminal {
-                            let _ = terminal
-                                .requests
-                                .send(TerminalInteraction::Request(Box::new(request)));
-                        }
-                    }
+                    RpcOutputRecord::InteractionRequest(request) => self.ask(request).await?,
                     RpcOutputRecord::InteractionResolved(resolved) => {
                         if let Some(terminal) = &self.terminal {
                             let _ = terminal

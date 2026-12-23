@@ -75,10 +75,11 @@ Unanswered questions appear as `(no answer)`. Blocking tool details store
 CodeMode scripts awaiting `tools.ask(...)` receive
 `{"answers": [{"question", "selected", "text"}]}`.
 
-Cancelling a blocking call cancels the active turn. Dismissing a non-blocking
-form leaves the questions unanswered. Calls fail when no interactive frontend
-is attached; non-blocking calls also fail in one-shot runs that cannot accept
-later messages.
+Cancelling a blocking call in the TUI cancels the active turn. Elsewhere,
+dismissing its questions fails the call and the turn goes on. Dismissing a
+non-blocking form leaves the questions unanswered. Calls fail when no
+interactive frontend is attached; non-blocking calls also fail in one-shot runs
+that cannot accept later messages.
 
 `ask` is read-only and requires no permission prompt, including in plan mode
 and `read-only` sessions.
@@ -132,7 +133,11 @@ questions* (`Answers sent` shows until a busy agent processes them).
 - **Line prompt** (`vanora -p` with a TTY): questions print one at a time with
   numbered options. Reply with a number (comma-separated for multi-select), an
   option label, or free text. Numbers within the option count select by
-  position; other numbers can match a label.
+  position; other numbers can match a label. Once the input has ended, open and
+  later questions are dismissed and approvals are denied.
+- **Editors** ([acp.md](acp.md)): questions open as a form. Declining the form
+  dismisses them. An editor that cannot show forms prints the first question as
+  a message and dismisses them at once; answer in your next prompt.
 - **Chat bridges** (`vanora im`): single-choice single-question forms render as
   buttons where supported, plus `/answer <request> <text>` for free text. Other
   forms use `/answer <request>` followed by one line per question.
@@ -167,7 +172,10 @@ option labels; `text` holds free text; either may be omitted):
  "response":{"type":"answers","value":[{"selected":["Postgres"]},{"selected":["Auth","Webhooks"],"text":"and a CSV export"}]}}
 ```
 
-A mismatched answer count, unknown label, or multiple labels on a single-choice
+An empty list (`"value":[]`) dismisses the questions: a blocking call fails, and
+a non-blocking one stays unanswered.
+
+Any other answer count, an unknown label, or multiple labels on a single-choice
 question returns `wrong_kind` and leaves the request pending.
 
 Single-string replies (`{"type":"answer","value":"..."}`) are also accepted and

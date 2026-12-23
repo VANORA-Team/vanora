@@ -9,7 +9,6 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     env,
     future::Future,
-    io::{self, Read},
     path::{Path, PathBuf},
     pin::Pin,
     process::ExitCode,
@@ -24,8 +23,8 @@ use crate::runtime::{
     ThinkingSelection,
     mcp_server::{
         DEFAULT_MAX_CONCURRENCY, MCP_SERVER_DEPTH_ENV, McpAgentBackend, McpCallContext,
-        McpLogLevel, McpSessionMode, McpSessionOutcome, McpToolOutcome, VanoraReplyRequest,
-        VanoraToolRequest, sandbox_exceeds_ceiling, serve_stdio,
+        McpLogLevel, McpSessionMode, McpSessionOutcome, McpSessionRequest, McpToolOutcome,
+        VanoraReplyRequest, VanoraToolRequest, sandbox_exceeds_ceiling, serve_stdio,
     },
     permissions::{ApprovalPolicy, PermissionPreset, SandboxMode},
     session_working_directory,
@@ -33,17 +32,14 @@ use crate::runtime::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
-use tokio::{
-    io::{AsyncWriteExt, BufReader},
-    sync::Mutex as AsyncMutex,
-};
+use tokio::{io::BufReader, sync::Mutex as AsyncMutex};
 
 use crate::cli::{
     Args, RunConfigMode, RuntimeArgs, assistant_message_text, build_run_config,
     headless_core::{HeadlessCore, HeadlessResources},
     headless_prompts::{PromptClient, RunEvents},
     load_workspace_settings, refresh_model_catalog_for_run_config, restore_session_model_selection,
-    user_config_dir, workspace_resource_options,
+    spawn_stdin_reader, user_config_dir, workspace_resource_options,
 };
 use crate::runtime::{
     PromptTemplates, RunConfig, SessionDefaults, SkillCatalog, plugins::PluginManager,
@@ -104,33 +100,6 @@ pub(super) async fn run(args: Args) -> Result<ExitCode> {
         .await
         .context("serve Model Context Protocol")?;
     Ok(ExitCode::SUCCESS)
-}
-
-/// Forward blocking stdin reads from a detached OS thread so dropping the Tokio
-/// runtime on disconnect never blocks waiting for `tokio::io::stdin` workers.
-fn spawn_stdin_reader() -> tokio::io::DuplexStream {
-    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
-    let handle = tokio::runtime::Handle::current();
-    std::thread::Builder::new()
-        .name("vanora-mcp-stdin".into())
-        .spawn(move || {
-            let stdin = io::stdin();
-            let mut locked = stdin.lock();
-            let mut buffer = [0_u8; 8 * 1024];
-            loop {
-                match locked.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => {
-                        if handle.block_on(writer.write_all(&buffer[..count])).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = handle.block_on(writer.shutdown());
-        })
-        .expect("spawn MCP stdin reader thread");
-    reader
 }
 
 fn resolve_ceiling_sandbox(args: &RuntimeArgs) -> Result<SandboxMode> {
@@ -327,14 +296,17 @@ impl McpAgentBackend for CliMcpBackend {
                 ));
             }
             let mode = request.mode.unwrap_or_default();
+            let requested = McpSessionRequest {
+                sandbox: request.sandbox,
+                developer_instructions: request
+                    .developer_instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned),
+            };
             let opened = self
-                .open_new_session(
-                    cwd,
-                    sandbox,
-                    mode,
-                    request.model.as_deref(),
-                    request.developer_instructions.as_deref(),
-                )
+                .open_new_session(cwd, sandbox, mode, request.model.as_deref(), &requested)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
             let served = self
@@ -502,16 +474,12 @@ impl CliMcpBackend {
         sandbox: SandboxMode,
         mode: McpSessionMode,
         model_override: Option<&str>,
-        developer_instructions: Option<&str>,
+        requested: &McpSessionRequest,
     ) -> Result<OpenedMcpSession> {
         let user_dir = user_config_dir()?;
         let mut args = self.session_runtime_args(&cwd, Some(sandbox));
-        if let Some(instructions) = developer_instructions
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            args.append_system_prompt.push(instructions.to_owned());
-        }
+        args.append_system_prompt
+            .extend(requested.developer_instructions.clone());
         let trusted = self.workspace_trusted(&cwd, &user_dir)?;
         let options = workspace_resource_options(&args, user_dir.clone());
         let resources = if self.nested_mcp_depth {
@@ -546,6 +514,7 @@ impl CliMcpBackend {
         };
         resources.install(&mut agent);
         agent.hold_session_writer()?;
+        requested.record(&agent)?;
         agent.set_workspace_resource_options(options);
         agent.enable_session_search();
 
@@ -576,9 +545,17 @@ impl CliMcpBackend {
         let recorded_cwd = session_working_directory(&snapshot);
         let cwd = resolve_session_cwd(&self.root_dir, recorded_cwd.as_deref())
             .map_err(|message| anyhow::anyhow!("{message}"))?;
+        // The session keeps the sandbox and the instructions it was started
+        // with, unless this server allows less.
+        let requested = McpSessionRequest::recorded(&snapshot)?;
+        let sandbox = requested
+            .sandbox
+            .filter(|sandbox| !sandbox_exceeds_ceiling(*sandbox, self.max_sandbox));
 
         let user_dir = user_config_dir()?;
-        let mut args = self.session_runtime_args(&cwd, None);
+        let mut args = self.session_runtime_args(&cwd, sandbox);
+        args.append_system_prompt
+            .extend(requested.developer_instructions);
         args.session = Some(id.to_string());
         restore_session_model_selection(&mut args, &self.store, id)?;
         let trusted = self.workspace_trusted(&cwd, &user_dir)?;
@@ -608,10 +585,11 @@ impl CliMcpBackend {
         let core_config = config.clone();
         let mut agent = AgentSession::resume_with_exclusive_writer(config, self.store.clone(), id)?;
         // Clamp any restored session whose saved sandbox was wider than this
-        // server's startup ceiling.
-        if sandbox_exceeds_ceiling(agent.sandbox_mode(), self.max_sandbox) {
+        // server's startup ceiling, or than the caller that started it asked for.
+        let ceiling = sandbox.unwrap_or(self.max_sandbox);
+        if sandbox_exceeds_ceiling(agent.sandbox_mode(), ceiling) {
             let mut axes = agent.permission_axes();
-            axes.sandbox_mode = self.max_sandbox;
+            axes.sandbox_mode = ceiling;
             if self.runtime.approval_policy.is_none() && self.runtime.permission_preset.is_none() {
                 axes.approval = ApprovalPolicy::Never;
             }

@@ -394,6 +394,9 @@ impl InteractionClient {
         withdraw.armed = false;
 
         ensure_response_matches(id, &expected_kind, &response)?;
+        if is_dismissal(&expected_kind, &response) {
+            return Err(anyhow!("the question was dismissed without an answer"));
+        }
         // An answer is input of the active run, whichever tool or plugin asked.
         // A background agent gets its answers itself, whatever run is active.
         if matches!(expected_kind, InteractionKind::Question { .. })
@@ -513,6 +516,7 @@ impl InteractionRequest {
         author: Option<crate::protocol::MessageAuthor>,
     ) -> Result<()> {
         self.validate_response(&response)?;
+        let dismissed = is_dismissal(&self.kind, &response);
         match self.responder {
             InteractionResponder::Waiting(responder) => {
                 responder.send((response, author)).map_err(|_| {
@@ -522,6 +526,9 @@ impl InteractionRequest {
                     )
                 })
             }
+            // The agent did not wait for this question, so there is no call to
+            // fail and nothing to tell it.
+            InteractionResponder::Deferred { .. } if dismissed => Ok(()),
             InteractionResponder::Deferred { target, .. } => {
                 let Some(questions) = self.kind.questions() else {
                     return Err(anyhow!("only questions can be answered asynchronously"));
@@ -541,11 +548,21 @@ impl InteractionRequest {
     }
 }
 
+/// Whether `response` closes a question without answering it. Its list of
+/// answers is empty, which fits no form.
+fn is_dismissal(kind: &InteractionKind, response: &InteractionResponse) -> bool {
+    matches!(kind, InteractionKind::Question { .. })
+        && matches!(response, InteractionResponse::Answers(answers) if answers.is_empty())
+}
+
 fn ensure_response_matches(
     id: u64,
     kind: &InteractionKind,
     response: &InteractionResponse,
 ) -> Result<()> {
+    if is_dismissal(kind, response) {
+        return Ok(());
+    }
     if let (
         InteractionKind::Permission { prefix_rule, .. },
         InteractionResponse::Permission(decision),
@@ -653,6 +670,39 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_of_answers_dismisses_a_question() {
+        use futures_util::FutureExt as _;
+
+        let queue = AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        let (client, mut receiver) = InteractionClient::channel();
+        let client = client.attach_queue(queue.clone());
+        let questions = vec![AskQuestion::free_text("Which color?")];
+        let mut dismiss = async || {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("expected a question");
+            };
+            request
+                .respond(InteractionResponse::Answers(Vec::new()))
+                .expect("a question can be dismissed");
+        };
+
+        // A call that waits for the answer fails instead of getting one.
+        let (answer, ()) = tokio::join!(
+            client.request(InteractionKind::ask(questions.clone())),
+            dismiss()
+        );
+        assert!(answer.is_err(), "{answer:?}");
+
+        // Nobody waits for a posted question, so its session hears nothing.
+        client
+            .defer_questions(questions, None)
+            .expect("post the question");
+        dismiss().await;
+        assert!(queue.next_background_input().now_or_never().is_none());
     }
 
     // An answer steers the run that waits for it, but not one that is only

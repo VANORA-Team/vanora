@@ -60,6 +60,12 @@ async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() 
     let (sent, mut replies) = mpsc::unbounded_channel();
     let api = Router::new()
         .route(
+            "/{bot}/getMe",
+            post(|| async {
+                Json(json!({"ok": true, "result": {"id": 1, "username": "VanoraBot"}}))
+            }),
+        )
+        .route(
             "/{bot}/getUpdates",
             post(
                 move |axum::extract::Path(bot): axum::extract::Path<String>| async move {
@@ -103,6 +109,7 @@ async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() 
             "from":{"id":sender}, "text":"/status"});
         if let Some(thread) = thread {
             message["message_thread_id"] = json!(thread);
+            message["is_topic_message"] = json!(true);
         }
         message
     };
@@ -157,6 +164,12 @@ async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() 
             anonymous["sender_chat"] = json!({"id":-200,"type":"supergroup"});
             let mut missing_topic = group(-200, None, 42);
             missing_topic["is_topic_message"] = json!(true);
+            let mut other_bot = group(-200, None, 42);
+            other_bot["text"] = json!("/status@OtherBot");
+            // Telegram gives a reply chain a thread ID, but it is no topic.
+            let mut reply_chain = group(-200, None, 42);
+            reply_chain["message_thread_id"] = json!(77);
+            reply_chain["text"] = json!("/status@vanorabot");
             for (id, message) in [
                 (4, group(-100, Some(8), 42)),
                 (5, group(-300, None, 42)),
@@ -165,7 +178,9 @@ async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() 
                 (8, missing_topic),
                 (9, group(-100, Some(7), 999)),
                 (10, group(-100, Some(7), 43)),
-                (11, dm("Polling marker")),
+                (11, other_bot),
+                (12, reply_chain),
+                (13, dm("Polling marker")),
             ] {
                 update(id, message).await;
             }
@@ -181,6 +196,17 @@ async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() 
             let response = next_reply(&mut replies).await;
             assert_eq!(response["chat_id"], "-100");
             assert_eq!(response["message_thread_id"], 7);
+            assert!(response["text"].as_str().unwrap().contains("**Status**"));
+            let record = receive(
+                &mut inbound,
+                "12".to_owned(),
+                "a command for another bot must not reach the bridge",
+            )
+            .await;
+            bridge.ingest(record).await.unwrap();
+            let response = next_reply(&mut replies).await;
+            assert_eq!(response["chat_id"], "-200");
+            assert!(response.get("message_thread_id").is_none());
             assert!(response["text"].as_str().unwrap().contains("**Status**"));
         } else {
             update(1, group(-100, Some(7), 42)).await;
@@ -213,10 +239,8 @@ async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() 
             "document":{"markdown":"Do not send","buttons":[],"attachments":[]}
         }))
         .unwrap();
-        assert!(
-            bridge.channels()[0].send(post).await.is_err(),
-            "reject the group destination"
-        );
+        let refused = bridge.channels()[0].send(post).await.unwrap();
+        assert!(!refused.ok, "reject the group destination");
         assert!(
             replies.try_recv().is_err(),
             "only authorized messages receive replies"
@@ -340,6 +364,52 @@ async fn a_prompt_creates_one_session_streams_and_ignores_redelivery() {
         "/new rebound the chat to a fresh session: {current:?}"
     );
 
+    harness.stop().await;
+}
+
+/// A chat can outlive its session. The next prompt still gets its answer, from
+/// a new session.
+#[tokio::test]
+async fn a_prompt_in_a_chat_whose_session_is_gone_starts_a_new_one() {
+    let requests = ModelRequests::default();
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(slow_text_reply))
+        .with_state(requests.clone());
+    let mut harness = Harness::start(routes, PermissionMode::default()).await;
+    vanora_core::im::state::State::open(&harness.directory.join("state.sqlite"))
+        .expect("open the bridge state")
+        .bind(
+            "echo",
+            "echo-chat",
+            "",
+            "00000000-0000-4000-8000-000000000000",
+        )
+        .expect("bind the chat to a session that does not exist");
+
+    harness.ingest("m1", "Please answer the question.").await;
+    harness
+        .wait_for("the final assistant text", |actions| {
+            actions
+                .iter()
+                .any(|action| action["type"] == "edit" && final_text(action))
+        })
+        .await;
+    assert_eq!(
+        requests.lock().expect("requests").len(),
+        1,
+        "one model call"
+    );
+    let notices: Vec<_> = harness
+        .actions()
+        .into_iter()
+        .filter_map(|action| action["document"]["markdown"].as_str().map(str::to_owned))
+        .filter(|markdown| markdown.contains("session"))
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].starts_with("The previous session no longer exists. Started session"),
+        "{notices:?}"
+    );
     harness.stop().await;
 }
 

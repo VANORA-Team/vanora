@@ -8,7 +8,7 @@ use vanora_plugin_sdk::channel::{
     ActionEvent, AttachmentKind, ChatKind, ChatRef, MessageEvent, Sender,
 };
 
-use crate::telegram::{BotUser, CallbackQuery, Chat, Message, MessageDocument, PhotoSize, User};
+use crate::telegram::{BotUser, CallbackQuery, Message, MessageDocument, PhotoSize, User};
 
 /// Telegram refuses bot downloads of files larger than this.
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
@@ -78,7 +78,7 @@ pub fn message_event(
     }
     let event = MessageEvent {
         event_id: update_id.to_string(),
-        chat: chat_ref(&message.chat, message.message_thread_id),
+        chat: chat_ref(message),
         sender: sender(message.from.as_ref()),
         message_id: Some(message.message_id.to_string()),
         text,
@@ -107,7 +107,7 @@ pub fn action_event(query: &CallbackQuery) -> Option<ActionEvent> {
     Some(ActionEvent {
         event_id: query.id.clone(),
         action_id: query.id.clone(),
-        chat: chat_ref(&message.chat, message.message_thread_id),
+        chat: chat_ref(message),
         sender: sender(Some(&query.from)),
         message_id: Some(message.message_id.to_string()),
         value: data.to_owned(),
@@ -115,10 +115,34 @@ pub fn action_event(query: &CallbackQuery) -> Option<ActionEvent> {
     })
 }
 
-fn chat_ref(chat: &Chat, thread_id: Option<i64>) -> ChatRef {
+/// Whether a group message is a command for another bot, such as
+/// `/status@other_bot`. The bots of a group can all see it.
+pub fn names_another_bot(event: &MessageEvent, bot: &BotUser) -> bool {
+    let is_name = |name: &str| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let addressee = event
+        .text
+        .trim()
+        .strip_prefix('/')
+        .and_then(|command| command.split(char::is_whitespace).next())
+        .and_then(|command| command.split_once('@'));
+    match (addressee, bot.username.as_deref()) {
+        (Some((command, name)), Some(username)) if event.chat.kind != ChatKind::Dm => {
+            is_name(command) && is_name(name) && !name.eq_ignore_ascii_case(username)
+        }
+        _ => false,
+    }
+}
+
+fn chat_ref(message: &Message) -> ChatRef {
+    let chat = &message.chat;
     ChatRef {
         id: chat.id.to_string(),
-        thread_id: thread_id.map(|id| id.to_string()),
+        thread_id: message
+            .message_thread_id
+            .filter(|_| message.is_topic_message)
+            .map(|id| id.to_string()),
         kind: chat_kind(&chat.kind),
         title: chat
             .title
@@ -386,24 +410,42 @@ mod tests {
     }
 
     #[test]
-    fn topic_messages_carry_the_thread_id() {
-        let fixture = serde_json::json!({
-            "update_id": 11,
-            "message": {
-                "message_id": 70,
-                "date": 20,
-                "text": "in a topic",
-                "message_thread_id": 4242,
-                "is_topic_message": true,
-                "from": { "id": 77, "first_name": "Ada" },
-                "chat": { "id": -42, "type": "supergroup", "title": "Team" }
-            }
-        });
-        let update = update(fixture);
-        let message = update.message.as_ref().expect("message");
-        let (event, _) = message_event(update.update_id, message, &bot());
-        assert_eq!(event.chat.thread_id.as_deref(), Some("4242"));
-        assert_eq!(event.chat.kind, ChatKind::Group);
+    fn only_topic_messages_carry_the_thread_id() {
+        for topic in [true, false] {
+            let fixture = serde_json::json!({
+                "update_id": 11,
+                "message": {
+                    "message_id": 70,
+                    "date": 20,
+                    "text": "in a topic or a reply chain",
+                    "message_thread_id": 4242,
+                    "is_topic_message": topic,
+                    "from": { "id": 77, "first_name": "Ada" },
+                    "chat": { "id": -42, "type": "supergroup", "title": "Team" }
+                }
+            });
+            let update = update(fixture);
+            let message = update.message.as_ref().expect("message");
+            let (event, _) = message_event(update.update_id, message, &bot());
+            assert_eq!(event.chat.thread_id.as_deref(), topic.then_some("4242"));
+            assert_eq!(event.chat.kind, ChatKind::Group);
+        }
+    }
+
+    #[test]
+    fn group_commands_can_name_another_bot() {
+        for (text, another) in [
+            ("/status", false),
+            ("/status@VanoraBot now", false),
+            ("/status@OtherBot now", true),
+            ("/mail me@example.com", false),
+            ("ask @OtherBot", false),
+        ] {
+            let update = group_message(text);
+            let message = update.message.as_ref().expect("message");
+            let (event, _) = message_event(update.update_id, message, &bot());
+            assert_eq!(names_another_bot(&event, &bot()), another, "{text}");
+        }
     }
 
     #[test]
@@ -557,7 +599,8 @@ mod tests {
                     "message_id": 80,
                     "date": 30,
                     "chat": { "id": -42, "type": "supergroup", "title": "Team" },
-                    "message_thread_id": 4242
+                    "message_thread_id": 4242,
+                    "is_topic_message": true
                 }
             }
         });

@@ -2219,7 +2219,8 @@ pub enum InteractionKind {
 pub enum InteractionResponse {
     /// A typed reply to a question, read the way a line prompt reads it.
     Answer(String),
-    /// One answer per question of a form, in order.
+    /// One answer per question of a form, in order. An empty list dismisses
+    /// the form, which fails a call that waits for it.
     Answers(Vec<AskAnswer>),
     Permission(PermissionDecision),
     Plan(PlanDecision),

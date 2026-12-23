@@ -504,6 +504,7 @@ impl Poller {
         if let Some(message) = &update.message {
             let (event, media) = update::message_event(update.update_id, message, &self.bot);
             if self.filter.admits_message(&event)
+                && !update::names_another_bot(&event, &self.bot)
                 && (!event.text.trim().is_empty() || !media.is_empty())
             {
                 self.stage(PendingUpdate::Message {

@@ -256,8 +256,25 @@ async fn starts_session_continues_in_memory_and_rehydrates_across_process_restar
             third_body.contains("Cold follow-up after restart"),
             "{third_body}"
         );
+        assert!(third_body.contains("Answer like a pirate"), "{third_body}");
         reply(
             &mut third_socket,
+            vec![json!({"role": "assistant", "tool_calls": [{
+                "index": 0,
+                "id": "write",
+                "type": "function",
+                "function": {
+                    "name": "write",
+                    "arguments": json!({"path": "written.txt", "content": "text"}).to_string()
+                }
+            }]})],
+            "tool_calls",
+        )
+        .await;
+        let (mut fourth_socket, _) = listener.accept().await.unwrap();
+        request_body(&mut fourth_socket).await;
+        reply(
+            &mut fourth_socket,
             vec![json!({"role": "assistant", "content": "Third turn completed."})],
             "stop",
         )
@@ -284,7 +301,8 @@ async fn starts_session_continues_in_memory_and_rehydrates_across_process_restar
                 "name": "vanora",
                 "arguments": {
                     "prompt": "Initial delegated task",
-                    "mode": "plan"
+                    "sandbox": "read-only",
+                    "developerInstructions": "Answer like a pirate"
                 },
                 "_meta": {"progressToken": "p-1"}
             }),
@@ -353,6 +371,8 @@ async fn starts_session_continues_in_memory_and_rehydrates_across_process_restar
         third_call["result"]["structuredContent"]["content"],
         "Third turn completed."
     );
+    // The new process may write to the workspace, the session still may not.
+    assert!(!project.path().join("written.txt").exists());
     restarted.close_process().await;
     provider.await.unwrap();
 }
@@ -530,7 +550,7 @@ async fn runs_distinct_sessions_concurrently_and_rejects_same_session_collision(
         .request(
             "par-a",
             "tools/call",
-            json!({"name": "vanora", "arguments": {"prompt": "Parallel task A"}}),
+            json!({"name": "vanora", "arguments": {"prompt": "Parallel task A", "mode": "plan"}}),
         )
         .await;
     client

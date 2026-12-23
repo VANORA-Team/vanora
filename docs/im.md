@@ -346,8 +346,11 @@ command arguments; it cannot redirect, authorize, or answer a request.
 ## Using the bot
 
 The first message in a chat (or forum topic/thread) creates and binds a
-session. In unconfigured group chats, the bot responds only when mentioned,
-replied to, or sent a command (`/command@BotName` is supported).
+session. If that session no longer exists later, because it was deleted or never
+got a message, the next message starts and binds a new one and the bot says so.
+In unconfigured group chats, the bot responds only when mentioned, replied to,
+or sent a command (`/command@BotName` is supported). In Telegram groups it
+ignores commands that name another bot.
 
 | Command | Action |
 | --- | --- |
@@ -537,6 +540,10 @@ stops the channel. For a failure that may pass, use `Inbound::Failed`.
 - Exited adapters restart with backoff and must report the same instance name.
 - Outbound posts and edits persist in SQLite until acknowledged and retry after
   a crash using adapter rate limits (coalescing to the latest edit per message).
+  While the platform is out of reach they wait, and go out in order once it is
+  back: at most the 50 latest posts of a chat, and none older than a day. A post
+  that a standalone adapter keeps failing gives way to the next one after about
+  15 minutes. A post that may already have been published is not sent again.
 - Built-in chat sends the final text. A standalone adapter can stream by
   editing messages or post a placeholder followed by the final reply.
 - Long messages split using the adapter's text unit, repeating code fences when

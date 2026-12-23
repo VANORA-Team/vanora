@@ -74,6 +74,10 @@ pub struct Message {
     pub chat: Chat,
     #[serde(default)]
     pub message_thread_id: Option<i64>,
+    /// Whether `message_thread_id` names a topic. Reply chains outside of
+    /// topics have one too, but Telegram refuses it for new messages.
+    #[serde(default)]
+    pub is_topic_message: bool,
     #[serde(default)]
     pub reply_to_message: Option<Box<Message>>,
     #[serde(default)]

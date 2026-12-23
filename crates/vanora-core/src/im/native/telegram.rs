@@ -71,11 +71,14 @@ impl Telegram {
             "private" if chat > 0 => Some((ChatKind::Dm, None)),
             "group" | "supergroup" if chat < 0 && message["sender_chat"].is_null() => {
                 // Telegram may supply a placeholder `from` for messages sent as a chat.
-                // Missing or malformed topic IDs must not be treated as the group root.
-                let thread_id = match message.get("message_thread_id") {
-                    Some(value) => Some(value.as_i64().filter(|id| *id > 0)?.to_string()),
-                    None if message["is_topic_message"] == true => return None,
-                    None => None,
+                // Reply chains outside of topics have a thread ID too, but Telegram
+                // refuses it as the topic of an answer. Missing or malformed topic
+                // IDs must not be treated as the group root.
+                let thread_id = if message["is_topic_message"] == true {
+                    let id = message["message_thread_id"].as_i64();
+                    Some(id.filter(|id| *id > 0)?.to_string())
+                } else {
+                    None
                 };
                 self.allows_group(&chat.to_string(), thread_id.as_deref())
                     .then_some((ChatKind::Group, thread_id))
@@ -104,6 +107,8 @@ impl Telegram {
         tx: mpsc::Sender<MessageEvent>,
         status: Status,
     ) -> Result<()> {
+        let me = self.call("getMe", json!({})).await?;
+        let username = me["result"]["username"].as_str();
         let mut offset = 0;
         // Check readiness without waiting for a message or a long poll to expire.
         let mut timeout = 0;
@@ -136,6 +141,8 @@ impl Telegram {
                     )
                     && !text.trim().is_empty()
                     && let Some((kind, thread_id)) = self.inbound_address(message, chat)
+                    && !(kind == ChatKind::Group
+                        && username.is_some_and(|name| names_another_bot(text, name)))
                 {
                     let mut event = dm(
                         id.to_string(),
@@ -168,4 +175,19 @@ impl Telegram {
         self.call("sendMessage", body).await?;
         Ok(())
     }
+}
+
+/// Whether `text` is a command for a bot other than `username`, such as
+/// `/status@other_bot`. The bots of a group can all see it.
+fn names_another_bot(text: &str, username: &str) -> bool {
+    let is_name = |name: &str| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    text.trim()
+        .strip_prefix('/')
+        .and_then(|command| command.split(char::is_whitespace).next())
+        .and_then(|command| command.split_once('@'))
+        .is_some_and(|(command, name)| {
+            is_name(command) && is_name(name) && !name.eq_ignore_ascii_case(username)
+        })
 }

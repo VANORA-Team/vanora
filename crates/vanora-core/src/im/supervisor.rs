@@ -134,6 +134,9 @@ struct ChannelShared {
 
 struct Outbound {
     record: BridgeRecord,
+    /// Told when a connection takes the action. This fails once the caller
+    /// has given up, and then the action must not be sent any more.
+    taken: oneshot::Sender<()>,
     reply: oneshot::Sender<Result<ActionReply>>,
 }
 
@@ -244,27 +247,40 @@ impl Channel {
     /// A disconnected adapter fails the waiting call instead of leaving it
     /// pending. The caller owns retry policy. When the action may have reached
     /// the adapter but no reply arrived, the error carries [`OutcomeUnknown`].
+    /// After any other error the action did not reach the adapter and never
+    /// will.
     pub async fn send(&self, record: BridgeRecord) -> Result<ActionReply> {
         let id = record
             .action_id()
             .context("bridge record has no action id")?
             .to_owned();
+        let (taken, mut was_taken) = oneshot::channel();
         let (reply, received) = oneshot::channel();
         self.outbound
-            .send(Outbound { record, reply })
+            .send(Outbound {
+                record,
+                taken,
+                reply,
+            })
             .await
             .map_err(|_| anyhow!("channel {:?} is closed", self.name))?;
-        match timeout(ACTION_TIMEOUT, received).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(outcome_unknown(format!(
+        let problem = match timeout(ACTION_TIMEOUT, received).await {
+            Ok(Ok(result)) => return result,
+            Ok(Err(_)) => format!(
                 "channel {:?} stopped before replying to action {id}",
                 self.name
-            ))),
-            Err(_) => Err(outcome_unknown(format!(
+            ),
+            Err(_) => format!(
                 "channel {:?} did not reply to action {id} within {}s",
                 self.name,
                 ACTION_TIMEOUT.as_secs()
-            ))),
+            ),
+        };
+        was_taken.close();
+        if was_taken.try_recv().is_ok() {
+            Err(outcome_unknown(problem))
+        } else {
+            Err(anyhow!("channel {:?} is not connected", self.name))
         }
     }
 }
@@ -538,7 +554,10 @@ impl Connection {
 
     pub async fn send(&mut self, record: BridgeRecord) -> Result<()> {
         match self {
-            Self::BuiltIn(account) => account.send(record),
+            Self::BuiltIn(account) => {
+                account.send(record);
+                Ok(())
+            }
             Self::External { stdin, .. } => write_record(stdin, &record).await,
         }
     }
@@ -790,6 +809,9 @@ async fn connect_once(
                     let _ = outbound.reply.send(Err(anyhow!("bridge record has no action id")));
                     continue;
                 };
+                if outbound.taken.send(()).is_err() {
+                    continue;
+                }
                 let write = timeout(WRITE_TIMEOUT, connection.send(outbound.record));
                 let Some(result) = until_shutdown(shutdown, write).await else {
                     shutting_down = true;
@@ -821,6 +843,21 @@ async fn connect_once(
         }
     };
 
+    // A built-in account that lost its connection for receiving can still
+    // learn how its posts end. Only a post without an answer is in doubt.
+    if !shutting_down && let Connection::BuiltIn(account) = &mut connection {
+        let finish = timeout(ACTION_TIMEOUT, async {
+            while !in_flight.is_empty() {
+                let Some(reply) = account.next_reply().await else {
+                    break;
+                };
+                if let Some(sender) = in_flight.remove(&reply.reply_to) {
+                    let _ = sender.send(Ok(reply));
+                }
+            }
+        });
+        shutting_down = until_shutdown(shutdown, finish).await.is_none();
+    }
     for (_, sender) in in_flight.drain() {
         let _ = sender.send(Err(outcome_unknown(format!(
             "adapter {:?} disconnected before replying",
@@ -986,12 +1023,27 @@ impl Channel {
         capabilities: Capabilities,
         spool_dir: PathBuf,
     ) -> (Self, Arc<Mutex<Vec<BridgeRecord>>>) {
+        Self::failing(capabilities, spool_dir, |_| None)
+    }
+
+    /// Like [`Self::accepting`], but an action that `fail` answers gets that
+    /// answer and is not collected.
+    pub(crate) fn failing(
+        capabilities: Capabilities,
+        spool_dir: PathBuf,
+        mut fail: impl FnMut(&BridgeRecord) -> Option<Result<ActionReply>> + Send + 'static,
+    ) -> (Self, Arc<Mutex<Vec<BridgeRecord>>>) {
         let (outbound, mut received) = mpsc::channel::<Outbound>(OUTBOUND_CAPACITY);
         let log = Arc::new(Mutex::new(Vec::new()));
         let records = log.clone();
         tokio::spawn(async move {
             let mut posted = 0u64;
             while let Some(outbound) = received.recv().await {
+                let _ = outbound.taken.send(());
+                if let Some(answer) = fail(&outbound.record) {
+                    let _ = outbound.reply.send(answer);
+                    continue;
+                }
                 let reply_to = outbound.record.action_id().unwrap_or_default().to_owned();
                 let message_id = match &outbound.record {
                     BridgeRecord::Post(_) => {
@@ -1054,6 +1106,7 @@ impl Channel {
                     BridgeRecord::Edit(edit) => Some(edit.message_id.clone()),
                     _ => None,
                 };
+                let _ = outbound.taken.send(());
                 started_signal.notify_waiters();
                 release_wait.notified().await;
                 records
@@ -1239,6 +1292,48 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    /// A caller that gives up learns whether the action can still take effect.
+    /// One that waited for a connection in vain must not be sent later.
+    #[tokio::test(start_paused = true)]
+    async fn an_action_that_no_connection_took_is_not_in_doubt() {
+        for taken in [false, true] {
+            let (outbound, mut queued) = mpsc::channel(1);
+            let channel = Channel {
+                name: "test".into(),
+                instance: "test".into(),
+                capabilities: Capabilities::minimal(1024),
+                spool_dir: PathBuf::new(),
+                outbound,
+                shared: Default::default(),
+            };
+            let record = serde_json::from_value(serde_json::json!({
+                "type": "post", "id": "a1", "chat": {"kind": "dm", "id": "chat"},
+                "document": {"markdown": "text", "buttons": [], "attachments": []}
+            }))
+            .expect("a post");
+            let connection = async {
+                let mut waiting = queued.recv().await.expect("the queued post");
+                if taken {
+                    waiting.taken.send(()).expect("the caller still waits");
+                } else {
+                    waiting.reply.closed().await;
+                    assert!(
+                        waiting.taken.send(()).is_err(),
+                        "sent after the caller left"
+                    );
+                }
+                waiting.reply.closed().await;
+            };
+            let (result, ()) = tokio::join!(channel.send(record), connection);
+            let error = result.expect_err("nobody replied");
+            assert_eq!(
+                error.downcast_ref::<OutcomeUnknown>().is_some(),
+                taken,
+                "{error:#}"
+            );
+        }
     }
 
     #[test]

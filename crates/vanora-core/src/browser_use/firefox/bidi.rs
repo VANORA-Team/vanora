@@ -5,7 +5,10 @@ use std::{collections::HashMap, time::Duration};
 use crate::protocol::browser_use::{ErrorCode, Failure};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout},
+};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
@@ -22,6 +25,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(super) struct Bidi {
     socket: Option<Socket>,
     next_id: u64,
+    /// While a page loads, the time by which its commands need a reply.
+    pub(super) deadline: Option<Instant>,
     epochs: HashMap<String, u64>,
 }
 
@@ -30,7 +35,7 @@ impl Bidi {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_MESSAGE_BYTES));
-        let (socket, _) = tokio::time::timeout(
+        let (socket, _) = timeout(
             CONNECT_TIMEOUT,
             connect_async_with_config(url.as_str(), Some(config), true),
         )
@@ -45,6 +50,7 @@ impl Bidi {
         let mut connection = Self {
             socket: Some(socket),
             next_id: 0,
+            deadline: None,
             epochs: HashMap::new(),
         };
         connection
@@ -69,13 +75,14 @@ impl Bidi {
 
     pub(super) async fn close(&mut self) {
         if let Some(mut socket) = self.socket.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
+            let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
         }
     }
 
     pub(super) fn poll_connected(&mut self) -> bool {
         // The idle socket can close while the driver's HTTP process is still
-        // alive. With exclusive access, there is no outstanding command reply.
+        // alive. With exclusive access, the only outstanding replies are those
+        // to commands that timed out.
         for _ in 0..32 {
             let Some(socket) = self.socket.as_mut() else {
                 return false;
@@ -84,12 +91,10 @@ impl Bidi {
                 None => break,
                 Some(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
                 Some(Some(Ok(Message::Text(text)))) => {
-                    if let Ok(event) = serde_json::from_str::<Value>(text.as_str())
-                        && event["type"] == "event"
-                    {
-                        self.observe(&event);
-                    } else {
-                        self.socket = None;
+                    match serde_json::from_str::<Value>(text.as_str()) {
+                        Ok(event) if event["type"] == "event" => self.observe(&event),
+                        Ok(reply) if reply["id"].as_u64().is_some_and(|id| id <= self.next_id) => {}
+                        _ => self.socket = None,
                     }
                 }
                 Some(Some(Ok(Message::Close(_)))) => {
@@ -122,30 +127,36 @@ impl Bidi {
             ));
         }
         // A dropped command future may leave a late acknowledgement on the socket.
-        // Only a matching, complete reply makes it safe to send another command.
-        let socket = self.socket.take().ok_or_else(|| {
+        // Only a matching, complete reply makes it safe to send another command,
+        // or a command that went out completely and timed out.
+        let mut socket = self.socket.take().ok_or_else(|| {
             Failure::new(ErrorCode::Disconnected, "Firefox BiDi connection is closed")
         })?;
-        tokio::time::timeout(COMMAND_TIMEOUT, self.exchange(socket, id, text))
+        timeout(COMMAND_TIMEOUT, socket.send(Message::Text(text.into())))
             .await
-            .map_err(|_| {
-                Failure::unknown(
-                    ErrorCode::TimedOut,
-                    format!("Firefox did not answer {method} before the deadline"),
-                )
-            })?
+            .map_err(|_| disconnected("Firefox does not read its BiDi connection"))?
+            .map_err(|err| disconnected(err.to_string()))?;
+        let limit = self.deadline.map_or(COMMAND_TIMEOUT, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let reply = match timeout(limit, self.receive(&mut socket, id)).await {
+            Ok(reply) => reply?,
+            Err(_) => Err(Failure::unknown(
+                ErrorCode::TimedOut,
+                format!("Firefox did not answer {method} before the deadline"),
+            )),
+        };
+        self.socket = Some(socket);
+        reply
     }
 
-    async fn exchange(
+    /// Read the reply to command `id`. The outer failure is one of the
+    /// connection, which cannot be used any more then.
+    async fn receive(
         &mut self,
-        mut socket: Socket,
+        socket: &mut Socket,
         id: u64,
-        text: String,
-    ) -> Result<Value, Failure> {
-        socket
-            .send(Message::Text(text.into()))
-            .await
-            .map_err(|err| disconnected(err.to_string()))?;
+    ) -> Result<Result<Value, Failure>, Failure> {
         loop {
             let text = match socket.next().await {
                 Some(Ok(Message::Text(text))) => text,
@@ -162,16 +173,20 @@ impl Bidi {
                 self.observe(&message);
                 continue;
             }
+            if message["id"].as_u64().is_some_and(|reply| reply < id) {
+                // An earlier command timed out before this.
+                continue;
+            }
             if message["id"].as_u64() != Some(id) {
                 return Err(invalid("Firefox returned an unmatched BiDi response"));
             }
-            let reply = match message["type"].as_str() {
-                Some("success") if message["result"].is_object() => Ok(message["result"].take()),
-                Some("error") => Err(remote_failure(&message)),
-                _ => return Err(invalid("Firefox returned a malformed BiDi response")),
+            return match message["type"].as_str() {
+                Some("success") if message["result"].is_object() => {
+                    Ok(Ok(message["result"].take()))
+                }
+                Some("error") => Ok(Err(remote_failure(&message))),
+                _ => Err(invalid("Firefox returned a malformed BiDi response")),
             };
-            self.socket = Some(socket);
-            return reply;
         }
     }
 
@@ -264,5 +279,48 @@ mod tests {
         assert_eq!(failure.code, ErrorCode::Disconnected);
         drop(connection);
         assert!(!matches!(peer.await.unwrap(), Some(Ok(Message::Text(_)))));
+    }
+
+    /// A slow page delays the reply to its navigation. The connection carries
+    /// further commands, and the late reply is not taken for one of theirs.
+    #[tokio::test]
+    async fn a_command_that_times_out_leaves_the_connection_usable() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ids = Vec::new();
+            for answered in [vec![0], vec![], vec![1, 2]] {
+                let command = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                ids.push(serde_json::from_str::<Value>(&command).unwrap()["id"].clone());
+                for command in answered {
+                    let reply = json!({
+                        "type": "success", "id": ids[command], "result": {"command": command},
+                    });
+                    socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+            socket.next().await
+        });
+        let mut connection = Bidi::connect(&url).await.unwrap();
+        connection.deadline = Some(Instant::now());
+        let slow = connection
+            .command("browsingContext.navigate", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(slow.code, ErrorCode::TimedOut);
+        assert!(connection.poll_connected());
+        connection.deadline = None;
+        let reply = connection
+            .command("browsingContext.getTree", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(reply["command"], 2);
+        drop(connection);
+        let _ = peer.await.unwrap();
     }
 }
