@@ -805,21 +805,26 @@ fn persisted_subagent_task_version() -> u32 {
 }
 
 /// Advisory lock serializing concurrent reads and writes to a shared `tasks.json`.
-struct StoreFileLock {
-    _file: std::fs::File,
+struct StoreFileLock(std::fs::File);
+
+impl Drop for StoreFileLock {
+    fn drop(&mut self) {
+        // Concurrent child processes may retain this file description until exec.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
 }
 
 impl StoreFileLock {
     fn acquire(store_path: &Path) -> Option<Self> {
         let file = Self::open(store_path).ok()?;
         fs2::FileExt::lock_exclusive(&file).ok()?;
-        Some(Self { _file: file })
+        Some(Self(file))
     }
 
     fn try_acquire(store_path: &Path) -> Result<Self> {
         let file = Self::open(store_path)?;
         match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self(file)),
             Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
                 bail!("subagent task store is busy; retry the resume")
             }
@@ -4606,6 +4611,9 @@ mod background_persistence_tests {
             })
         };
         let held = StoreFileLock::acquire(&path).unwrap();
+        // A child process that is just starting holds the same file until exec.
+        #[cfg(unix)]
+        let _inherited = held.0.try_clone().unwrap();
         let attempt_manager = manager.clone();
         let target = task_id.clone();
         let mut attempt = tokio::task::spawn_blocking(move || {
