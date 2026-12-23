@@ -62,7 +62,10 @@ impl RemotePeer {
 
     async fn provider_auth(&self, request: ProviderAuthRequest) -> Result<RemoteProviderAuthLogin> {
         let url = self.endpoint(&["v2", "provider-auth", "ws"])?;
-        let secure = url.scheme() == "https"
+        // What a local socket carries stays on this computer, although its URL
+        // names a host.
+        let secure = self.unix_socket.is_some()
+            || url.scheme() == "https"
             || match url.host() {
                 Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
                 Some(url::Host::Ipv6(addr)) => addr.is_loopback(),

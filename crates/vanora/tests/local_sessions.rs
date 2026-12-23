@@ -98,6 +98,12 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
         let mode = fs::metadata(&log_path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+    // The terminal reaches its Core over the local socket.
+    let socket = vanora_core::server::ipc::local_endpoint_path_for_daemon_file(
+        &project.0.join("daemon.json"),
+    )
+    .expect("local socket path");
+    let terminal = RemotePeer::local_unix(socket, &endpoint.token).expect("configure terminal");
     let owner = RemotePeer::new(&endpoint.url, endpoint.token).expect("configure Core peer");
 
     let model = newly_created_remote_model(&owner).await;
@@ -111,7 +117,7 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
             .is_empty()
     );
 
-    let mut login = owner
+    let mut login = terminal
         .login_provider("openai", LoginAuthType::ApiKey)
         .await
         .expect("start login");
