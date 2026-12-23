@@ -51,9 +51,9 @@ a longer path, or a discovery file on a network share, the socket goes to
 cannot reach: it says so and runs a private Core, or fails with `--daemon`. It
 does not fall back to loopback HTTPS.
 
-On Windows the Core also serves a named pipe (`localEndpoints` lists it as
-`windowsPipe`). It exists for Vanora Desktop, which connects through it;
-terminals never use it.
+Vanora Desktop uses the same socket. On Windows the Core also serves a named
+pipe (`localEndpoints` lists it as `windowsPipe`) for versions of Desktop that
+do not know the socket yet; terminals never use it.
 
 The Core still listens on `127.0.0.1` over HTTPS. Relay tunnels end there, and
 other local programs may use it as the public API.
@@ -181,7 +181,7 @@ conversation at once.
 | `crates/vanora-core/src/service` | The Session Service: sessions, workers, event journal, approvals, grants. It names no transport |
 | `crates/vanora-core/src/server` | The Core's API in front of that service: HTTP and WebSocket routes, admission, pairing |
 | `crates/vanora-core/src/server/multiplex.rs` | The connection that carries several sessions |
-| `crates/vanora-core/src/server/ipc.rs` | The Core's local endpoints: the Unix domain socket, and the named pipe for Vanora Desktop on Windows |
+| `crates/vanora-core/src/server/ipc.rs` | The Core's local endpoints: the Unix domain socket, and the named pipe for older versions of Vanora Desktop on Windows |
 | `crates/vanora-core/src/local_socket` | Native `AF_UNIX` sockets and private access control on Windows |
 | `crates/vanora-core/src/remote` | The client: `RemotePeer`, session streams |
 | `crates/vanora-core/src/remote/shared.rs` | The client's side of that connection |

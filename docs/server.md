@@ -418,8 +418,8 @@ the user who started it, without a port or TLS and still with the owner token:
 
 | Field | Value |
 | --- | --- |
-| `localEndpoints` | A list of `{"kind","path"}`. `unix` is the Unix domain socket on Linux and macOS; `windowsPipe` is the named pipe for Vanora Desktop on Windows. |
-| `localSocket` | Windows only: the path of the native `AF_UNIX` stream socket that terminals use. It is not in the list because released versions of Vanora Desktop for Windows reject a list with any other kind. |
+| `localEndpoints` | A list of `{"kind","path"}`. `unix` is the Unix domain socket on Linux and macOS; `windowsPipe` is the named pipe on Windows, for versions of Vanora Desktop that do not know `localSocket`. |
+| `localSocket` | Windows only: the path of the native `AF_UNIX` stream socket that terminals and Vanora Desktop use. It is not in the list because those older versions reject a list with any other kind. |
 
 `vanora daemon status` prints them, and `--json` includes both fields. See
 [Local connections](architecture.md#local-connections) for who may connect and

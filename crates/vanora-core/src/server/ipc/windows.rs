@@ -1,9 +1,9 @@
 //! The local endpoints of a Core on Windows.
 //!
-//! Vanora's own clients use a native `AF_UNIX` stream socket. Vanora Desktop
-//! connects to a named pipe, so the Core serves one as well; it carries the
-//! same API and exists only for that client. Either endpoint works without
-//! the other.
+//! Clients use a native `AF_UNIX` stream socket. Older versions of Vanora
+//! Desktop know only a named pipe, so the Core serves one as well; it carries
+//! the same API and exists only for them. Either endpoint works without the
+//! other.
 
 use std::{
     fs::File,

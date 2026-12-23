@@ -714,11 +714,11 @@ pub use unix::{
 #[cfg(windows)]
 mod windows;
 
-/// The named pipe that Vanora Desktop connects to on Windows.
+/// The named pipe that older versions of Vanora Desktop connect to on Windows.
 ///
-/// Released Desktops know no other local endpoint there, and refuse a
-/// discovery file that lists one, so the pipe stays until they do. Vanora's
-/// own clients use the local socket in [`windows`].
+/// They know no other local endpoint there, and refuse a discovery file that
+/// lists one, so the pipe stays for them. Every other client uses the local
+/// socket in [`windows`].
 #[cfg(windows)]
 mod windows_pipe {
     use std::{
