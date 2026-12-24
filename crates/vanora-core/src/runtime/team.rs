@@ -18,9 +18,11 @@
 
 use std::{
     fs::{self, File, OpenOptions},
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    pin::Pin,
+    sync::{Arc, Mutex, RwLock, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -33,6 +35,11 @@ use serde::{Deserialize, Serialize};
 
 /// How long a registration stays listed without a refresh: a few missed heartbeats.
 pub(super) const SESSION_TTL_SECS: u64 = 120;
+
+/// The most members of one team may have their sessions open when a session opens another one.
+/// A person can open as many sessions as they want; this bounds what an agent can start by
+/// itself, each of which is a worker with its own agents and model spend.
+pub(crate) const MAX_OPEN_MEMBERS: usize = 8;
 
 /// How often a member refreshes its registration.
 const HEARTBEAT_SECS: u64 = 30;
@@ -277,6 +284,32 @@ struct MembershipState {
     queue: Option<crate::runtime::AgentQueueHandle>,
     computer_use: Option<crate::runtime::ComputerUseControl>,
     member: Mutex<Option<Member>>,
+    /// The Core the session runs in, which opens the teammates it asks for. A session holds it
+    /// weakly: a worker must never keep the Core, or the database lease it holds, alive.
+    creator: RwLock<Option<Weak<dyn TeamMemberCreator>>>,
+}
+
+/// What a session in a team asks for when it creates a teammate.
+#[derive(Clone, Debug)]
+pub(crate) struct TeamMemberRequest {
+    /// The session that asks for the teammate.
+    pub creator: String,
+    /// The directory the teammate works in; the creator's when left out.
+    pub workspace: Option<PathBuf>,
+    /// The name the teammate is known by.
+    pub name: Option<String>,
+}
+
+/// What opens teammates for a session: the Core it runs in, which owns the workers. A session
+/// that runs without a Core to ask cannot create teammates.
+pub(crate) trait TeamMemberCreator: Send + Sync {
+    /// Open a new conversation in the request's workspace that joins the team the creator is in,
+    /// saved and ready to work, and return its session ID once it has joined, so that mail
+    /// addressed to it finds a member.
+    fn create_member(
+        self: Arc<Self>,
+        request: TeamMemberRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<String>> + Send>>;
 }
 
 /// A session's team as a session list shows it.
@@ -341,6 +374,7 @@ impl TeamMembership {
             queue: Some(queue),
             computer_use,
             member: Mutex::new(None),
+            creator: RwLock::new(None),
         }))
     }
 
@@ -354,6 +388,7 @@ impl TeamMembership {
             queue: None,
             computer_use: None,
             member: Mutex::new(None),
+            creator: RwLock::new(None),
         }))
     }
 
@@ -371,7 +406,53 @@ impl TeamMembership {
             queue: Some(queue),
             computer_use: None,
             member: Mutex::new(None),
+            creator: RwLock::new(None),
         }))
+    }
+
+    /// Let the session create teammates through `creator`, the Core it runs in.
+    pub(crate) fn set_creator(&self, creator: Weak<dyn TeamMemberCreator>) {
+        *self
+            .0
+            .creator
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(creator);
+    }
+
+    /// The Core that opens teammates for this session, when it has one.
+    pub(crate) fn creator(&self) -> Option<Weak<dyn TeamMemberCreator>> {
+        self.0
+            .creator
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Join the team named `team` at `root`, the team another member is in, as the session `id`.
+    /// A session joins the team it is asked to by its directory, as its own workspace would name
+    /// a team of its own.
+    pub(crate) fn join_team_at(&self, id: &str, team: &str, root: &Path) -> Result<()> {
+        self.join_at(id, team.to_owned(), root.to_path_buf(), None)
+            .map(drop)
+    }
+
+    /// Whether a member of the team the session `id` is in already goes by `name`. A team
+    /// addresses its members by name, so two with one name could not be told apart.
+    pub(crate) fn member_named(&self, id: &str, name: &str) -> Result<bool> {
+        let Some((_, root)) = self.current(id) else {
+            return Ok(false);
+        };
+        Ok(list(&root)?
+            .iter()
+            .any(|session| session.name.as_deref() == Some(name)))
+    }
+
+    /// How many members of the team the session `id` is in have their sessions open.
+    pub(crate) fn open_members(&self, id: &str) -> Result<usize> {
+        let Some((_, root)) = self.current(id) else {
+            return Ok(0);
+        };
+        Ok(list(&root)?.iter().filter(|session| session.online).count())
     }
 
     pub(crate) fn is_desktop_restricted(&self) -> bool {
@@ -1826,6 +1907,7 @@ mod tests {
             queue: None,
             computer_use: Some(sender_cu),
             member: Mutex::new(None),
+            creator: RwLock::new(None),
         }));
         let recipient_cu = crate::runtime::ComputerUseControl::default();
         assert!(recipient_cu.is_available());
@@ -1838,6 +1920,7 @@ mod tests {
             queue: Some(recipient_queue.clone()),
             computer_use: Some(recipient_cu.clone()),
             member: Mutex::new(None),
+            creator: RwLock::new(None),
         }));
 
         let (_, root) = sender.join("sender", None)?;

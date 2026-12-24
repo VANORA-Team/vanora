@@ -1047,6 +1047,70 @@ where
                 output
             })
         }
+        "team_session_create" => {
+            // A child agent runs under no session ID and creates nothing: only a session's own
+            // loop opens teammates.
+            if session_id.is_empty() {
+                return error_result(
+                    "Creating a teammate requires an identified session.".to_owned(),
+                );
+            }
+            let creator = match subagent_config
+                .team
+                .creator()
+                .and_then(|creator| creator.upgrade())
+            {
+                Some(creator) => creator,
+                None => {
+                    return error_result(
+                        "Creating a teammate needs the Core this session runs in.".to_owned(),
+                    );
+                }
+            };
+            let field = |name: &str| {
+                call.input
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            };
+            // The teammate joins the team this session is in, so this one is in one first, as
+            // messaging a teammate does.
+            let root = match subagent_config.team.ensure_joined(session_id) {
+                Ok(root) => root,
+                Err(error) => {
+                    return error_result(format!("team member creation failed: {error:#}"));
+                }
+            };
+            let request = crate::runtime::team::TeamMemberRequest {
+                creator: session_id.to_owned(),
+                workspace: field("workspace").map(PathBuf::from),
+                name: field("name").map(str::to_owned),
+            };
+            let member = match creator.create_member(request).await {
+                Ok(member) => member,
+                Err(error) => {
+                    return error_result(format!("team member creation failed: {error:#}"));
+                }
+            };
+            let task = field("task");
+            if let Some(task) = task
+                && let Err(error) =
+                    crate::runtime::team::send(&root, session_id, &member, task, "follow_up")
+            {
+                return error_result(format!(
+                    "Created teammate {member}, but its task could not be sent: {error:#}"
+                ));
+            }
+            Ok(format!(
+                "Created teammate {member}. It is a member of the team now, its session is saved, and it {}. Nobody answers its approvals until a person opens it.",
+                if task.is_some() {
+                    "has this session's task as its first message"
+                } else {
+                    "waits for work"
+                }
+            ))
+        }
         "team_task_create" | "team_task_update" | "team_task_claim" | "team_task_list" => {
             return match run_team_task_tool(
                 call,

@@ -946,7 +946,8 @@ impl SessionSupervisor {
 pub struct SessionManager(Arc<SessionManagerInner>);
 
 /// The Core behind a [`SessionManager`] handle: its sessions and the configuration they are
-/// opened with.
+/// opened with. A session holds this only weakly, so a worker never keeps the Core, or the
+/// database lease it holds, alive.
 #[derive(Clone)]
 pub struct SessionManagerInner {
     pub(crate) supervisor: SessionSupervisor,
@@ -1446,6 +1447,10 @@ impl SessionManager {
         reclaim_idle: bool,
         resources: Option<WorkspaceSessionResources>,
     ) -> Result<SessionHandle> {
+        // The session opens its teammates through the Core that runs it, which it holds weakly.
+        let inner = Arc::downgrade(&self.0);
+        let creator: std::sync::Weak<dyn crate::runtime::TeamMemberCreator> = inner;
+        agent.team_membership().set_creator(creator);
         if let Some(resources) = resources {
             resources.install(&mut agent);
         } else {
@@ -1473,6 +1478,9 @@ impl SessionManager {
         frontend: SessionFrontend,
     ) -> Result<SessionHandle> {
         self.supervisor.ensure_rpc_request_store()?;
+        let inner = Arc::downgrade(&self.0);
+        let creator: std::sync::Weak<dyn crate::runtime::TeamMemberCreator> = inner;
+        agent.team_membership().set_creator(creator);
         self.supervisor
             .register_worker_as(agent, SessionId::new(), false, frontend, true)
     }
@@ -1565,11 +1573,112 @@ impl SessionManager {
         workspace: &Path,
         parent_session: Option<&str>,
     ) -> Result<SessionHandle> {
+        self.start_workspace_worker(session_id, workspace, parent_session, false)
+            .await
+    }
+
+    /// Start a session in `workspace`. `save_now` writes its file before the worker starts, for
+    /// a session that has to be found again before it has its first message; a start that then
+    /// fails takes the file with it.
+    async fn start_workspace_worker(
+        &self,
+        session_id: SessionId,
+        workspace: &Path,
+        parent_session: Option<&str>,
+        save_now: bool,
+    ) -> Result<SessionHandle> {
         let resources = self.workspace_resources(workspace).await?;
         let config = self
             .start_config(self.workspace_run_config(workspace), resources.as_ref())
             .await?;
-        self.start_worker(session_id, parent_session, config, resources)
+        let agent = AgentSession::create_with_parent_and_id(
+            config,
+            self.store.clone(),
+            parent_session,
+            session_id,
+        )?;
+        if save_now {
+            agent.save_pending_session()?;
+        }
+        let started = match resources {
+            Some(resources) => self.register_worker(agent, true, Some(resources)),
+            None => self.register(agent),
+        };
+        if started.is_err() && save_now {
+            let _ = self.store.delete_session(session_id);
+        }
+        started
+    }
+
+    /// Open the teammate `request` asks for: a new saved conversation in its workspace, joined
+    /// to the team its creator is in. The team's own directory is what the teammate joins, so a
+    /// team that spans workspaces takes it in as well.
+    async fn create_team_member(
+        &self,
+        request: crate::runtime::TeamMemberRequest,
+    ) -> Result<String> {
+        let creator: SessionId = request
+            .creator
+            .parse()
+            .context("a teammate is created for an identified session")?;
+        let handle = self
+            .supervisor
+            .get(creator)
+            .context("the session that creates a teammate is not open in this Core")?;
+        let (team, root) = handle
+            .team
+            .current(&request.creator)
+            .context("join a team before creating a teammate")?;
+        let open = handle.team.open_members(&request.creator)?;
+        ensure!(
+            open < crate::runtime::MAX_OPEN_MEMBERS,
+            "the team already has {open} members open; close one before creating another"
+        );
+        if let Some(name) = &request.name {
+            ensure!(
+                !handle.team.member_named(&request.creator, name)?,
+                "a member of the team is already named {name:?}"
+            );
+        }
+        // The workspace gate keeps a change of trust from racing the teammate's start.
+        let _change = self.workspace_gate.read().await;
+        let workspace = match &request.workspace {
+            // A relative directory is the creator's, not the Core's, and it is the real one.
+            Some(workspace) => {
+                let workspace =
+                    dunce::canonicalize(handle.session_reader.working_directory().join(workspace))
+                        .with_context(|| {
+                            format!("locate the teammate's workspace {}", workspace.display())
+                        })?;
+                ensure!(
+                    workspace.is_dir(),
+                    "the teammate's workspace {} is not a directory",
+                    workspace.display()
+                );
+                workspace
+            }
+            None => handle.session_reader.working_directory().to_path_buf(),
+        };
+        let member = self
+            .start_workspace_worker(SessionId::new(), &workspace, Some(&request.creator), true)
+            .await?;
+        let member_id = member.session_id();
+        // The name goes in before the teammate joins, so it is how the team reads it from the
+        // start. One that cannot be set leaves a member that is known by its ID.
+        if let Some(name) = &request.name
+            && let Err(error) = member.set_session_name(name).await
+        {
+            log::warn!("vanora: could not name the new teammate {member_id}: {error:#}");
+        }
+        if let Err(error) = member
+            .team
+            .join_team_at(&member_id.to_string(), &team, &root)
+        {
+            self.supervisor.stop_session(member_id).await;
+            let _ = self.store.delete_session(member_id);
+            return Err(error);
+        }
+        Ok(member_id.to_string())
     }
 
     /// Start a conversation in `workspace` configured by `launch`, the options
@@ -3016,6 +3125,17 @@ impl std::error::Error for SessionAccessError {
     }
 }
 
+/// The Core as the thing that opens the teammates its sessions ask for, reached through the
+/// weak reference a session holds.
+impl crate::runtime::TeamMemberCreator for SessionManagerInner {
+    fn create_member(
+        self: Arc<Self>,
+        request: crate::runtime::TeamMemberRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>> {
+        Box::pin(async move { SessionManager(self).create_team_member(request).await })
+    }
+}
+
 /// A peer attachment to one server-owned session worker.
 #[derive(Clone)]
 pub struct SessionHandle {
@@ -3486,6 +3606,88 @@ mod tests {
             .find(|item| item.session_id == id.to_string())
             .expect("the saved teammate is listed");
         assert_eq!(row.team.as_deref(), Some("Release crew"));
+    }
+
+    #[tokio::test]
+    async fn a_session_creates_a_teammate_through_the_core_it_runs_in() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let workspace = resolve_workspace(directory.path()).expect("workspace");
+        let other = directory.path().join("other-repo");
+        std::fs::create_dir_all(&other).expect("the teammate's workspace");
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(&workspace),
+            workspace.clone(),
+            test_config::test_config(&workspace, "gpt-4o-mini", ThinkingSelection::Unspecified),
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        let lead = manager.create_session().expect("open the creator");
+        let lead_id = lead.session_id();
+        lead.team
+            .join(&lead_id.to_string(), Some("Release crew"))
+            .expect("join");
+        let creator = lead
+            .team
+            .creator()
+            .and_then(|creator| creator.upgrade())
+            .expect("a session in a Core creates teammates");
+        let request =
+            |workspace: Option<&Path>, name: Option<&str>| crate::runtime::TeamMemberRequest {
+                creator: lead_id.to_string(),
+                workspace: workspace.map(Path::to_path_buf),
+                name: name.map(str::to_owned),
+            };
+
+        // The teammate is saved and open in the workspace it was given, listed with the team its
+        // creator is in, and known by its name.
+        let created = creator
+            .clone()
+            .create_member(request(Some(&other), Some("Reviewer")))
+            .await
+            .expect("create the teammate");
+        let listed = manager.session_summaries().expect("list sessions");
+        let row = listed
+            .iter()
+            .find(|item| item.session_id == created)
+            .expect("the teammate is listed");
+        assert_eq!(row.team.as_deref(), Some("Release crew"));
+        assert_eq!(row.session_name.as_deref(), Some("Reviewer"));
+        assert_eq!(row.cwd.as_deref().map(Path::new), Some(other.as_path()));
+        assert!(
+            manager
+                .supervisor
+                .session_ids()
+                .iter()
+                .any(|id| id.to_string() == created),
+            "the teammate is open"
+        );
+
+        // A name the team already uses, and a directory that is not there, are refused.
+        let duplicate = creator
+            .clone()
+            .create_member(request(None, Some("Reviewer")))
+            .await;
+        assert!(duplicate.is_err());
+        let missing = creator
+            .create_member(request(Some(Path::new("nowhere")), None))
+            .await;
+        assert!(missing.is_err());
+
+        // A session in no team has none to create a teammate in.
+        let solo = manager.create_session().expect("open a solo session");
+        let refused = solo
+            .team
+            .creator()
+            .and_then(|creator| creator.upgrade())
+            .expect("creator")
+            .create_member(crate::runtime::TeamMemberRequest {
+                creator: solo.session_id().to_string(),
+                workspace: None,
+                name: None,
+            })
+            .await;
+        assert!(refused.is_err());
+        manager.shutdown_workers().await.expect("shutdown");
     }
 
     #[tokio::test(start_paused = true)]

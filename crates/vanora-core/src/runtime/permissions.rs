@@ -469,7 +469,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         },
         "send_message" if input.get("session").is_some() => ToolCapability::FileWrite,
         "send_message" => ToolCapability::State,
-        "agent" | "task_stop" | "workflow" => ToolCapability::Subagent,
+        "agent" | "task_stop" | "workflow" | "team_session_create" => ToolCapability::Subagent,
         // Settling a delivery asks separately for the files it writes, once it
         // knows them (see [`writes_listed_files`]).
         "agent_workspaces" => match input_action(input) {
@@ -2478,6 +2478,11 @@ mod tests {
                 "{action}"
             );
         }
+        // Opening a teammate starts an independent session, as starting a child does.
+        assert_eq!(
+            classify_tool("team_session_create", &json!({})),
+            ToolCapability::Subagent
+        );
         for (input, capability) in [
             (json!({}), ToolCapability::ReadOnly),
             (json!({"action": "preview"}), ToolCapability::ReadOnly),

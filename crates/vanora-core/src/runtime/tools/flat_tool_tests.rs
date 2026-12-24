@@ -43,6 +43,99 @@ async fn team_session_list_includes_teammate_workspace_paths() {
 }
 
 #[tokio::test]
+async fn team_session_create_opens_a_teammate_through_the_core_and_sends_its_task() {
+    use crate::runtime::team::{TeamMemberCreator, TeamMemberRequest, TeamMembership};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    /// Stands in for the Core, which is what opens a teammate: a session of its own, with a
+    /// membership of its own, joined to the team the creator is in.
+    struct RecordingCore {
+        base: std::path::PathBuf,
+        workspace: std::path::PathBuf,
+        requests: Mutex<Vec<TeamMemberRequest>>,
+    }
+
+    impl TeamMemberCreator for RecordingCore {
+        fn create_member(
+            self: Arc<Self>,
+            request: TeamMemberRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>
+        {
+            self.requests.lock().expect("requests").push(request);
+            let teammate = TeamMembership::for_test(&self.base, &self.workspace);
+            Box::pin(async move {
+                teammate.join("mate-session", None)?;
+                Ok("mate-session".to_owned())
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("team");
+    let ws = dir.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let lead = TeamMembership::for_test(&base, &ws);
+    let core = Arc::new(RecordingCore {
+        base: base.clone(),
+        workspace: ws.clone(),
+        requests: Mutex::new(Vec::new()),
+    });
+    lead.set_creator(Arc::downgrade(
+        &(core.clone() as Arc<dyn TeamMemberCreator>),
+    ));
+    let mut config = super::subagent_sync_tests::sync_test_config(
+        &ws,
+        crate::runtime::classifier::test_support::MockTransport::with_responses(Vec::new()),
+    );
+    config.team = lead.clone();
+
+    // A teammate with a task: the Core is asked for it, and the task waits in its mailbox.
+    let created = execute_flat_tool(
+        "team_session_create",
+        json!({"name": "Reviewer", "task": "Review parser.rs"}),
+        &ws,
+        &config,
+        None,
+        "lead-session",
+    )
+    .await;
+    assert!(!created.is_error, "{}", created.content);
+    assert!(
+        created.content.contains("mate-session"),
+        "{}",
+        created.content
+    );
+    // Creating one made this session a member, and the task is its mail to the teammate.
+    let (_, root) = lead.current("lead-session").expect("the creator joined");
+    let mail = crate::runtime::team::drain(&root, "mate-session").unwrap();
+    assert_eq!(mail.len(), 1);
+    assert_eq!(mail[0].from, "lead-session");
+    assert_eq!(mail[0].text, "Review parser.rs");
+    {
+        let requests = core.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].creator, "lead-session");
+        assert_eq!(requests[0].name.as_deref(), Some("Reviewer"));
+        assert_eq!(requests[0].workspace, None);
+    }
+
+    // Without a Core to ask, no teammate is created.
+    config.team = TeamMembership::for_test(&base, &ws);
+    let refused = execute_flat_tool(
+        "team_session_create",
+        json!({}),
+        &ws,
+        &config,
+        None,
+        "solo-session",
+    )
+    .await;
+    assert!(refused.is_error, "{}", refused.content);
+    assert!(refused.content.contains("Core"), "{}", refused.content);
+}
+
+#[tokio::test]
 async fn a_team_task_owner_can_share_subagent_outcomes() -> anyhow::Result<()> {
     use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
     use crate::runtime::team::TeamMembership;

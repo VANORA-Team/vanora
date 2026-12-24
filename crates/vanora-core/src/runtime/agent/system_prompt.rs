@@ -194,6 +194,7 @@ pub(super) fn append_coordination(tool: &mut super::ToolSpec, board: bool, link:
         }
         "workflow" if link => tool.description.push_str("\nTeam updates happen outside the script. team_task_update.dispatch accepts saved child references from workflow results, not the workflow run_id."),
         "team_session_list" => tool.description.push_str("\nteam_task_create can register this session as the first member."),
+        "team_session_create" => tool.description.push_str("\nThe teammate is an independent session like this one, not a child agent. team_session_list shows it among the members once it has joined."),
         _ => {}
     }
 }

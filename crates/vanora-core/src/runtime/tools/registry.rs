@@ -59,6 +59,10 @@ pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
         "registered teammates, their workspaces, availability and how sessions join",
     ),
     (
+        "team_session_create",
+        "open a new teammate session in this session's team, in a directory",
+    ),
+    (
         "codemode",
         "combine tool calls or aggregate results inside JavaScript",
     ),
@@ -602,6 +606,20 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
+            name: "team_session_create".to_owned(),
+            description: concat!(
+                "Opens a new independent session that joins the Team this session is in, and returns its ID. The teammate is a session like this one, with its own tools, permissions and agents, and it is saved at once, so /resume lists it.\n",
+                "workspace is the directory it works in and defaults to this session's directory. name is how it reads to its teammates. task is delivered as this session's first message to it; without one it waits for work. Use it for work an independent session should own; a child agent is for work this session integrates itself.",
+            ).to_owned(),
+            input_schema: json!({"type": "object", "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "workspace": {"type": "string", "minLength": 1},
+                "task": {"type": "string", "minLength": 1}
+            }, "additionalProperties": false}),
+            constrained_sampling: None,
+            execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
+        },
+        ToolSpec {
             name: "team_task_create".to_owned(),
             description: concat!(
                 "Creates a pending, unowned task on the current Team board. If unjoined, this session joins its workspace Team. Independent sessions can coordinate multiple repositories on a named Team (/team join <name> in the TUI).\n",
@@ -727,6 +745,7 @@ pub(crate) const PARENT_ONLY_TOOL_NAMES: &[&str] = &[
     "workflow",
     "subagent",
     "team_session_list",
+    "team_session_create",
     "team_task_create",
     "team_task_update",
     "team_task_claim",
