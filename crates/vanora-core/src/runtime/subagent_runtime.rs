@@ -2647,9 +2647,15 @@ impl StepProgress {
     /// command's output reaches the history at once and the run list at a
     /// slower pace.
     pub(crate) fn observe(&self, event: &crate::runtime::AgentEvent) {
-        // A command's running output reaches the journal with the next version of its call.
+        // A command's running output and streamed assistant text reach the journal with the
+        // next settled version of their entry, not once per chunk.
         let journaled = self.run.journal.is_some()
-            && !matches!(event, crate::runtime::AgentEvent::ToolCallOutput { .. });
+            && !matches!(
+                event,
+                crate::runtime::AgentEvent::ToolCallOutput { .. }
+                    | crate::runtime::AgentEvent::AssistantStream { .. }
+                    | crate::runtime::AgentEvent::TextDelta { .. }
+            );
         let (revision, unjournaled) = match self.run.histories.get(self.index) {
             Some(history) => {
                 let mut history = lock(history);
@@ -4004,34 +4010,38 @@ impl BackgroundSubagentManager {
         behavior: PromptBehavior,
     ) -> Result<BackgroundSubagentMessageOutcome> {
         let (task_id, child) = subagent_target(task_id)?;
+        let message = message.into();
         let tasks = lock(&self.tasks);
         let task = tasks
             .get(task_id)
             .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
-        let snapshot = task.state.borrow();
-        let (status, inbox) = if let Some(index) = child {
-            let step = snapshot
-                .steps
-                .get(index)
-                .with_context(|| format!("subagent {task_id}/{} was not found", index + 1))?;
-            let control = task.children.get(index).and_then(Option::as_deref);
-            let status = if control.is_some_and(|control| control.cancellation.is_cancelled())
-                && !step.status.is_terminal()
-            {
-                BackgroundSubagentStatus::Cancelling
+        let (status, inbox, step_count) = {
+            let snapshot = task.state.borrow();
+            let (status, inbox) = if let Some(index) = child {
+                let step = snapshot
+                    .steps
+                    .get(index)
+                    .with_context(|| format!("subagent {task_id}/{} was not found", index + 1))?;
+                let control = task.children.get(index).and_then(Option::as_deref);
+                let status = if control.is_some_and(|control| control.cancellation.is_cancelled())
+                    && !step.status.is_terminal()
+                {
+                    BackgroundSubagentStatus::Cancelling
+                } else {
+                    step.status.run_status()
+                };
+                (status, control.map(|control| &control.inbox))
             } else {
-                step.status.run_status()
+                let inbox = task.inbox.as_ref().or_else(|| {
+                    task.children
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map(|child| &child.inbox)
+                });
+                (snapshot.status, inbox)
             };
-            (status, control.map(|control| &control.inbox))
-        } else {
-            let inbox = task.inbox.as_ref().or_else(|| {
-                task.children
-                    .iter()
-                    .flatten()
-                    .next()
-                    .map(|child| &child.inbox)
-            });
-            (snapshot.status, inbox)
+            (status, inbox.cloned(), snapshot.steps.len())
         };
         if status == BackgroundSubagentStatus::Interrupted {
             return Ok(BackgroundSubagentMessageOutcome::Interrupted);
@@ -4044,11 +4054,33 @@ impl BackgroundSubagentManager {
         };
         match behavior {
             PromptBehavior::Steer => {
-                inbox.steer(message);
+                inbox.steer(message.clone());
             }
             PromptBehavior::FollowUp => {
-                inbox.follow_up(message);
+                inbox.follow_up(message.clone());
             }
+        }
+        // A single agent's page can show the message as soon as it is accepted; a message to a
+        // batch goes to whichever child reaches its boundary first, so it appears when delivered.
+        let queued = child
+            .or_else(|| (step_count == 1).then_some(0))
+            .and_then(|index| {
+                let history = task.histories.as_ref()?.get(index)?;
+                let revision = lock(history).record_queued_prompt(&message, now_ms());
+                Some((index, revision))
+            });
+        if let Some((index, revision)) = queued {
+            task.state.send_if_modified(|snapshot| {
+                if let Some(step) = snapshot.steps.get_mut(index) {
+                    step.history_revision = revision;
+                    return true;
+                }
+                false
+            });
+        }
+        drop(tasks);
+        if queued.is_some() {
+            self.publish_runs();
         }
         Ok(BackgroundSubagentMessageOutcome::Accepted)
     }
@@ -5062,34 +5094,33 @@ mod background_persistence_tests {
         let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel();
         let job_ready = Arc::clone(&ready);
         let job_release = Arc::clone(&release);
+        let mut start = test_start(BackgroundSubagentKind::Single, None);
+        start.tasks.truncate(1);
         let task_id = manager
-            .start(
-                test_start(BackgroundSubagentKind::Single, None),
-                move |context| async move {
-                    let (cancellation, inbox, _run) = context.into_parts();
-                    let _ = inbox_tx.send(inbox.clone());
-                    job_ready.notify_one();
-                    job_release.notified().await;
+            .start(start, move |context| async move {
+                let (cancellation, inbox, _run) = context.into_parts();
+                let _ = inbox_tx.send(inbox.clone());
+                job_ready.notify_one();
+                job_release.notified().await;
 
-                    let steering = inbox
-                        .take_inputs_for_turn(false, None, &cancellation, None, |_| None)
-                        .await?
-                        .into_iter()
-                        .map(|input| input.text)
-                        .collect::<Vec<_>>();
-                    let follow_up = inbox
-                        .take_inputs_for_turn(true, None, &cancellation, None, |_| None)
-                        .await?
-                        .into_iter()
-                        .map(|input| input.text)
-                        .collect::<Vec<_>>();
-                    let _ = delivered_tx.send((steering, follow_up));
-                    Ok(BackgroundSubagentResult {
-                        output: "delivered at boundaries".to_owned(),
-                        is_error: false,
-                    })
-                },
-            )
+                let steering = inbox
+                    .take_inputs_for_turn(false, None, &cancellation, None, |_| None)
+                    .await?
+                    .into_iter()
+                    .map(|input| input.text)
+                    .collect::<Vec<_>>();
+                let follow_up = inbox
+                    .take_inputs_for_turn(true, None, &cancellation, None, |_| None)
+                    .await?
+                    .into_iter()
+                    .map(|input| input.text)
+                    .collect::<Vec<_>>();
+                let _ = delivered_tx.send((steering, follow_up));
+                Ok(BackgroundSubagentResult {
+                    output: "delivered at boundaries".to_owned(),
+                    is_error: false,
+                })
+            })
             .unwrap();
 
         let inbox = inbox_rx.await.unwrap();
@@ -5111,6 +5142,19 @@ mod background_persistence_tests {
         let pending = inbox.snapshot();
         assert_eq!(pending.steering, vec!["steer text"]);
         assert_eq!(pending.follow_up, vec!["follow-up text"]);
+        // The agent's page already shows what the parent queued for it.
+        let listed = manager.snapshot(&task_id).unwrap();
+        assert!(listed.steps[0].history_revision > 0);
+        let page = manager.history(&task_id, 0, None).unwrap();
+        let prompts = page
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                crate::runtime::SubagentHistoryEvent::Prompt { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(prompts, ["steer text", "follow-up text"]);
 
         release.notify_one();
         let (steering, follow_up) = delivered_rx.await.unwrap();
@@ -5557,6 +5601,27 @@ mod progress_tests {
             listed(&manager, &task_id).steps[1].history_revision,
             next.revision
         );
+
+        // Streamed reasoning reaches the history and the run list while the response is open.
+        step.observe(&AgentEvent::AssistantStream {
+            event: crate::runtime::AssistantStreamEvent::Start,
+        });
+        step.observe(&AgentEvent::AssistantStream {
+            event: crate::runtime::AssistantStreamEvent::ThinkingDelta {
+                content_index: 0,
+                delta: "reading the tests".to_owned(),
+            },
+        });
+        let streamed = control.history(&task_id, 1, Some(next.revision)).unwrap();
+        assert!(streamed.revision > next.revision);
+        assert_eq!(
+            listed(&manager, &task_id).steps[1].history_revision,
+            streamed.revision
+        );
+        assert!(streamed.entries.iter().any(|entry| matches!(
+            &entry.event,
+            crate::runtime::SubagentHistoryEvent::Thinking { text, .. } if text == "reading the tests"
+        )));
 
         assert!(
             control.history(&task_id, 2, None).is_err(),

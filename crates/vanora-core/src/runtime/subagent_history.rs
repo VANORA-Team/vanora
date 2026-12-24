@@ -7,12 +7,12 @@
 //! since the reader's last revision. Each agent's history is bounded in entries and in bytes: the
 //! oldest entries go first, and long texts keep their beginning and their end.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::runtime::AgentEvent;
+use crate::runtime::{AgentEvent, AssistantStreamEvent};
 
 /// Most entries one agent's history keeps; older ones are dropped first.
 pub const MAX_SUBAGENT_HISTORY_ENTRIES: usize = 400;
@@ -202,6 +202,20 @@ pub(crate) enum Recorded {
     Quiet,
 }
 
+/// Which kind of streamed assistant block a content index carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamKind {
+    Thinking,
+    Reply,
+}
+
+/// A thinking or reply entry that the current assistant response is still streaming into.
+#[derive(Clone, Copy, Debug)]
+struct StreamEntry {
+    seq: u64,
+    kind: StreamKind,
+}
+
 /// One agent's history.
 #[derive(Debug, Default)]
 pub(crate) struct StepHistory {
@@ -216,6 +230,10 @@ pub(crate) struct StepHistory {
     last_publish_ms: u64,
     /// The revision the run's journal holds the entries up to.
     journaled: u64,
+    /// Assistant blocks the current response is streaming into, by content index.
+    streams: HashMap<usize, StreamEntry>,
+    /// Prompts accepted for delivery whose user message has not reached the history yet.
+    pending_prompts: VecDeque<(String, u64)>,
 }
 
 impl StepHistory {
@@ -353,6 +371,12 @@ impl StepHistory {
             AgentEvent::MessageEnd { message } => {
                 return self.record_message(message, now_ms);
             }
+            AgentEvent::AssistantStream { event } => {
+                return self.record_stream(event, now_ms);
+            }
+            // Text reaches the history through the assistant stream events, which also carry
+            // the content block they belong to; this parallel delta would add the text twice.
+            AgentEvent::TextDelta { .. } => return Recorded::Nothing,
             AgentEvent::ToolCallStart {
                 id, name, input, ..
             } => {
@@ -518,11 +542,145 @@ impl StepHistory {
                 self.notice(now_ms, SubagentNoticeLevel::Error, message.clone());
             }
             AgentEvent::AgentCancelled => {
+                self.pending_prompts.clear();
                 self.notice(now_ms, SubagentNoticeLevel::Warning, "Stopped".to_owned());
+            }
+            AgentEvent::AgentEnd => {
+                self.pending_prompts.clear();
+                return Recorded::Nothing;
             }
             _ => return Recorded::Nothing,
         }
         Recorded::Changed
+    }
+
+    /// Record a live assistant stream event so thinking and text reach the page while the
+    /// response is still being written, instead of only when the whole message ends.
+    fn record_stream(&mut self, event: &AssistantStreamEvent, now_ms: u64) -> Recorded {
+        match event {
+            AssistantStreamEvent::Start => {
+                self.streams.clear();
+                Recorded::Nothing
+            }
+            AssistantStreamEvent::ThinkingStart { .. } | AssistantStreamEvent::TextStart { .. } => {
+                Recorded::Nothing
+            }
+            AssistantStreamEvent::ThinkingDelta {
+                content_index,
+                delta,
+            } => self.append_stream_text(*content_index, StreamKind::Thinking, delta, now_ms),
+            AssistantStreamEvent::ThinkingEnd {
+                content_index,
+                content,
+            } => self.finish_stream_text(*content_index, StreamKind::Thinking, content, now_ms),
+            AssistantStreamEvent::TextDelta {
+                content_index,
+                delta,
+            } => self.append_stream_text(*content_index, StreamKind::Reply, delta, now_ms),
+            AssistantStreamEvent::TextEnd {
+                content_index,
+                content,
+            } => self.finish_stream_text(*content_index, StreamKind::Reply, content, now_ms),
+            // Tool calls are recorded with their execution events, which carry the parsed input
+            // and the result. Streaming arguments have no place in the history's tool call shape.
+            AssistantStreamEvent::ReasoningDeadline { .. }
+            | AssistantStreamEvent::ToolCallStart { .. }
+            | AssistantStreamEvent::ToolCallDelta { .. }
+            | AssistantStreamEvent::ToolCallEnd { .. }
+            | AssistantStreamEvent::Done { .. }
+            | AssistantStreamEvent::Error { .. } => Recorded::Nothing,
+        }
+    }
+
+    /// Append a streamed delta to the entry that shows the block at `content_index`, opening it
+    /// when the first real content arrives. Returns [`Recorded::Quiet`] while text grows so a
+    /// streaming response updates the run list at the same pace as a running command's output.
+    fn append_stream_text(
+        &mut self,
+        content_index: usize,
+        kind: StreamKind,
+        delta: &str,
+        now_ms: u64,
+    ) -> Recorded {
+        if delta.is_empty() {
+            return Recorded::Nothing;
+        }
+        if let Some(stream) = self.streams.get(&content_index).copied()
+            && stream.kind == kind
+            && self.index(stream.seq).is_some()
+        {
+            self.change(stream.seq, |event| append_streamed_text(event, kind, delta));
+            return Recorded::Quiet;
+        }
+        // Wait for real content before opening a thinking or reply entry, the way a complete
+        // message with only whitespace is left out.
+        if delta.trim().is_empty() {
+            return Recorded::Nothing;
+        }
+        let seq = self.push_entry(now_ms, streamed_text_event(kind, delta));
+        self.streams
+            .insert(content_index, StreamEntry { seq, kind });
+        Recorded::Changed
+    }
+
+    /// Replace a streamed block with its final content at the end of the stream.
+    fn finish_stream_text(
+        &mut self,
+        content_index: usize,
+        kind: StreamKind,
+        content: &str,
+        now_ms: u64,
+    ) -> Recorded {
+        let text = content.trim();
+        if text.is_empty() {
+            return Recorded::Nothing;
+        }
+        let text = bound_text(text, MAX_HISTORY_TEXT_CHARS).0;
+        if let Some(stream) = self.streams.get(&content_index).copied()
+            && stream.kind == kind
+            && self.index(stream.seq).is_some()
+        {
+            self.change(stream.seq, |event| set_streamed_text(event, kind, &text));
+            return Recorded::Changed;
+        }
+        let seq = self.push_entry(now_ms, streamed_text_event(kind, &text));
+        self.streams
+            .insert(content_index, StreamEntry { seq, kind });
+        Recorded::Changed
+    }
+
+    /// Put a streamed block's final text into the entry that showed it live. Returns whether
+    /// the entry existed; the caller pushes a new entry when it did not.
+    fn reconcile_stream(
+        &mut self,
+        content_index: usize,
+        kind: StreamKind,
+        text: &str,
+        redacted: bool,
+    ) -> bool {
+        let Some(stream) = self.streams.get(&content_index).copied() else {
+            return false;
+        };
+        if stream.kind != kind || self.index(stream.seq).is_none() {
+            return false;
+        }
+        self.change(stream.seq, |event| match (kind, event) {
+            (
+                StreamKind::Thinking,
+                SubagentHistoryEvent::Thinking {
+                    text: current,
+                    redacted: current_redacted,
+                },
+            ) => {
+                *current = text.to_owned();
+                *current_redacted = redacted;
+            }
+            (StreamKind::Reply, SubagentHistoryEvent::Reply { text: current }) => {
+                *current = text.to_owned();
+            }
+            _ => {}
+        });
+        true
     }
 
     /// A message the agent received or wrote. Tool results come with their calls' ends, and the
@@ -535,17 +693,26 @@ impl StepHistory {
                 if text.trim().is_empty() {
                     return Recorded::Nothing;
                 }
-                self.push(
-                    now_ms,
-                    SubagentHistoryEvent::Prompt {
-                        text: bound_text(&text, MAX_HISTORY_TEXT_CHARS).0,
-                    },
-                );
+                let text = bound_text(&text, MAX_HISTORY_TEXT_CHARS).0;
+                if let Some(index) = self
+                    .pending_prompts
+                    .iter()
+                    .position(|(pending, _)| pending == &text)
+                {
+                    let (_, seq) = self
+                        .pending_prompts
+                        .remove(index)
+                        .expect("the matching queued prompt exists");
+                    if self.index(seq).is_some() {
+                        return Recorded::Nothing;
+                    }
+                }
+                self.push(now_ms, SubagentHistoryEvent::Prompt { text });
             }
             Some("assistant") => {
                 let blocks = content.and_then(Value::as_array);
                 let mut recorded = Recorded::Nothing;
-                for block in blocks.into_iter().flatten() {
+                for (index, block) in blocks.into_iter().flatten().enumerate() {
                     match block.get("type").and_then(Value::as_str) {
                         Some("thinking") => {
                             let text = block
@@ -559,13 +726,14 @@ impl StepHistory {
                             if text.trim().is_empty() && !redacted {
                                 continue;
                             }
-                            self.push(
-                                now_ms,
-                                SubagentHistoryEvent::Thinking {
-                                    text: bound_text(text.trim(), MAX_HISTORY_TEXT_CHARS).0,
-                                    redacted,
-                                },
-                            );
+                            let text = bound_text(text.trim(), MAX_HISTORY_TEXT_CHARS).0;
+                            if !self.reconcile_stream(index, StreamKind::Thinking, &text, redacted)
+                            {
+                                self.push(
+                                    now_ms,
+                                    SubagentHistoryEvent::Thinking { text, redacted },
+                                );
+                            }
                             recorded = Recorded::Changed;
                         }
                         Some("text") => {
@@ -576,12 +744,10 @@ impl StepHistory {
                             if text.trim().is_empty() {
                                 continue;
                             }
-                            self.push(
-                                now_ms,
-                                SubagentHistoryEvent::Reply {
-                                    text: bound_text(text.trim(), MAX_HISTORY_TEXT_CHARS).0,
-                                },
-                            );
+                            let text = bound_text(text.trim(), MAX_HISTORY_TEXT_CHARS).0;
+                            if !self.reconcile_stream(index, StreamKind::Reply, &text, false) {
+                                self.push(now_ms, SubagentHistoryEvent::Reply { text });
+                            }
                             recorded = Recorded::Changed;
                         }
                         _ => {}
@@ -592,14 +758,21 @@ impl StepHistory {
                     .and_then(Value::as_str)
                     .filter(|text| !text.trim().is_empty())
                 {
-                    self.push(
-                        now_ms,
-                        SubagentHistoryEvent::Reply {
-                            text: bound_text(text.trim(), MAX_HISTORY_TEXT_CHARS).0,
-                        },
-                    );
+                    let text = bound_text(text.trim(), MAX_HISTORY_TEXT_CHARS).0;
+                    let streamed = self
+                        .streams
+                        .iter()
+                        .find(|(_, stream)| stream.kind == StreamKind::Reply)
+                        .map(|(index, _)| *index);
+                    if !streamed.is_some_and(|index| {
+                        self.reconcile_stream(index, StreamKind::Reply, &text, false)
+                    }) {
+                        self.push(now_ms, SubagentHistoryEvent::Reply { text });
+                    }
                     recorded = Recorded::Changed;
                 }
+                // Content indexes start over with the next response.
+                self.streams.clear();
                 return recorded;
             }
             _ => return Recorded::Nothing,
@@ -609,6 +782,19 @@ impl StepHistory {
 
     pub(crate) fn record_notice(&mut self, message: impl Into<String>, now_ms: u64) -> u64 {
         self.notice(now_ms, SubagentNoticeLevel::Info, message.into());
+        self.revision
+    }
+
+    /// Record a message accepted for delivery before the child reaches a turn boundary, so the
+    /// conversation shows it as soon as it is queued. The user message that delivers it later
+    /// takes the place of this entry instead of adding a second copy.
+    pub(crate) fn record_queued_prompt(&mut self, text: &str, now_ms: u64) -> u64 {
+        if text.trim().is_empty() {
+            return self.revision;
+        }
+        let text = bound_text(text, MAX_HISTORY_TEXT_CHARS).0;
+        let seq = self.push_entry(now_ms, SubagentHistoryEvent::Prompt { text: text.clone() });
+        self.pending_prompts.push_back((text, seq));
         self.revision
     }
 
@@ -623,10 +809,15 @@ impl StepHistory {
     }
 
     fn push(&mut self, at_ms: u64, event: SubagentHistoryEvent) {
+        let _ = self.push_entry(at_ms, event);
+    }
+
+    fn push_entry(&mut self, at_ms: u64, event: SubagentHistoryEvent) -> u64 {
         self.next_seq += 1;
         self.revision += 1;
+        let seq = self.next_seq;
         let entry = SubagentHistoryEntry {
-            seq: self.next_seq,
+            seq,
             revision: self.revision,
             at_ms,
             turn: self.turn,
@@ -637,6 +828,7 @@ impl StepHistory {
         self.sizes.push_back(size);
         self.bytes += size;
         self.trim();
+        seq
     }
 
     /// Change the entry `seq` in place, which moves it to the history's new revision.
@@ -875,6 +1067,43 @@ fn string_field(value: &Value, key: &str) -> String {
         .to_owned()
 }
 
+/// A streamed assistant block as a history entry.
+fn streamed_text_event(kind: StreamKind, text: &str) -> SubagentHistoryEvent {
+    match kind {
+        StreamKind::Thinking => SubagentHistoryEvent::Thinking {
+            text: bound_text(text, MAX_HISTORY_TEXT_CHARS).0,
+            redacted: false,
+        },
+        StreamKind::Reply => SubagentHistoryEvent::Reply {
+            text: bound_text(text, MAX_HISTORY_TEXT_CHARS).0,
+        },
+    }
+}
+
+fn append_streamed_text(event: &mut SubagentHistoryEvent, kind: StreamKind, delta: &str) {
+    let text = match (kind, event) {
+        (StreamKind::Thinking, SubagentHistoryEvent::Thinking { text, .. }) => text,
+        (StreamKind::Reply, SubagentHistoryEvent::Reply { text }) => text,
+        _ => return,
+    };
+    text.push_str(delta);
+    if text.len() > MAX_HISTORY_TEXT_CHARS {
+        *text = bound_text(text, MAX_HISTORY_TEXT_CHARS).0;
+    }
+}
+
+fn set_streamed_text(event: &mut SubagentHistoryEvent, kind: StreamKind, text: &str) {
+    match (kind, event) {
+        (StreamKind::Thinking, SubagentHistoryEvent::Thinking { text: current, .. }) => {
+            *current = text.to_owned();
+        }
+        (StreamKind::Reply, SubagentHistoryEvent::Reply { text: current }) => {
+            *current = text.to_owned();
+        }
+        _ => {}
+    }
+}
+
 fn compaction_reason(reason: crate::runtime::CompactionReason) -> &'static str {
     match reason {
         crate::runtime::CompactionReason::Manual => "requested",
@@ -1105,6 +1334,175 @@ mod tests {
         ));
         assert_eq!(page.first_seq, 1);
         assert!(!page.more);
+    }
+
+    #[test]
+    fn streamed_thinking_and_replies_update_their_entries_in_place() {
+        let mut history = StepHistory::default();
+        history.record(&AgentEvent::TurnStart { turn: 1 }, 10);
+        history.record(
+            &AgentEvent::AssistantStream {
+                event: AssistantStreamEvent::Start,
+            },
+            11,
+        );
+        assert_eq!(
+            history.record(
+                &AgentEvent::AssistantStream {
+                    event: AssistantStreamEvent::ThinkingDelta {
+                        content_index: 0,
+                        delta: "Check the ".to_owned(),
+                    },
+                },
+                12,
+            ),
+            Recorded::Changed,
+            "the first delta opens the thinking entry"
+        );
+        assert_eq!(
+            history.record(
+                &AgentEvent::AssistantStream {
+                    event: AssistantStreamEvent::ThinkingDelta {
+                        content_index: 0,
+                        delta: "logs.".to_owned(),
+                    },
+                },
+                13,
+            ),
+            Recorded::Quiet,
+            "later deltas update at the slower publish pace"
+        );
+        history.record(
+            &AgentEvent::AssistantStream {
+                event: AssistantStreamEvent::ThinkingEnd {
+                    content_index: 0,
+                    content: "Check the logs.".to_owned(),
+                },
+            },
+            14,
+        );
+        history.record(
+            &AgentEvent::AssistantStream {
+                event: AssistantStreamEvent::TextDelta {
+                    content_index: 1,
+                    delta: "Running it.".to_owned(),
+                },
+            },
+            15,
+        );
+
+        // The page already has the reasoning and the reply while the message is still open.
+        let live = history.page("run", 0, None);
+        let events = live
+            .entries
+            .iter()
+            .map(|entry| &entry.event)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            events.iter().find(|event| matches!(event, SubagentHistoryEvent::Thinking { .. })),
+            Some(SubagentHistoryEvent::Thinking { text, .. }) if text == "Check the logs."
+        ));
+        assert!(matches!(
+            events.iter().find(|event| matches!(event, SubagentHistoryEvent::Reply { .. })),
+            Some(SubagentHistoryEvent::Reply { text }) if text == "Running it."
+        ));
+        let seqs = live
+            .entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>();
+
+        // The finished message fills in the same entries instead of duplicating them.
+        history.record(
+            &AgentEvent::MessageEnd {
+                message: json!({
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "Check the logs." },
+                        { "type": "text", "text": "Running it." },
+                        { "type": "toolCall", "id": "call-1", "name": "bash", "arguments": {} },
+                    ],
+                }),
+            },
+            16,
+        );
+        let page = history.page("run", 0, None);
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.seq)
+                .collect::<Vec<_>>(),
+            seqs,
+            "the final message reuses the streamed entries"
+        );
+        assert!(page.entries.iter().any(|entry| {
+            matches!(&entry.event, SubagentHistoryEvent::Thinking { text, .. } if text == "Check the logs.")
+        }));
+        assert!(page.entries.iter().any(|entry| {
+            matches!(&entry.event, SubagentHistoryEvent::Reply { text } if text == "Running it.")
+        }));
+
+        // A plain-string final message also reuses a streamed reply.
+        history.record(
+            &AgentEvent::AssistantStream {
+                event: AssistantStreamEvent::Start,
+            },
+            20,
+        );
+        history.record(
+            &AgentEvent::AssistantStream {
+                event: AssistantStreamEvent::TextDelta {
+                    content_index: 0,
+                    delta: "Hi".to_owned(),
+                },
+            },
+            21,
+        );
+        history.record(
+            &AgentEvent::MessageEnd {
+                message: json!({ "role": "assistant", "content": "Hi" }),
+            },
+            22,
+        );
+        let replies = history
+            .page("run", 0, None)
+            .entries
+            .iter()
+            .filter(|entry| matches!(&entry.event, SubagentHistoryEvent::Reply { text } if text == "Hi"))
+            .count();
+        assert_eq!(
+            replies, 1,
+            "the plain final message did not duplicate the reply"
+        );
+    }
+
+    #[test]
+    fn a_queued_prompt_shows_immediately_and_is_not_duplicated_when_delivered() {
+        let mut history = StepHistory::default();
+        history.record_queued_prompt("also check the lexer", 10);
+        let page = history.page("run", 0, None);
+        assert_eq!(page.entries.len(), 1);
+        assert!(matches!(
+            &page.entries[0].event,
+            SubagentHistoryEvent::Prompt { text } if text == "also check the lexer"
+        ));
+
+        history.record(
+            &AgentEvent::MessageEnd {
+                message: json!({ "role": "user", "content": "also check the lexer" }),
+            },
+            20,
+        );
+        let page = history.page("run", 0, None);
+        assert_eq!(
+            page.entries.len(),
+            1,
+            "the delivered message replaced the queued one"
+        );
+        assert!(matches!(
+            &page.entries[0].event,
+            SubagentHistoryEvent::Prompt { text } if text == "also check the lexer"
+        ));
     }
 
     #[test]
