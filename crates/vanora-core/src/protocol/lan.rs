@@ -24,19 +24,6 @@ pub fn is_direct_ip(ip: IpAddr) -> bool {
         || matches!(ip, IpAddr::V4(ip) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_vpn_range_is_valid_for_direct_pairing() {
-        assert!(!is_direct_ip(IpAddr::from([100, 63, 255, 255])));
-        assert!(is_direct_ip(IpAddr::from([100, 64, 0, 1])));
-        assert!(is_direct_ip(IpAddr::from([100, 127, 255, 254])));
-        assert!(!is_direct_ip(IpAddr::from([100, 128, 0, 0])));
-    }
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingChallenge {
@@ -94,4 +81,17 @@ pub struct LanListeners {
 pub struct PairingResponse {
     pub device: PairedDevice,
     pub bearer_token: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_vpn_range_is_valid_for_direct_pairing() {
+        assert!(!is_direct_ip(IpAddr::from([100, 63, 255, 255])));
+        assert!(is_direct_ip(IpAddr::from([100, 64, 0, 1])));
+        assert!(is_direct_ip(IpAddr::from([100, 127, 255, 254])));
+        assert!(!is_direct_ip(IpAddr::from([100, 128, 0, 0])));
+    }
 }

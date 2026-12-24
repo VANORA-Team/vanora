@@ -1377,6 +1377,440 @@ pub(crate) fn drain(root: &Path, id: &str) -> Result<Vec<TeamMessage>> {
     Ok(messages)
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TeamTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub details: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub created_by: String,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dispatches: Vec<TeamDispatch>,
+}
+
+/// A member's explicit link from a board task to work it delegated.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct TeamDispatch {
+    pub reference: String,
+    pub owner: String,
+    pub store: PathBuf,
+}
+
+/// The team sessions and task list presented by a frontend.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TeamSnapshot {
+    /// The team the session belongs to; `None` while it joined none, when the rest is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// The ID the session reading the team is a member under, which the board names its tasks'
+    /// owners by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    /// The team's other members: the session reading the team is left out.
+    pub sessions: Vec<TeamSession>,
+    /// The team's shared task board, every task on it.
+    pub tasks: Vec<TeamTask>,
+}
+
+/// The team the session `id` belongs to through `membership`, as a frontend shows it: the other
+/// members and the board. A session in no team reads as no team at all.
+pub(crate) fn snapshot(membership: &TeamMembership, id: &str) -> Result<TeamSnapshot> {
+    let Some((team, root)) = membership.current(id) else {
+        return Ok(TeamSnapshot::default());
+    };
+    Ok(TeamSnapshot {
+        team: Some(team),
+        member: Some(id.to_owned()),
+        sessions: list(&root)?
+            .into_iter()
+            .filter(|session| session.id != id)
+            .collect(),
+        tasks: list_tasks(&root)?,
+    })
+}
+
+/// Most session entries a team session's history reads from the end of its conversation.
+const TEAM_HISTORY_ENTRIES: usize = 160;
+
+/// Most bytes of session entries a team session's history reads.
+const TEAM_HISTORY_BYTES: usize = 2 * 1024 * 1024;
+
+/// What a team session did, read from the conversation it saved: its latest messages as a
+/// history, the way a subagent's is kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSessionHistory {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Moves whenever the session's conversation does. Pass it back as `known` to receive no
+    /// entries while nothing changed.
+    pub revision: u64,
+    /// Messages on the session's active branch, the ones before the history included.
+    pub message_count: usize,
+    /// The conversation has not moved since `known`, so `entries` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
+    /// Whether earlier parts of the conversation were left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
+    pub entries: Vec<crate::runtime::SubagentHistoryEntry>,
+}
+
+/// What the registered team session `id` did, read from its saved conversation in `store`.
+pub(crate) fn session_history(
+    root: &Path,
+    store: &crate::runtime::storage::transcript::SessionStore,
+    id: &str,
+    known: Option<u64>,
+) -> Result<TeamSessionHistory> {
+    validate_id(id)?;
+    // Only a member is read; the store also holds every other saved session.
+    let member = list(root)?
+        .into_iter()
+        .find(|session| session.id == id)
+        .with_context(|| format!("team session {id:?} is not registered"))?;
+    let session_id = id
+        .parse::<crate::runtime::storage::transcript::SessionId>()
+        .with_context(|| format!("team session {id:?} has no saved conversation"))?;
+    let reader = crate::runtime::session_read::SessionReadHandle {
+        interrupted_goal_entry: Default::default(),
+        source: crate::runtime::session_read::SessionReadSource::Persistent {
+            store: store.clone(),
+            id: session_id,
+        },
+        working_directory: PathBuf::new(),
+        compaction_active: Default::default(),
+        image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(false, None),
+        selection: None,
+        sandbox_capabilities: Default::default(),
+    };
+    let (snapshot, older) = reader
+        .load_recent_active(
+            std::num::NonZeroUsize::new(TEAM_HISTORY_ENTRIES).expect("a positive entry count"),
+            TEAM_HISTORY_BYTES,
+        )
+        .with_context(|| {
+            format!("team session {id:?} has no conversation saved in this host's session store")
+        })?;
+    let revision = conversation_revision(snapshot.active_leaf.as_deref(), snapshot.message_count);
+    let mut history = TeamSessionHistory {
+        session_id: id.to_owned(),
+        name: member.name.or(snapshot.session_name.clone()),
+        revision,
+        message_count: snapshot.message_count,
+        unchanged: known == Some(revision),
+        earlier: older.is_some(),
+        entries: Vec::new(),
+    };
+    if !history.unchanged {
+        let messages = crate::runtime::session_rpc::pi_agent_messages(snapshot.messages)?;
+        let recorded = crate::runtime::subagent_history::history_from_messages(&messages);
+        history.earlier |= recorded.dropped() > 0;
+        history.entries = recorded.entries();
+    }
+    Ok(history)
+}
+
+/// A number that changes whenever the conversation does: every saved entry moves the active
+/// leaf, and a switch to another branch does too.
+fn conversation_revision(active_leaf: Option<&str>, message_count: usize) -> u64 {
+    // FNV-1a, which is stable across processes, unlike the standard hasher.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in active_leaf
+        .unwrap_or_default()
+        .bytes()
+        .chain((message_count as u64).to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct TaskStore {
+    next_id: u64,
+    #[serde(default)]
+    tasks: Vec<TeamTask>,
+}
+
+pub(crate) const TASK_STATUSES: &[&str] = &["pending", "in_progress", "completed", "blocked"];
+
+fn read_tasks(connection: &Connection, team: &str) -> Result<TaskStore> {
+    let board: Option<String> = connection
+        .query_row(
+            "SELECT board FROM team_boards WHERE team = ?1",
+            [team],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(board
+        .map(|board| serde_json::from_str(&board))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn write_tasks(connection: &Connection, team: &str, store: &TaskStore) -> Result<()> {
+    connection.execute(
+        "INSERT INTO team_boards (team, board) VALUES (?1, ?2)
+         ON CONFLICT(team) DO UPDATE SET board = excluded.board",
+        params![team, serde_json::to_string(store)?],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn import_board(
+    connection: &Connection,
+    team: &str,
+    raw: &[u8],
+    had_roster: bool,
+) -> Result<()> {
+    let board: TaskStore = serde_json::from_slice(raw)?;
+    let payload = serde_json::to_string(&board)?;
+    connection.execute(
+        "INSERT INTO team_boards (team, board) VALUES (?1, ?2) ON CONFLICT(team) DO NOTHING",
+        params![team, payload],
+    )?;
+    let saved: String = connection.query_row(
+        "SELECT board FROM team_boards WHERE team = ?1",
+        [team],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(saved == payload, "conflicting saved team board {team}");
+    if had_roster {
+        connection.execute(
+            "INSERT OR IGNORE INTO team_rosters (team) VALUES (?1)",
+            [team],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn create_task(
+    root: &Path,
+    creator: &str,
+    title: &str,
+    details: &str,
+    depends_on: &[String],
+) -> Result<TeamTask> {
+    if title.trim().is_empty() {
+        bail!("team task title must not be empty");
+    }
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut store = read_tasks(&transaction, team)?;
+    store.next_id = store.next_id.saturating_add(1);
+    let task = TeamTask {
+        id: format!("team-{}", store.next_id),
+        title: title.trim().to_owned(),
+        details: details.to_owned(),
+        status: "pending".to_owned(),
+        owner: None,
+        depends_on: depends_on.to_vec(),
+        created_by: creator.to_owned(),
+        updated_at: now(),
+        dispatches: Vec::new(),
+    };
+    store.tasks.push(task.clone());
+    write_tasks(&transaction, team, &store)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+/// Release any `in_progress` tasks owned by `owner` when the member leaves or closes.
+fn release_member_tasks(connection: &Connection, team: &str, owner: &str) -> Result<()> {
+    let mut store = read_tasks(connection, team)?;
+    let timestamp = now();
+    let mut changed = false;
+    for task in &mut store.tasks {
+        if task.status == "in_progress" && task.owner.as_deref() == Some(owner) {
+            task.status = "pending".to_owned();
+            task.owner = None;
+            task.updated_at = timestamp;
+            changed = true;
+        }
+    }
+    if changed {
+        write_tasks(connection, team, &store)?;
+    }
+    Ok(())
+}
+
+/// Reset work assigned to a member whose registration has expired or been removed.
+fn reclaim_orphaned_tasks(
+    connection: &Connection,
+    team: &str,
+    store: &mut TaskStore,
+) -> Result<bool> {
+    let has_roster: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM team_rosters WHERE team = ?1)",
+        [team],
+        |row| row.get(0),
+    )?;
+    if !has_roster {
+        return Ok(false);
+    }
+    if !store
+        .tasks
+        .iter()
+        .any(|task| task.status == "in_progress" && task.owner.is_some())
+    {
+        return Ok(false);
+    }
+    let live_ids = list_members(connection, team)?
+        .into_iter()
+        .map(|stored| stored.session.id)
+        .collect::<std::collections::HashSet<_>>();
+    let timestamp = now();
+    let mut changed = false;
+    for task in &mut store.tasks {
+        if task.status == "in_progress"
+            && task
+                .owner
+                .as_deref()
+                .is_some_and(|owner| !live_ids.contains(owner))
+        {
+            task.status = "pending".to_owned();
+            task.owner = None;
+            task.updated_at = timestamp;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+pub(crate) fn update_task(
+    root: &Path,
+    id: &str,
+    status: Option<&str>,
+    owner: Option<&str>,
+    title: Option<&str>,
+    details: Option<&str>,
+    dispatch: Option<TeamDispatch>,
+) -> Result<TeamTask> {
+    if let Some(status) = status
+        && !TASK_STATUSES.contains(&status)
+    {
+        bail!("unknown team task status {status:?}");
+    }
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut store = read_tasks(&transaction, team)?;
+    let task = store
+        .tasks
+        .iter_mut()
+        .find(|task| task.id == id)
+        .with_context(|| format!("team task {id:?} was not found"))?;
+    if let Some(dispatch) = dispatch {
+        if task.owner.as_deref() != Some(dispatch.owner.as_str()) {
+            if task.owner.is_none() {
+                bail!(
+                    "team task {id:?} is unowned. Linking requires prior ownership. team_task_claim takes an available task in a separate call"
+                );
+            }
+            bail!(
+                "only the current owner of team task {id:?} can link their delegated work. team_task_list shows the owner"
+            );
+        }
+        if !task
+            .dispatches
+            .iter()
+            .any(|link| link.reference == dispatch.reference && link.owner == dispatch.owner)
+        {
+            task.dispatches.push(dispatch);
+        }
+    }
+    if let Some(status) = status {
+        task.status = status.to_owned();
+        if status == "pending" && owner.is_none() {
+            task.owner = None;
+        }
+    }
+    if let Some(owner) = owner {
+        if !is_live_member(&transaction, team, owner)? {
+            bail!(
+                "team session {owner:?} is not online. team_session_list shows other members' IDs. team_task_claim takes an available task for this session"
+            );
+        }
+        task.owner = Some(owner.to_owned());
+    }
+    if let Some(title) = title {
+        task.title = title.to_owned();
+    }
+    if let Some(details) = details {
+        task.details = details.to_owned();
+    }
+    task.updated_at = now();
+    let task = task.clone();
+    write_tasks(&transaction, team, &store)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+pub(crate) fn claim_task(root: &Path, id: &str, owner: &str) -> Result<TeamTask> {
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut store = read_tasks(&transaction, team)?;
+    if reclaim_orphaned_tasks(&transaction, team, &mut store)? {
+        write_tasks(&transaction, team, &store)?;
+    }
+    let completed = store
+        .tasks
+        .iter()
+        .filter(|task| task.status == "completed")
+        .map(|task| task.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let Some(task) = store.tasks.iter_mut().find(|task| task.id == id) else {
+        transaction.commit()?;
+        bail!("team task {id:?} was not found");
+    };
+    if task.owner.is_some() {
+        transaction.commit()?;
+        bail!("team task {id:?} is already owned by {:?}", task.owner);
+    }
+    if task.status != "pending" {
+        transaction.commit()?;
+        bail!("team task {id:?} is {:?}, not pending", task.status);
+    }
+    if let Some(dependency) = task
+        .depends_on
+        .iter()
+        .find(|dependency| !completed.contains(*dependency))
+    {
+        transaction.commit()?;
+        bail!("team task {id:?} is blocked by {dependency:?}");
+    }
+    task.owner = Some(owner.to_owned());
+    task.status = "in_progress".to_owned();
+    task.updated_at = now();
+    let task = task.clone();
+    write_tasks(&transaction, team, &store)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+pub(crate) fn list_tasks(root: &Path) -> Result<Vec<TeamTask>> {
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut store = read_tasks(&transaction, team)?;
+    if reclaim_orphaned_tasks(&transaction, team, &mut store)? {
+        write_tasks(&transaction, team, &store)?;
+    }
+    transaction.commit()?;
+    Ok(store.tasks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2030,438 +2464,4 @@ mod tests {
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TeamTask {
-    pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub details: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    pub created_by: String,
-    pub updated_at: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) dispatches: Vec<TeamDispatch>,
-}
-
-/// A member's explicit link from a board task to work it delegated.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct TeamDispatch {
-    pub reference: String,
-    pub owner: String,
-    pub store: PathBuf,
-}
-
-/// The team sessions and task list presented by a frontend.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct TeamSnapshot {
-    /// The team the session belongs to; `None` while it joined none, when the rest is empty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team: Option<String>,
-    /// The ID the session reading the team is a member under, which the board names its tasks'
-    /// owners by.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member: Option<String>,
-    /// The team's other members: the session reading the team is left out.
-    pub sessions: Vec<TeamSession>,
-    /// The team's shared task board, every task on it.
-    pub tasks: Vec<TeamTask>,
-}
-
-/// The team the session `id` belongs to through `membership`, as a frontend shows it: the other
-/// members and the board. A session in no team reads as no team at all.
-pub(crate) fn snapshot(membership: &TeamMembership, id: &str) -> Result<TeamSnapshot> {
-    let Some((team, root)) = membership.current(id) else {
-        return Ok(TeamSnapshot::default());
-    };
-    Ok(TeamSnapshot {
-        team: Some(team),
-        member: Some(id.to_owned()),
-        sessions: list(&root)?
-            .into_iter()
-            .filter(|session| session.id != id)
-            .collect(),
-        tasks: list_tasks(&root)?,
-    })
-}
-
-/// Most session entries a team session's history reads from the end of its conversation.
-const TEAM_HISTORY_ENTRIES: usize = 160;
-
-/// Most bytes of session entries a team session's history reads.
-const TEAM_HISTORY_BYTES: usize = 2 * 1024 * 1024;
-
-/// What a team session did, read from the conversation it saved: its latest messages as a
-/// history, the way a subagent's is kept.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TeamSessionHistory {
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Moves whenever the session's conversation does. Pass it back as `known` to receive no
-    /// entries while nothing changed.
-    pub revision: u64,
-    /// Messages on the session's active branch, the ones before the history included.
-    pub message_count: usize,
-    /// The conversation has not moved since `known`, so `entries` is empty.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unchanged: bool,
-    /// Whether earlier parts of the conversation were left out.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub earlier: bool,
-    pub entries: Vec<crate::runtime::SubagentHistoryEntry>,
-}
-
-/// What the registered team session `id` did, read from its saved conversation in `store`.
-pub(crate) fn session_history(
-    root: &Path,
-    store: &crate::runtime::storage::transcript::SessionStore,
-    id: &str,
-    known: Option<u64>,
-) -> Result<TeamSessionHistory> {
-    validate_id(id)?;
-    // Only a member is read; the store also holds every other saved session.
-    let member = list(root)?
-        .into_iter()
-        .find(|session| session.id == id)
-        .with_context(|| format!("team session {id:?} is not registered"))?;
-    let session_id = id
-        .parse::<crate::runtime::storage::transcript::SessionId>()
-        .with_context(|| format!("team session {id:?} has no saved conversation"))?;
-    let reader = crate::runtime::session_read::SessionReadHandle {
-        interrupted_goal_entry: Default::default(),
-        source: crate::runtime::session_read::SessionReadSource::Persistent {
-            store: store.clone(),
-            id: session_id,
-        },
-        working_directory: PathBuf::new(),
-        compaction_active: Default::default(),
-        image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(false, None),
-        selection: None,
-        sandbox_capabilities: Default::default(),
-    };
-    let (snapshot, older) = reader
-        .load_recent_active(
-            std::num::NonZeroUsize::new(TEAM_HISTORY_ENTRIES).expect("a positive entry count"),
-            TEAM_HISTORY_BYTES,
-        )
-        .with_context(|| {
-            format!("team session {id:?} has no conversation saved in this host's session store")
-        })?;
-    let revision = conversation_revision(snapshot.active_leaf.as_deref(), snapshot.message_count);
-    let mut history = TeamSessionHistory {
-        session_id: id.to_owned(),
-        name: member.name.or(snapshot.session_name.clone()),
-        revision,
-        message_count: snapshot.message_count,
-        unchanged: known == Some(revision),
-        earlier: older.is_some(),
-        entries: Vec::new(),
-    };
-    if !history.unchanged {
-        let messages = crate::runtime::session_rpc::pi_agent_messages(snapshot.messages)?;
-        let recorded = crate::runtime::subagent_history::history_from_messages(&messages);
-        history.earlier |= recorded.dropped() > 0;
-        history.entries = recorded.entries();
-    }
-    Ok(history)
-}
-
-/// A number that changes whenever the conversation does: every saved entry moves the active
-/// leaf, and a switch to another branch does too.
-fn conversation_revision(active_leaf: Option<&str>, message_count: usize) -> u64 {
-    // FNV-1a, which is stable across processes, unlike the standard hasher.
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in active_leaf
-        .unwrap_or_default()
-        .bytes()
-        .chain((message_count as u64).to_le_bytes())
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct TaskStore {
-    next_id: u64,
-    #[serde(default)]
-    tasks: Vec<TeamTask>,
-}
-
-pub(crate) const TASK_STATUSES: &[&str] = &["pending", "in_progress", "completed", "blocked"];
-
-fn read_tasks(connection: &Connection, team: &str) -> Result<TaskStore> {
-    let board: Option<String> = connection
-        .query_row(
-            "SELECT board FROM team_boards WHERE team = ?1",
-            [team],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(board
-        .map(|board| serde_json::from_str(&board))
-        .transpose()?
-        .unwrap_or_default())
-}
-
-fn write_tasks(connection: &Connection, team: &str, store: &TaskStore) -> Result<()> {
-    connection.execute(
-        "INSERT INTO team_boards (team, board) VALUES (?1, ?2)
-         ON CONFLICT(team) DO UPDATE SET board = excluded.board",
-        params![team, serde_json::to_string(store)?],
-    )?;
-    Ok(())
-}
-
-pub(crate) fn import_board(
-    connection: &Connection,
-    team: &str,
-    raw: &[u8],
-    had_roster: bool,
-) -> Result<()> {
-    let board: TaskStore = serde_json::from_slice(raw)?;
-    let payload = serde_json::to_string(&board)?;
-    connection.execute(
-        "INSERT INTO team_boards (team, board) VALUES (?1, ?2) ON CONFLICT(team) DO NOTHING",
-        params![team, payload],
-    )?;
-    let saved: String = connection.query_row(
-        "SELECT board FROM team_boards WHERE team = ?1",
-        [team],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(saved == payload, "conflicting saved team board {team}");
-    if had_roster {
-        connection.execute(
-            "INSERT OR IGNORE INTO team_rosters (team) VALUES (?1)",
-            [team],
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn create_task(
-    root: &Path,
-    creator: &str,
-    title: &str,
-    details: &str,
-    depends_on: &[String],
-) -> Result<TeamTask> {
-    if title.trim().is_empty() {
-        bail!("team task title must not be empty");
-    }
-    let (path, team) = team_storage(root);
-    let mut connection = state::open(&path)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut store = read_tasks(&transaction, team)?;
-    store.next_id = store.next_id.saturating_add(1);
-    let task = TeamTask {
-        id: format!("team-{}", store.next_id),
-        title: title.trim().to_owned(),
-        details: details.to_owned(),
-        status: "pending".to_owned(),
-        owner: None,
-        depends_on: depends_on.to_vec(),
-        created_by: creator.to_owned(),
-        updated_at: now(),
-        dispatches: Vec::new(),
-    };
-    store.tasks.push(task.clone());
-    write_tasks(&transaction, team, &store)?;
-    transaction.commit()?;
-    Ok(task)
-}
-
-/// Release any `in_progress` tasks owned by `owner` when the member leaves or closes.
-fn release_member_tasks(connection: &Connection, team: &str, owner: &str) -> Result<()> {
-    let mut store = read_tasks(connection, team)?;
-    let timestamp = now();
-    let mut changed = false;
-    for task in &mut store.tasks {
-        if task.status == "in_progress" && task.owner.as_deref() == Some(owner) {
-            task.status = "pending".to_owned();
-            task.owner = None;
-            task.updated_at = timestamp;
-            changed = true;
-        }
-    }
-    if changed {
-        write_tasks(connection, team, &store)?;
-    }
-    Ok(())
-}
-
-/// Reset work assigned to a member whose registration has expired or been removed.
-fn reclaim_orphaned_tasks(
-    connection: &Connection,
-    team: &str,
-    store: &mut TaskStore,
-) -> Result<bool> {
-    let has_roster: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM team_rosters WHERE team = ?1)",
-        [team],
-        |row| row.get(0),
-    )?;
-    if !has_roster {
-        return Ok(false);
-    }
-    if !store
-        .tasks
-        .iter()
-        .any(|task| task.status == "in_progress" && task.owner.is_some())
-    {
-        return Ok(false);
-    }
-    let live_ids = list_members(connection, team)?
-        .into_iter()
-        .map(|stored| stored.session.id)
-        .collect::<std::collections::HashSet<_>>();
-    let timestamp = now();
-    let mut changed = false;
-    for task in &mut store.tasks {
-        if task.status == "in_progress"
-            && task
-                .owner
-                .as_deref()
-                .is_some_and(|owner| !live_ids.contains(owner))
-        {
-            task.status = "pending".to_owned();
-            task.owner = None;
-            task.updated_at = timestamp;
-            changed = true;
-        }
-    }
-    Ok(changed)
-}
-
-pub(crate) fn update_task(
-    root: &Path,
-    id: &str,
-    status: Option<&str>,
-    owner: Option<&str>,
-    title: Option<&str>,
-    details: Option<&str>,
-    dispatch: Option<TeamDispatch>,
-) -> Result<TeamTask> {
-    if let Some(status) = status
-        && !TASK_STATUSES.contains(&status)
-    {
-        bail!("unknown team task status {status:?}");
-    }
-    let (path, team) = team_storage(root);
-    let mut connection = state::open(&path)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut store = read_tasks(&transaction, team)?;
-    let task = store
-        .tasks
-        .iter_mut()
-        .find(|task| task.id == id)
-        .with_context(|| format!("team task {id:?} was not found"))?;
-    if let Some(dispatch) = dispatch {
-        if task.owner.as_deref() != Some(dispatch.owner.as_str()) {
-            if task.owner.is_none() {
-                bail!(
-                    "team task {id:?} is unowned. Linking requires prior ownership. team_task_claim takes an available task in a separate call"
-                );
-            }
-            bail!(
-                "only the current owner of team task {id:?} can link their delegated work. team_task_list shows the owner"
-            );
-        }
-        if !task
-            .dispatches
-            .iter()
-            .any(|link| link.reference == dispatch.reference && link.owner == dispatch.owner)
-        {
-            task.dispatches.push(dispatch);
-        }
-    }
-    if let Some(status) = status {
-        task.status = status.to_owned();
-        if status == "pending" && owner.is_none() {
-            task.owner = None;
-        }
-    }
-    if let Some(owner) = owner {
-        if !is_live_member(&transaction, team, owner)? {
-            bail!(
-                "team session {owner:?} is not online. team_session_list shows other members' IDs. team_task_claim takes an available task for this session"
-            );
-        }
-        task.owner = Some(owner.to_owned());
-    }
-    if let Some(title) = title {
-        task.title = title.to_owned();
-    }
-    if let Some(details) = details {
-        task.details = details.to_owned();
-    }
-    task.updated_at = now();
-    let task = task.clone();
-    write_tasks(&transaction, team, &store)?;
-    transaction.commit()?;
-    Ok(task)
-}
-
-pub(crate) fn claim_task(root: &Path, id: &str, owner: &str) -> Result<TeamTask> {
-    let (path, team) = team_storage(root);
-    let mut connection = state::open(&path)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut store = read_tasks(&transaction, team)?;
-    if reclaim_orphaned_tasks(&transaction, team, &mut store)? {
-        write_tasks(&transaction, team, &store)?;
-    }
-    let completed = store
-        .tasks
-        .iter()
-        .filter(|task| task.status == "completed")
-        .map(|task| task.id.clone())
-        .collect::<std::collections::HashSet<_>>();
-    let Some(task) = store.tasks.iter_mut().find(|task| task.id == id) else {
-        transaction.commit()?;
-        bail!("team task {id:?} was not found");
-    };
-    if task.owner.is_some() {
-        transaction.commit()?;
-        bail!("team task {id:?} is already owned by {:?}", task.owner);
-    }
-    if task.status != "pending" {
-        transaction.commit()?;
-        bail!("team task {id:?} is {:?}, not pending", task.status);
-    }
-    if let Some(dependency) = task
-        .depends_on
-        .iter()
-        .find(|dependency| !completed.contains(*dependency))
-    {
-        transaction.commit()?;
-        bail!("team task {id:?} is blocked by {dependency:?}");
-    }
-    task.owner = Some(owner.to_owned());
-    task.status = "in_progress".to_owned();
-    task.updated_at = now();
-    let task = task.clone();
-    write_tasks(&transaction, team, &store)?;
-    transaction.commit()?;
-    Ok(task)
-}
-
-pub(crate) fn list_tasks(root: &Path) -> Result<Vec<TeamTask>> {
-    let (path, team) = team_storage(root);
-    let mut connection = state::open(&path)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut store = read_tasks(&transaction, team)?;
-    if reclaim_orphaned_tasks(&transaction, team, &mut store)? {
-        write_tasks(&transaction, team, &store)?;
-    }
-    transaction.commit()?;
-    Ok(store.tasks)
 }

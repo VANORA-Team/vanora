@@ -156,13 +156,11 @@ impl SandboxPaths {
 
 impl SandboxSettings {
     pub(crate) fn requested_network(&self) -> NetworkMode {
-        self.network.as_ref().map_or_else(
-            || {
-                if self.network_access {
-                    NetworkMode::Unrestricted
-                } else {
-                    NetworkMode::Offline
-                }
+        self.network.as_ref().map_or(
+            if self.network_access {
+                NetworkMode::Unrestricted
+            } else {
+                NetworkMode::Offline
             },
             |network| network.mode,
         )

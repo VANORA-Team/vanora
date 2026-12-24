@@ -102,7 +102,6 @@ impl Continuation {
         }
         let input = full["input"].as_array()?;
         let delta = input
-            .as_slice()
             .strip_prefix(prior.get("input")?.as_array()?.as_slice())?
             .strip_prefix(self.response_items.as_slice())?;
         // Avoid cloning the entire transcript just to replace it with the suffix.

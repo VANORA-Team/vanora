@@ -319,7 +319,7 @@ impl SessionStatsSnapshot {
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let prompt = self.tokens.prompt();
         (self.cache_read_known() && prompt > 0)
-            .then(|| self.tokens.cache_read as f64 / prompt as f64 * 100.0)
+            .then_some(self.tokens.cache_read as f64 / prompt as f64 * 100.0)
     }
 }
 
@@ -357,7 +357,8 @@ impl SessionCacheUsage {
     }
 
     pub fn hit_rate(&self) -> Option<f64> {
-        (self.known_read && self.prompt > 0).then(|| self.read as f64 / self.prompt as f64 * 100.0)
+        (self.known_read && self.prompt > 0)
+            .then_some(self.read as f64 / self.prompt as f64 * 100.0)
     }
 }
 
