@@ -160,7 +160,28 @@ impl Terminal {
                         )
                     });
                 captured.extend(chunk);
+                self.answer_cursor_queries(&mut captured);
             }
+        }
+    }
+
+    /// ConPTY asks the terminal for its cursor position before it starts the
+    /// child; without the answer the TUI never gets to draw.
+    fn answer_cursor_queries(&mut self, captured: &mut Vec<u8>) {
+        const QUERY: &[u8] = b"\x1b[6n";
+        const REPLY: &[u8] = b"\x1b[1;1R";
+        let mut replies = 0;
+        while let Some(index) = captured
+            .windows(QUERY.len())
+            .position(|window| window == QUERY)
+        {
+            captured.drain(index..index + QUERY.len());
+            replies += 1;
+        }
+        if replies > 0 {
+            let reply = REPLY.repeat(replies);
+            let _ = self.writer.write_all(&reply);
+            let _ = self.writer.flush();
         }
     }
 }

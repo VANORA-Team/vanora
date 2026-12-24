@@ -225,20 +225,22 @@ fn clicking_markdown_links_opens_web_file_and_workspace_targets_without_blocking
     let now = Instant::now();
 
     let click_at = |app: &mut App, column: u16| -> Option<String> {
-        let mut opened = None;
-        conversation::clear_gestures(app);
-        conversation::press(
-            app,
-            &hits,
-            mouse_event(MouseEventKind::Down(MouseButton::Left), row, column),
-            now,
-        );
-        let copied = conversation::release_with_opener(app, &hits, now, |url| {
-            opened = Some(url.to_owned());
-            Ok(())
-        });
-        assert_eq!(copied, None, "a single click on a link does not copy text");
-        opened
+        crate::hyperlinks::with_local_open_override(true, || {
+            let mut opened = None;
+            conversation::clear_gestures(app);
+            conversation::press(
+                app,
+                &hits,
+                mouse_event(MouseEventKind::Down(MouseButton::Left), row, column),
+                now,
+            );
+            let copied = conversation::release_with_opener(app, &hits, now, |url| {
+                opened = Some(url.to_owned());
+                Ok(())
+            });
+            assert_eq!(copied, None, "a single click on a link does not copy text");
+            opened
+        })
     };
 
     assert_eq!(
@@ -283,6 +285,7 @@ fn clicking_markdown_links_opens_web_file_and_workspace_targets_without_blocking
 
 #[test]
 fn non_osc8_markdown_links_survive_wrapping_and_user_bands() {
+    init_test_theme();
     let content = crate::transcript::BlockRows {
         rows: vec![Line::from("prefix linkword suffix")],
         mappings: Vec::new(),

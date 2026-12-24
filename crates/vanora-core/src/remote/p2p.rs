@@ -491,6 +491,11 @@ mod tests {
             for byte in 1..=CONNECTIONS {
                 tasks.spawn(async move {
                     let mut stream = TcpStream::connect(addr).await?;
+                    // Wait until the path has a place for this stream before
+                    // sending, as a TLS client waits for the server's greeting.
+                    let mut ready = [0u8; 1];
+                    stream.read_exact(&mut ready).await?;
+                    assert_eq!(ready, [0]);
                     let payload = vec![byte; 131_072];
                     stream.write_all(&payload).await?;
                     stream.shutdown().await?;
@@ -503,6 +508,7 @@ mod tests {
             for _ in 0..CONNECTIONS {
                 let (mut stream, _) = target.accept().await?;
                 tasks.spawn(async move {
+                    stream.write_all(&[0]).await?;
                     let mut data = Vec::new();
                     stream.read_to_end(&mut data).await?;
                     stream.write_all(&data).await?;

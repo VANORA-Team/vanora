@@ -243,6 +243,10 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
 
 /// Whether clicking `url` can invoke a local desktop handler from this process.
 pub(crate) fn can_open_target_locally(url: &str) -> bool {
+    #[cfg(test)]
+    if let Some(value) = LOCAL_OPEN_OVERRIDE.with(std::cell::Cell::get) {
+        return value;
+    }
     match classify_open_target(url) {
         Some(OpenTarget::LocalFile(_)) => {
             can_open_file_with_env(|name| env::var_os(name), current_platform())
@@ -250,6 +254,25 @@ pub(crate) fn can_open_target_locally(url: &str) -> bool {
         Some(OpenTarget::External(_)) => can_open_browser_locally(),
         None => true,
     }
+}
+
+/// Override local-open detection for one test on this thread.
+#[cfg(test)]
+pub(crate) fn with_local_open_override<T>(value: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOCAL_OPEN_OVERRIDE.with(|cell| cell.set(None));
+        }
+    }
+    LOCAL_OPEN_OVERRIDE.with(|cell| cell.set(Some(value)));
+    let _reset = Reset;
+    f()
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCAL_OPEN_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Label and text copied to the clipboard when a click falls back to copying on a remote session.
