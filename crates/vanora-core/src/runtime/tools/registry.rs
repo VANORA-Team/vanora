@@ -204,7 +204,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write_stdin".to_owned(),
-            description: "Accesses a running bash session by ID. chars sends exact input, including any newline. Empty or omitted chars reads newly produced output once without writing; do not poll in a loop waiting for a command to finish. terminate stops the process group.".to_owned(),
+            description: "Accesses a running bash session by ID. chars sends exact input, including any newline. Empty or omitted chars reads newly produced output once without writing; use it to read output, not to wait for completion. terminate stops the process group.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
