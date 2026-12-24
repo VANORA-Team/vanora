@@ -98,6 +98,14 @@ pub(crate) struct NextRunModel {
     pub(crate) speed: ModelSpeed,
 }
 
+/// A hyperlink hit recorded on left mouse down, awaiting a non-dragged release.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PressedHyperlink {
+    pub(crate) column: u16,
+    pub(crate) row: u16,
+    pub(crate) url: String,
+}
+
 pub(crate) struct App {
     pub(crate) provider_label: String,
     pub(crate) api_label: Option<String>,
@@ -421,6 +429,10 @@ pub(crate) struct App {
     pub(crate) last_user_prompt_rows: Vec<usize>,
     /// The clickable link labels the last painted transcript frame drew, in screen cells.
     pub(crate) last_hyperlink_hits: Vec<HyperlinkHit>,
+    /// The hyperlink a left press landed on, activated on release when no drag occurred.
+    pub(crate) hyperlink_press: Option<PressedHyperlink>,
+    /// HTML preview id queued by a single-click on a preview card, opened by the event loop.
+    pub(crate) pending_preview_open: Option<String>,
     /// Set while a left press that landed on the transcript scrollbar is dragging it.
     pub(crate) transcript_scrollbar_drag: bool,
     /// Track rows between the pointer and the top of the thumb when the drag started.
@@ -815,6 +827,8 @@ impl App {
             document_rows: 0,
             last_user_prompt_rows: Vec::new(),
             last_hyperlink_hits: Vec::new(),
+            hyperlink_press: None,
+            pending_preview_open: None,
             transcript_scrollbar_drag: false,
             transcript_scrollbar_grab: 0,
             transcript_scroll_activity: None,

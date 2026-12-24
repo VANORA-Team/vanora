@@ -186,6 +186,130 @@ fn dragging_across_a_user_message_highlights_against_its_band() {
 }
 
 #[test]
+fn clicking_markdown_links_opens_web_file_and_workspace_targets_without_blocking_drag() {
+    init_test_theme();
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_path = manifest_dir.join("Cargo.toml");
+    let manifest_url = url::Url::from_file_path(&manifest_path)
+        .expect("manifest file URL")
+        .to_string();
+
+    let mut app = test_app();
+    app.quiet_startup = true;
+    app.copy_on_select = true;
+    app.workspace_root = Some(manifest_dir);
+    app.transcript.begin_markdown();
+    app.transcript.push_str(&format!(
+        "Open [web](https://example.com/docs) and [cargo](Cargo.toml#L1) and [manifest]({manifest_url}#L1-L5)\n"
+    ));
+    let tabs = [test_tab(1)];
+    let (rows, mut hits) = draw_rows(&app, &tabs, 100, 24);
+    let mut painted = conversation::PaintedScroll::default();
+    conversation::after_frame(&mut app, &mut hits, &mut painted);
+
+    let plain_rows: Vec<String> = rows.iter().map(|line| strip_ansi(line)).collect();
+    let row = plain_rows
+        .iter()
+        .position(|line| {
+            line.contains("web") && line.contains("cargo") && line.contains("manifest")
+        })
+        .expect("the markdown link row is visible") as u16;
+    let line = &plain_rows[usize::from(row)];
+    let col_of = |needle: &str| {
+        let byte = line.find(needle).expect("label is visible");
+        text_util::display_width(&line[..byte]) as u16
+    };
+    let web_col = col_of("web");
+    let cargo_col = col_of("cargo");
+    let manifest_col = col_of("manifest");
+    let now = Instant::now();
+
+    let click_at = |app: &mut App, column: u16| -> Option<String> {
+        let mut opened = None;
+        conversation::clear_gestures(app);
+        conversation::press(
+            app,
+            &hits,
+            mouse_event(MouseEventKind::Down(MouseButton::Left), row, column),
+            now,
+        );
+        let copied = conversation::release_with_opener(app, &hits, now, |url| {
+            opened = Some(url.to_owned());
+            Ok(())
+        });
+        assert_eq!(copied, None, "a single click on a link does not copy text");
+        opened
+    };
+
+    assert_eq!(
+        click_at(&mut app, web_col).as_deref(),
+        Some("https://example.com/docs")
+    );
+    let cargo_target = click_at(&mut app, cargo_col).expect("workspace-relative file link opens");
+    assert_eq!(
+        crate::hyperlinks::classify_open_target(&cargo_target),
+        Some(crate::hyperlinks::OpenTarget::LocalFile(
+            manifest_path.clone()
+        ))
+    );
+    let manifest_target = click_at(&mut app, manifest_col).expect("explicit file:// link opens");
+    assert_eq!(
+        crate::hyperlinks::classify_open_target(&manifest_target),
+        Some(crate::hyperlinks::OpenTarget::LocalFile(manifest_path))
+    );
+
+    // Dragging across a link selects and copies text instead of opening the link.
+    let mut opened = false;
+    conversation::clear_gestures(&mut app);
+    conversation::press(
+        &mut app,
+        &hits,
+        mouse_event(MouseEventKind::Down(MouseButton::Left), row, web_col),
+        now,
+    );
+    conversation::drag(&mut app, &hits, left_drag(row, cargo_col + 4), now);
+    let copied = conversation::release_with_opener(&mut app, &hits, now, |_| {
+        opened = true;
+        Ok(())
+    });
+    assert!(!opened, "dragging from a link must not activate it");
+    assert!(
+        copied
+            .as_ref()
+            .is_some_and(|(text, _)| text.contains("web") && text.contains("cargo")),
+        "dragging from a link still copies its text: {copied:?}"
+    );
+}
+
+#[test]
+fn non_osc8_markdown_links_survive_wrapping_and_user_bands() {
+    let content = crate::transcript::BlockRows {
+        rows: vec![Line::from("prefix linkword suffix")],
+        mappings: Vec::new(),
+        links: vec![vanora_tui_sdk::markdown::Link {
+            row: 0,
+            columns: 7..15,
+            url: "https://example.com/wrapped".to_owned(),
+        }],
+        band: vec![true],
+    };
+    let (lines, _, _, wrapped_links) =
+        crate::transcript::wrap_transcript_block_lines(&content, 12, true);
+    assert!(lines.len() >= 2, "row should wrap at width 12");
+    assert_eq!(wrapped_links.len(), 1);
+    assert_eq!(wrapped_links[0].url, "https://example.com/wrapped");
+    // In a user-message band, wrapped text is indented by 1 column after the bar gap.
+    let link_row = &lines[wrapped_links[0].row];
+    let text = match link_row {
+        crate::transcript::CachedLine::Owned(line) => line_text(line),
+        _ => String::new(),
+    };
+    let start = wrapped_links[0].columns.start;
+    let end = wrapped_links[0].columns.end;
+    assert_eq!(&text[start..end], "linkword");
+}
+
+#[test]
 fn a_markdown_selection_copies_the_same_source_after_resize() {
     init_test_theme();
     let mut app = test_app();

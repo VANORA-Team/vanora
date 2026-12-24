@@ -810,12 +810,28 @@ pub(crate) fn draw_transcript_lines(
             }
         }
         if selectable {
+            let screen_row_u16 = screen_row.min(usize::from(u16::MAX)) as u16;
             line_hyperlink_hits(
                 &line,
-                screen_row.min(usize::from(u16::MAX)) as u16,
+                screen_row_u16,
                 column_width_u16,
                 &mut hits.hyperlinks,
             );
+            if let Some(rendered) = rendered
+                && let Some(cached_line) = document_line.checked_sub(lines.prefix.len())
+                && cached_line < rendered.line_count()
+            {
+                for link in rendered.row_links(cached_line) {
+                    crate::hyperlinks::push_hyperlink_hit(
+                        &mut hits.hyperlinks,
+                        screen_row_u16,
+                        pad.saturating_add(link.columns.start),
+                        pad.saturating_add(link.columns.end),
+                        usize::from(column_width_u16),
+                        link.url.clone(),
+                    );
+                }
+            }
             hits.transcript.rows.push(copy_row.unwrap_or_default());
             hits.transcript.row_joins.push(
                 rendered
@@ -1554,7 +1570,14 @@ fn draw_inner(
             line.spans
                 .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
         }
-        paint_line(frame, goal_start_row.saturating_add(offset), line);
+        let row = goal_start_row.saturating_add(offset);
+        line_hyperlink_hits(
+            &line,
+            row as u16,
+            content_width,
+            &mut conversation.hyperlinks,
+        );
+        paint_line(frame, row, line);
     }
     for (offset, line) in plan_lines.into_iter().enumerate() {
         let mut line = line;
@@ -1562,7 +1585,14 @@ fn draw_inner(
             line.spans
                 .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
         }
-        paint_line(frame, plan_start_row.saturating_add(offset), line);
+        let row = plan_start_row.saturating_add(offset);
+        line_hyperlink_hits(
+            &line,
+            row as u16,
+            content_width,
+            &mut conversation.hyperlinks,
+        );
+        paint_line(frame, row, line);
     }
     for (offset, line) in side_question_lines.into_iter().enumerate() {
         let mut line = line;
@@ -1570,7 +1600,14 @@ fn draw_inner(
             line.spans
                 .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
         }
-        paint_line(frame, side_question_start_row.saturating_add(offset), line);
+        let row = side_question_start_row.saturating_add(offset);
+        line_hyperlink_hits(
+            &line,
+            row as u16,
+            content_width,
+            &mut conversation.hyperlinks,
+        );
+        paint_line(frame, row, line);
     }
     for (offset, line) in pending_lines.into_iter().enumerate() {
         paint_line(frame, pending_start_row.saturating_add(offset), line);

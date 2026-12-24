@@ -3283,11 +3283,6 @@ async fn run_with_args(
                             ) {
                                 conversation::PressOutcome::Redraw => changed = true,
                                 conversation::PressOutcome::Unchanged => {}
-                                conversation::PressOutcome::OpenPreview(id) => {
-                                    let mode = hosts.mode(tab);
-                                    html_preview::open(tab, mode, &event_tx, &id);
-                                    changed = true;
-                                }
                             }
                         }
                     }
@@ -3324,6 +3319,12 @@ async fn run_with_args(
                             .map(|text| (text, "Copying prompt selection…"));
                         if let Some((text, status)) = conversation_copy.or(prompt_copy) {
                             schedule_selection_copy(app, text, status, released_at);
+                        }
+                        if let Some(id) = tabs[active_tab].app.pending_preview_open.take() {
+                            let tab = &mut tabs[active_tab];
+                            let mode = hosts.mode(tab);
+                            html_preview::open(tab, mode, &event_tx, &id);
+                            changed = true;
                         }
                     }
                     MouseEventKind::Moved => {

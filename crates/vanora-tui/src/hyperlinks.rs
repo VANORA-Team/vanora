@@ -2,9 +2,10 @@
 //! and the platform command that hands the URL to the system browser.
 
 use std::{
+    borrow::Cow,
     env,
     ffi::{OsStr, OsString},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -57,7 +58,7 @@ pub(crate) fn line_hyperlink_hits(
                     Some(Some(link)) => open = Some((link.url, column)),
                     Some(None) => {
                         if let Some((url, start)) = open.take() {
-                            push_hit(hits, row, start, column, width, url);
+                            push_hyperlink_hit(hits, row, start, column, width, url);
                         }
                     }
                     None => {}
@@ -74,9 +75,9 @@ pub(crate) fn line_hyperlink_hits(
     }
 }
 
-/// Pushes the hit for a label that covers the columns `start..end`, or drops it when it is empty,
-/// starts past the row, or leaves the recorded hits full.
-fn push_hit(
+/// Pushes the hit for a label that covers the columns `start..end`, coalescing adjacent hits for
+/// the same URL on the same row, or drops it when empty, out of bounds, or past the hit cap.
+pub(crate) fn push_hyperlink_hit(
     hits: &mut Vec<HyperlinkHit>,
     row: u16,
     start: usize,
@@ -96,6 +97,14 @@ fn push_hit(
     let (Ok(start_col), Ok(end_col)) = (u16::try_from(start), u16::try_from(end - 1)) else {
         return;
     };
+    if let Some(last) = hits.last_mut()
+        && last.row == row
+        && last.url == url
+        && last.end_col.saturating_add(1) == start_col
+    {
+        last.end_col = end_col;
+        return;
+    }
     hits.push(HyperlinkHit {
         row,
         start_col,
@@ -110,12 +119,52 @@ pub(crate) fn hit_at(hits: &[HyperlinkHit], row: u16, column: u16) -> Option<&Hy
         .find(|hit| hit.row == row && hit.start_col <= column && column <= hit.end_col)
 }
 
-/// The URL a press may open, or `None` for every other scheme.
+/// What a clickable hyperlink opens when activated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OpenTarget<'a> {
+    /// An `http`, `https`, or `mailto` URL handed to `$BROWSER` or the system URL handler.
+    External(&'a str),
+    /// A local filesystem path decoded from a safe `file://` URL, handed to the OS default app.
+    LocalFile(PathBuf),
+}
+
+/// Classifies `url` into an openable external URL or local file path, rejecting unsafe schemes
+/// and remote/UNC file shares.
+pub(crate) fn classify_open_target(url: &str) -> Option<OpenTarget<'_>> {
+    let target = terminal_hyperlink_target(url)?;
+    if target
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        let mut parsed = url::Url::parse(target).ok()?;
+        if !matches!(parsed.host_str(), None | Some("") | Some("localhost")) {
+            return None;
+        }
+        parsed.set_fragment(None);
+        parsed.set_query(None);
+        let path = parsed.to_file_path().ok()?;
+        if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+            && !matches!(
+                prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            )
+        {
+            return None;
+        }
+        let lossy = path.to_string_lossy();
+        if lossy.starts_with("//") || lossy.starts_with("/\\") || lossy.starts_with(r"\\") {
+            return None;
+        }
+        return Some(OpenTarget::LocalFile(path));
+    }
+    Some(OpenTarget::External(target))
+}
+
+/// The URL a click may open, or `None` for unsupported or unsafe targets.
 ///
-/// Only `http`, `https` and `mailto` targets open; the check is case-insensitive and shares the
-/// renderer's rule, so every painted link is openable.
+/// Supports `http`, `https`, `mailto`, and safe local `file://` targets.
 pub(crate) fn openable_url(url: &str) -> Option<&str> {
-    terminal_hyperlink_target(url)
+    classify_open_target(url).map(|_| url)
 }
 
 /// Encodes a link whose target and single-line label have no terminal escapes.
@@ -175,15 +224,42 @@ fn current_platform() -> Option<OpenPlatform> {
     }
 }
 
-/// Opens `url` in the system browser without waiting for it.
+/// Opens `url` in the system browser (or default desktop handler for local `file://` targets)
+/// without waiting for it.
 ///
-/// A URL whose scheme is not `http`, `https` or `mailto` is ignored, and the error is the status
-/// to report when the opener could not be started; the opened browser's own exit is not observed.
+/// Unsupported or unsafe URLs are ignored, and errors report why the target could not be opened.
 pub(crate) fn open_url(url: &str) -> Result<(), String> {
-    let Some(url) = openable_url(url) else {
-        return Ok(());
-    };
-    launch_url(url)
+    match classify_open_target(url) {
+        Some(OpenTarget::External(url)) => launch_url(url),
+        Some(OpenTarget::LocalFile(path)) => {
+            if !path.exists() {
+                return Err(format!("File not found: {}", path.display()));
+            }
+            launch_local_file(&path)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Whether clicking `url` can invoke a local desktop handler from this process.
+pub(crate) fn can_open_target_locally(url: &str) -> bool {
+    match classify_open_target(url) {
+        Some(OpenTarget::LocalFile(_)) => {
+            can_open_file_with_env(|name| env::var_os(name), current_platform())
+        }
+        Some(OpenTarget::External(_)) => can_open_browser_locally(),
+        None => true,
+    }
+}
+
+/// Label and text copied to the clipboard when a click falls back to copying on a remote session.
+pub(crate) fn clipboard_fallback_for_url(url: &str) -> (&'static str, Cow<'_, str>) {
+    match classify_open_target(url) {
+        Some(OpenTarget::LocalFile(path)) => {
+            ("path", Cow::Owned(path.to_string_lossy().into_owned()))
+        }
+        _ => ("link", Cow::Borrowed(url)),
+    }
 }
 
 /// Hands a target from a successfully written export to the system's file handler.
@@ -224,6 +300,14 @@ fn can_open_browser_with_env(
     {
         return true;
     }
+    can_open_file_with_env(read_env, platform)
+}
+
+fn can_open_file_with_env(
+    read_env: impl Fn(&str) -> Option<OsString>,
+    platform: Option<OpenPlatform>,
+) -> bool {
+    let has_non_empty = |name: &str| read_env(name).is_some_and(|value| !value.is_empty());
     if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"]
         .into_iter()
         .any(has_non_empty)
@@ -273,6 +357,40 @@ fn uses_shift_click_with_env(
         || read_env("WEZTERM_EXECUTABLE").is_some_and(|value| !value.is_empty())
         || read_env("WEZTERM_UNIX_SOCKET").is_some_and(|value| !value.is_empty());
     is_wezterm || !can_open_browser_with_env(&read_env, platform)
+}
+
+fn launch_local_file(path: &Path) -> Result<(), String> {
+    let platform = current_platform().ok_or("Opening files on Android requires Termux")?;
+    let mut command = match platform {
+        OpenPlatform::Linux => {
+            let mut cmd = Command::new("xdg-open");
+            cmd.arg(path);
+            cmd
+        }
+        OpenPlatform::Termux => {
+            let mut cmd = Command::new("termux-open");
+            cmd.arg(path);
+            cmd
+        }
+        OpenPlatform::MacOs => {
+            let mut cmd = Command::new("open");
+            cmd.arg(path);
+            cmd
+        }
+        OpenPlatform::Windows => {
+            let mut cmd = Command::new("rundll32");
+            cmd.arg("url.dll,FileProtocolHandler").arg(path);
+            cmd
+        }
+    };
+    command
+        .env_remove(vanora_core::runtime::OSC7577_TOKEN_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("Could not open file: {error}"))
 }
 
 fn launch_url(url: &str) -> Result<(), String> {
@@ -357,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn only_web_and_mail_schemes_are_openable() {
+    fn web_mail_and_safe_local_file_urls_are_openable() {
         for url in [
             "https://example.com",
             "HTTP://EXAMPLE.COM/path",
@@ -365,14 +483,27 @@ mod tests {
             "MailTo:person@example.com",
         ] {
             assert_eq!(openable_url(url), Some(url), "{url} opens");
+            assert_eq!(classify_open_target(url), Some(OpenTarget::External(url)));
         }
+
+        assert_eq!(
+            classify_open_target("file:///tmp/my%20notes.md#L10-L20"),
+            Some(OpenTarget::LocalFile(PathBuf::from("/tmp/my notes.md")))
+        );
+        assert_eq!(
+            classify_open_target("file://localhost/tmp/readme.md?raw=1"),
+            Some(OpenTarget::LocalFile(PathBuf::from("/tmp/readme.md")))
+        );
 
         for url in [
             "",
             "example.com",
             "ftp://example.com",
-            "file:///tmp/secret",
+            "file://evil.com/tmp/secret",
+            "file:////evil.com/share/secret",
+            "file:///\\\\evil.com\\share\\secret",
             "javascript:alert(1)",
+            "https://",
             "https:/one-slash",
             "mailto:",
             "https://example.com/\x1b]0;title\x07",

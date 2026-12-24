@@ -63,6 +63,8 @@ pub(crate) struct CachedBlock {
     pub(crate) lines: Vec<CachedLine>,
     /// Indexed by visual row when this block has source mappings. Unmapped blocks leave this empty.
     pub(crate) mappings: Vec<Option<WrappedMapping>>,
+    /// Clickable link column ranges in visual row order when OSC 8 sequences are omitted.
+    pub(crate) links: Vec<vanora_tui_sdk::markdown::Link>,
     /// Whether each of `lines` belongs to the user message band. A logical row's flag covers
     /// every line it wraps into, so this is indexed by wrapped line, not by `content` row.
     pub(crate) line_band: Vec<bool>,
@@ -182,7 +184,7 @@ impl CachedBlock {
             rows,
             ..BlockRows::default()
         };
-        let (lines, line_band, mappings) =
+        let (lines, line_band, mappings, links) =
             wrap_transcript_block_lines(&content, key.width, is_last);
         Self {
             text_start: offset,
@@ -192,6 +194,7 @@ impl CachedBlock {
             lines,
             line_band,
             mappings,
+            links,
             markdown_before: MarkdownLayout::default(),
             in_markdown_before: false,
             in_user_message_band_before: false,
@@ -212,14 +215,14 @@ impl CachedBlock {
 
     /// Re-wraps the block's rows at the current width.
     pub(crate) fn set_lines(&mut self, width: usize, is_last: bool) {
-        (self.lines, self.line_band, self.mappings) =
+        (self.lines, self.line_band, self.mappings, self.links) =
             wrap_transcript_block_lines(&self.content, width, is_last);
     }
 }
 
 impl OpenBlock {
     pub(crate) fn finish(self, key: &RenderKey, is_last: bool) -> CachedBlock {
-        let (lines, line_band, mappings) =
+        let (lines, line_band, mappings, links) =
             wrap_transcript_block_lines(&self.content, key.width, is_last);
         CachedBlock {
             text_start: self.text_start,
@@ -229,6 +232,7 @@ impl OpenBlock {
             lines,
             line_band,
             mappings,
+            links,
             markdown_before: self.markdown_before,
             in_markdown_before: self.in_markdown_before,
             in_user_message_band_before: self.in_user_message_band_before,
@@ -254,6 +258,8 @@ pub(crate) struct BlockRows {
     pub(crate) rows: Vec<Line<'static>>,
     /// Source mappings in logical row order, omitting rows without a map.
     pub(crate) mappings: Vec<(usize, RowMapping)>,
+    /// Link column ranges in logical row order when OSC 8 sequences are not embedded in `rows`.
+    pub(crate) links: Vec<vanora_tui_sdk::markdown::Link>,
     /// Whether the row is inside the user message band.
     pub(crate) band: Vec<bool>,
 }
@@ -273,6 +279,11 @@ impl BlockRows {
         }
         let continues_row = !self.rows.last().is_some_and(widgets::text::is_blank_row);
         let row_offset = self.rows.len() - usize::from(continues_row);
+        let continued_column = if continues_row {
+            self.rows.last().map_or(0, widgets::text::line_width)
+        } else {
+            0
+        };
         let mut rows = incoming.rows.into_iter();
         let mut band = incoming.band.into_iter();
         let mut mappings = incoming.mappings.into_iter().peekable();
@@ -281,7 +292,7 @@ impl BlockRows {
             let first = rows.next().expect("there is a row to append");
             if let Some((0, _)) = mappings.peek() {
                 let (_, incoming) = mappings.next().expect("the first row is mapped");
-                let column = widgets::text::line_width(last);
+                let column = continued_column;
                 let bytes = line_text(last).len();
                 if self
                     .mappings
@@ -311,6 +322,15 @@ impl BlockRows {
         self.band.extend(band);
         self.mappings
             .extend(mappings.map(|(row, mapping)| (row_offset + row, mapping)));
+        self.links
+            .extend(incoming.links.into_iter().map(|mut link| {
+                if continues_row && link.row == 0 {
+                    link.columns =
+                        link.columns.start + continued_column..link.columns.end + continued_column;
+                }
+                link.row += row_offset;
+                link
+            }));
     }
 }
 
@@ -353,6 +373,7 @@ pub(crate) struct TranscriptBlockStart {
 /// row means the fragment ended with a newline.
 pub(crate) struct TranscriptAtom {
     pub(crate) mappings: Vec<(usize, RowMapping)>,
+    pub(crate) links: Vec<vanora_tui_sdk::markdown::Link>,
     pub(crate) text_start: usize,
     pub(crate) text_end: usize,
     pub(crate) kind: TranscriptBlockKind,
@@ -368,6 +389,7 @@ impl TranscriptAtom {
     pub(crate) fn new(text_start: usize, text_end: usize, kind: TranscriptBlockKind) -> Self {
         Self {
             mappings: Vec::new(),
+            links: Vec::new(),
             text_start,
             text_end,
             kind,
@@ -750,6 +772,25 @@ impl RenderedTranscript<'_> {
             .get(index.saturating_sub(self.line_starts[block_index]))
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Cached non-OSC8 link regions on visual transcript line `index`.
+    pub(crate) fn row_links(&self, index: usize) -> &[vanora_tui_sdk::markdown::Link] {
+        if self.line_starts.last().copied().unwrap_or(0) == 0 || index >= self.line_count() {
+            return &[];
+        }
+        let block_index = match self.line_starts.binary_search(&index) {
+            Ok(block_index) => block_index.min(self.blocks.len() - 1),
+            Err(insert_at) => insert_at.saturating_sub(1),
+        };
+        let links = &self.blocks[block_index].links;
+        if links.is_empty() {
+            return &[];
+        }
+        let local_row = index.saturating_sub(self.line_starts[block_index]);
+        let start = links.partition_point(|link| link.row < local_row);
+        let end = start + links[start..].partition_point(|link| link.row == local_row);
+        &links[start..end]
     }
 
     /// Transcript line where each visible tool block starts, in transcript order.

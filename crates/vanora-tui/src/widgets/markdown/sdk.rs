@@ -1,6 +1,9 @@
 //! Vanora's presentation and rendering extensions for Teahouse Markdown.
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use ratatui::{
     style::{Modifier, Style},
@@ -33,6 +36,7 @@ struct Presentation {
     mermaid: bool,
     hyperlinks: bool,
     thinking: bool,
+    workspace_root: Option<PathBuf>,
 }
 
 impl Presentation {
@@ -59,6 +63,7 @@ impl Presentation {
             mermaid: preferences::markdown_mermaid() != preferences::MarkdownMermaidMode::Off,
             hyperlinks: crate::terminal_supports_hyperlinks(),
             thinking,
+            workspace_root: None,
         }
     }
 
@@ -164,6 +169,105 @@ impl MarkdownExtensions for Presentation {
                 .collect(),
         )
     }
+
+    fn resolve_link(&self, href: &str) -> Option<String> {
+        resolve_markdown_file_link(href, self.workspace_root.as_deref())
+    }
+}
+
+/// Resolves an existing local absolute or workspace-relative file link (with optional `#L...`
+/// fragment or `:line[:col]` suffix) into a `file://` URL.
+fn resolve_markdown_file_link(href: &str, workspace_root: Option<&Path>) -> Option<String> {
+    if href.is_empty()
+        || href.len() > 4096
+        || href.starts_with('#')
+        || href.starts_with("//")
+        || href.starts_with(r"\\")
+        || href.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let (raw_path, fragment) = match href.split_once('#') {
+        Some((path, fragment)) => (path, Some(fragment)),
+        None => (href, None),
+    };
+    if raw_path.is_empty() {
+        return None;
+    }
+    if let Some((prefix, rest)) = raw_path.split_once(':') {
+        let is_drive = prefix.len() == 1 && prefix.bytes().all(|b| b.is_ascii_alphabetic());
+        let is_line_suffix = is_line_col_suffix(rest);
+        if !is_drive && !is_line_suffix && !prefix.contains(['/', '\\']) && prefix.len() > 1 {
+            return None;
+        }
+    }
+    let candidate = existing_local_path(raw_path, workspace_root).or_else(|| {
+        let stripped = strip_line_col_suffix(raw_path)?;
+        existing_local_path(stripped, workspace_root)
+    })?;
+    let mut url = crate::widgets::tool_card::file_url(&candidate.to_string_lossy(), None)?;
+    if let Some(fragment) = fragment
+        && !fragment.is_empty()
+        && !fragment
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        url.push('#');
+        url.push_str(fragment);
+    }
+    Some(url)
+}
+
+fn is_line_col_suffix(value: &str) -> bool {
+    let mut parts = value.split(':');
+    let Some(line) = parts.next() else {
+        return false;
+    };
+    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(column) => {
+            !column.is_empty()
+                && column.bytes().all(|b| b.is_ascii_digit())
+                && parts.next().is_none()
+        }
+    }
+}
+
+fn strip_line_col_suffix(path: &str) -> Option<&str> {
+    let (head, tail) = path.rsplit_once(':')?;
+    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some((inner_head, inner_tail)) = head.rsplit_once(':')
+            && !inner_tail.is_empty()
+            && inner_tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            return (!inner_head.is_empty()).then_some(inner_head);
+        }
+        return (!head.is_empty()).then_some(head);
+    }
+    None
+}
+
+fn existing_local_path(raw_path: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
+    let path = Path::new(raw_path);
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+        && !matches!(
+            prefix.kind(),
+            std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        )
+    {
+        return None;
+    }
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else if !path.has_root() {
+        workspace_root?.join(path)
+    } else {
+        return None;
+    };
+    resolved.exists().then_some(resolved)
 }
 
 /// The prepared segment and its resolved application inputs.
@@ -190,6 +294,11 @@ impl<'a> MarkdownSource<'a> {
         self
     }
 
+    pub(crate) fn with_workspace_root(mut self, workspace_root: Option<&Path>) -> Self {
+        self.presentation.workspace_root = workspace_root.map(Path::to_path_buf);
+        self
+    }
+
     pub(crate) fn prepare<'b>(&'b self, state: &mut MarkdownLayout) -> Prepared<'b> {
         Prepared {
             source: vanora_tui_sdk::markdown::MarkdownSource::new(
@@ -212,6 +321,7 @@ pub(crate) struct Prepared<'a> {
 pub(crate) struct MarkdownRows {
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) mappings: Vec<RowMapping>,
+    pub(crate) links: Vec<vanora_tui_sdk::markdown::Link>,
     pub(crate) image_sources: Vec<(usize, Range<usize>)>,
     pub(crate) used_lines: Option<usize>,
     pub(crate) ends_with_newline: bool,
@@ -254,14 +364,15 @@ impl Prepared<'_> {
             }
             text::mark_markdown_copy(row, mapping);
         }
-        let lines = if self.hyperlinks {
-            rendered.into_protocol_lines()
+        let (lines, links) = if self.hyperlinks {
+            (rendered.into_protocol_lines(), Vec::new())
         } else {
-            rendered.lines
+            (rendered.lines, rendered.links)
         };
         MarkdownRows {
             lines,
             mappings,
+            links,
             image_sources,
             used_lines: chunk.used_lines,
             ends_with_newline: chunk.ends_with_newline,

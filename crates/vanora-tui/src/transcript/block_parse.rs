@@ -116,7 +116,8 @@ impl Transcript {
                     let source = widgets::markdown::sdk::MarkdownSource::new(
                         text,
                         state.thinking.current.is_some(),
-                    );
+                    )
+                    .with_workspace_root(key.workspace_root.as_deref());
                     if images.is_some() {
                         source.locate_images()
                     } else {
@@ -627,6 +628,7 @@ fn push_transcript_atom(
     let content = BlockRows {
         rows: atom.rows,
         mappings: atom.mappings,
+        links: atom.links,
         band,
     };
     match open {
@@ -741,18 +743,26 @@ pub(crate) fn wrap_transcript_block_lines(
     content: &BlockRows,
     width: usize,
     is_last: bool,
-) -> (Vec<CachedLine>, Vec<bool>, Vec<Option<WrappedMapping>>) {
+) -> (
+    Vec<CachedLine>,
+    Vec<bool>,
+    Vec<Option<WrappedMapping>>,
+    Vec<vanora_tui_sdk::markdown::Link>,
+) {
     let width = width.max(1);
     let band_width = u16::try_from(width).unwrap_or(u16::MAX);
     if content.rows.is_empty() {
         // An empty block still occupies the row its empty text painted.
-        return (vec![CachedLine::Empty], vec![false], Vec::new());
+        return (vec![CachedLine::Empty], vec![false], Vec::new(), Vec::new());
     }
     let mut lines = Vec::with_capacity(content.rows.len());
     let mut line_band = Vec::with_capacity(content.rows.len());
     let mut mappings = Vec::new();
+    let mut wrapped_links = Vec::new();
     let has_mappings = !content.mappings.is_empty();
+    let has_links = !content.links.is_empty();
     let mut logical_mappings = content.mappings.iter().enumerate().peekable();
+    let mut link_cursor = 0usize;
     if has_mappings {
         mappings.reserve(content.rows.len());
     }
@@ -763,18 +773,43 @@ pub(crate) fn wrap_transcript_block_lines(
         let in_band = content.band.get(index).copied().unwrap_or(false);
         let room = transcript_content_width(width, in_band);
         let mapping = logical_mappings.next_if(|(_, (row, _))| *row == index);
+        let row_links = if has_links {
+            while link_cursor < content.links.len() && content.links[link_cursor].row < index {
+                link_cursor += 1;
+            }
+            let start = link_cursor;
+            while link_cursor < content.links.len() && content.links[link_cursor].row == index {
+                link_cursor += 1;
+            }
+            &content.links[start..link_cursor]
+        } else {
+            &[]
+        };
         widgets::text::wrap_line_with(row, room, mapping.is_some(), |wrapped, columns, join| {
+            let visual_row = lines.len();
             if has_mappings {
                 mappings.push(mapping.and_then(|(logical_mapping, (_, logical))| {
                     // A soft wrap can omit whitespace without painting any glyphs.
                     let has_join = join.is_some() || (columns.start == 0 && logical.join.is_some());
                     (!columns.is_empty() || has_join).then_some(WrappedMapping {
                         logical_mapping,
-                        columns,
+                        columns: columns.clone(),
                         padding: usize::from(in_band),
                         join,
                     })
                 }));
+            }
+            for link in row_links {
+                let start = link.columns.start.max(columns.start);
+                let end = link.columns.end.min(columns.end);
+                if start < end {
+                    let pad = usize::from(in_band);
+                    wrapped_links.push(vanora_tui_sdk::markdown::Link {
+                        row: visual_row,
+                        columns: (start - columns.start + pad)..(end - columns.start + pad),
+                        url: link.url.clone(),
+                    });
+                }
             }
             let visual = if in_band {
                 // A user message leaves a column between the bar and its text.
@@ -800,7 +835,7 @@ pub(crate) fn wrap_transcript_block_lines(
             line_band.push(in_band);
         });
     }
-    (lines, line_band, mappings)
+    (lines, line_band, mappings, wrapped_links)
 }
 
 /// Finds the next transcript marker in a single forward pass.
@@ -942,6 +977,11 @@ fn append_markdown_chunk(
         images.expand(&mut rows, source, width);
     }
     let mut content = rows.lines;
+    let link_row_offset = atom.rows.len();
+    atom.links.extend(rows.links.into_iter().map(|mut link| {
+        link.row += link_row_offset;
+        link
+    }));
     atom.mappings.extend(
         rows.mappings
             .into_iter()

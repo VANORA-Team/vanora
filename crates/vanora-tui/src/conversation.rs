@@ -165,7 +165,8 @@ pub(crate) fn after_frame(
 }
 
 /// Ends every gesture a new press replaces: a selection in the transcript or in a card, a held
-/// scrollbar, a drag's scrolling, and a press on a search match that has not been released.
+/// scrollbar, a drag's scrolling, and a press on a search match or hyperlink that has not been
+/// released.
 pub(crate) fn clear_gestures(app: &mut App) {
     app.transcript_selection = None;
     app.transcript_autoscroll = None;
@@ -175,6 +176,7 @@ pub(crate) fn clear_gestures(app: &mut App) {
     app.card_scrollbar_drag = None;
     app.card_autoscroll = None;
     app.search_match_press = None;
+    app.hyperlink_press = None;
 }
 
 /// Steps the open search when a left press lands on one of the search box's navigation buttons,
@@ -201,11 +203,11 @@ pub(crate) fn search_button_press(
 pub(crate) enum PressOutcome {
     Redraw,
     Unchanged,
-    OpenPreview(String),
 }
 
 /// Applies a left press on the conversation after [`clear_gestures`]. An agent page entry
-/// opens on press, with the scrollbar column reserved for scrolling.
+/// opens on press, with the scrollbar column reserved for scrolling. A press on a hyperlink arms
+/// it for release while still allowing the pointer to drag out a text selection.
 pub(crate) fn press(
     app: &mut App,
     rows: &DrawnRows,
@@ -213,13 +215,6 @@ pub(crate) fn press(
     now: Instant,
 ) -> PressOutcome {
     let target = transcript_press(&rows.transcript, mouse);
-    if app.agent_view.is_some()
-        && !matches!(target, TranscriptPress::Scrollbar)
-        && app.click_agent_page(mouse.row)
-    {
-        app.sidebar_focused = true;
-        return PressOutcome::Redraw;
-    }
     if jump_to_latest_press(app, rows.jump_to_latest, mouse) {
         // The label jumps back to the newest output, like pi's indicator: the press is the whole
         // gesture, so no text selection starts from it.
@@ -231,32 +226,18 @@ pub(crate) fn press(
         return PressOutcome::Redraw;
     }
     if let Some(hit) = hit_at(&app.last_hyperlink_hits, mouse.row, mouse.column) {
-        if let Some(id) = hit.url.strip_prefix(crate::html_preview::LINK_PREFIX) {
-            return PressOutcome::OpenPreview(id.to_owned());
-        }
-        if app.transcript.export_links.contains(&hit.url) {
-            if let Err(error) = crate::hyperlinks::open_export_url(&hit.url) {
-                app.status = error;
-            }
-            return PressOutcome::Redraw;
-        }
-        if !crate::hyperlinks::can_open_browser_locally()
-            && crate::hyperlinks::openable_url(&hit.url).is_some()
-        {
-            let (status, delivery) =
-                crate::commands::copy_text_to_clipboard_with_delivery("link", &hit.url);
-            app.report_clipboard_copy(
-                format!("{status} · Hold Shift while clicking to open in terminal"),
-                delivery,
-            );
-            if delivery != crate::commands::ClipboardCopyDelivery::Failed {
-                crate::login::record_copied_url_from_click(app);
-            }
-            return PressOutcome::Redraw;
-        }
-        if let Err(error) = open_url(&hit.url) {
-            app.status = error;
-        }
+        app.hyperlink_press = Some(PressedHyperlink {
+            column: mouse.column,
+            row: mouse.row,
+            url: hit.url.clone(),
+        });
+    }
+    if app.hyperlink_press.is_none()
+        && app.agent_view.is_some()
+        && !matches!(target, TranscriptPress::Scrollbar)
+        && app.click_agent_page(mouse.row)
+    {
+        app.sidebar_focused = true;
         return PressOutcome::Redraw;
     }
     // Presses on a card: the scrollbar of an open viewport takes the thumb (a press on its track
@@ -310,7 +291,8 @@ pub(crate) fn press(
         });
         return PressOutcome::Redraw;
     }
-    if let Some(hit) = card
+    if app.hyperlink_press.is_none()
+        && let Some(hit) = card
         && hit.scrollable
         && hit.viewport.is_none()
         && hit.title_row != Some(mouse.row)
@@ -351,6 +333,13 @@ pub(crate) fn press(
 /// scrollbar or its selection, which keeps scrolling while the pointer is past the window's edge.
 /// Returns whether the drag changed what the frame paints.
 pub(crate) fn drag(app: &mut App, rows: &DrawnRows, mouse: MouseEvent, now: Instant) -> bool {
+    if app
+        .hyperlink_press
+        .as_ref()
+        .is_some_and(|pressed| (pressed.column, pressed.row) != (mouse.column, mouse.row))
+    {
+        app.hyperlink_press = None;
+    }
     let mut changed = card_mouse_drag(app, mouse, now);
     // A held track stays visible while the pointer holds it, even when the drag repeats the row it
     // already reached.
@@ -365,12 +354,21 @@ pub(crate) fn drag(app: &mut App, rows: &DrawnRows, mouse: MouseEvent, now: Inst
 /// Ends a left gesture and returns the text copy-on-select copies, with the status the copy shows.
 ///
 /// The release ends a scrollbar drag. A selection a drag made stays highlighted; a click without a
-/// drag makes a pressed search match current, or toggles the card, thinking run or summary under
-/// it.
+/// drag activates a pressed hyperlink, makes a pressed search match current, or toggles the card,
+/// thinking run or summary under it.
 pub(crate) fn release(
     app: &mut App,
     rows: &DrawnRows,
     now: Instant,
+) -> Option<(String, &'static str)> {
+    release_with_opener(app, rows, now, open_url)
+}
+
+pub(crate) fn release_with_opener(
+    app: &mut App,
+    rows: &DrawnRows,
+    now: Instant,
+    opener: impl FnOnce(&str) -> Result<(), String>,
 ) -> Option<(String, &'static str)> {
     // The track lingers for the hide delay after the drag, the way pi keeps it for a second after
     // a scroll.
@@ -379,6 +377,23 @@ pub(crate) fn release(
     }
     app.transcript_scrollbar_drag = false;
     app.transcript_scrollbar_grab = 0;
+    let dragged = app
+        .transcript_selection
+        .is_some_and(|selection| selection.dragged)
+        || app
+            .card_selection
+            .is_some_and(|selection| selection.dragged);
+    if !dragged && let Some(pressed) = app.hyperlink_press.take() {
+        app.transcript_selection = None;
+        app.transcript_autoscroll = None;
+        app.card_selection = None;
+        app.card_autoscroll = None;
+        app.card_scrollbar_drag = None;
+        app.search_match_press = None;
+        activate_hyperlink_with(app, &pressed.url, opener);
+        return None;
+    }
+    app.hyperlink_press = None;
     let card_copy = apply_card_release(app).map(|text| (text, "Copying card selection…"));
     let transcript_copy = apply_transcript_release(
         app,
@@ -389,6 +404,41 @@ pub(crate) fn release(
     )
     .map(|text| (text, "Copying transcript selection…"));
     card_copy.or(transcript_copy)
+}
+
+fn activate_hyperlink_with(
+    app: &mut App,
+    url: &str,
+    opener: impl FnOnce(&str) -> Result<(), String>,
+) {
+    if let Some(id) = url.strip_prefix(crate::html_preview::LINK_PREFIX) {
+        app.pending_preview_open = Some(id.to_owned());
+        return;
+    }
+    if app.transcript.export_links.contains(url) {
+        if let Err(error) = crate::hyperlinks::open_export_url(url) {
+            app.status = error;
+        }
+        return;
+    }
+    if !crate::hyperlinks::can_open_target_locally(url)
+        && crate::hyperlinks::openable_url(url).is_some()
+    {
+        let (label, target) = crate::hyperlinks::clipboard_fallback_for_url(url);
+        let (status, delivery) =
+            crate::commands::copy_text_to_clipboard_with_delivery(label, &target);
+        app.report_clipboard_copy(
+            format!("{status} · Hold Shift while clicking to open in terminal"),
+            delivery,
+        );
+        if delivery != crate::commands::ClipboardCopyDelivery::Failed {
+            crate::login::record_copied_url_from_click(app);
+        }
+        return;
+    }
+    if let Err(error) = opener(url) {
+        app.status = error;
+    }
 }
 
 /// The selection a right click or an explicit copy copies, with the status the copy shows.

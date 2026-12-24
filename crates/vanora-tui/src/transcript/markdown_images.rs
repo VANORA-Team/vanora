@@ -100,6 +100,7 @@ impl MarkdownImages<'_> {
             .peekable();
         let lines = std::mem::take(&mut rows.lines);
         let mappings = std::mem::take(&mut rows.mappings);
+        let mut old_links = std::mem::take(&mut rows.links).into_iter().peekable();
         for (row, (line, mapping)) in lines.into_iter().zip(mappings).enumerate() {
             let preview = candidates
                 .next_if(|(index, _)| *index == row)
@@ -114,6 +115,7 @@ impl MarkdownImages<'_> {
                     ))
                 });
             if let Some((alt, index, dimensions)) = preview {
+                while old_links.next_if(|link| link.row <= row).is_some() {}
                 let caption_text = &source[alt.clone()];
                 let (caption, mapping) = if caption_text.trim().is_empty() {
                     (
@@ -133,6 +135,11 @@ impl MarkdownImages<'_> {
                 rows.mappings
                     .resize_with(rows.lines.len(), RowMapping::default);
             } else {
+                let target_row = rows.lines.len();
+                while let Some(mut link) = old_links.next_if(|link| link.row == row) {
+                    link.row = target_row;
+                    rows.links.push(link);
+                }
                 rows.lines.push(line);
                 rows.mappings.push(mapping);
             }

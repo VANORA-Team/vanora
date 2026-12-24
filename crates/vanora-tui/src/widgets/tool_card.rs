@@ -844,7 +844,7 @@ fn frame_card(
     )
 }
 
-fn file_url(raw_path: &str, workspace_root: Option<&Path>) -> Option<String> {
+pub(crate) fn file_url(raw_path: &str, workspace_root: Option<&Path>) -> Option<String> {
     if raw_path.is_empty() {
         return None;
     }
