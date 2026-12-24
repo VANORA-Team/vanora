@@ -121,10 +121,16 @@ In the TUI, `/new` opens another independent session. `/team join` joins the
 workspace team, which linked Git worktrees share by default. Sessions in
 separate repositories or clones on the same host can join the same named
 team with `/team join <name>`. Each team has its own board. Switching teams
-doesn't move existing tasks. `/team leave` ends the current membership.
+doesn't move existing tasks. `/team leave` ends the current membership, and it
+is the only thing that does: a session stays a member of its team after its
+session is closed and after the Core restarts, and opening the session again
+returns it to its team. `/new` and forks keep the membership of the
+conversation they leave behind; the new or forked conversation joins a team of
+its own when asked.
 
-`/resume` lists the open sessions of a team with the team's name, including
-those that wait for their first message. Search for the name to find them all.
+`/resume` lists the sessions of a team with the team's name, including those
+that wait for their first message and closed sessions that saved a
+conversation. Search for the name to find them all.
 
 An agent can start a board even when no other members are listed. Creating,
 claiming or updating a task, or sending a team message, registers the current
@@ -133,11 +139,13 @@ tasks does not register it. Child agents stay under their parent session.
 
 The user state database stores each team's membership and task board.
 Mailboxes live under `<data>/team/teams/`. Each member entry records its name (or first-message
-prefix), `workspace` path, PID, and `working`/`idle` status, refreshing every
-30 s. Members are removed on leave, `/new`, close, or process exit (2-minute
-TTL fallback), which resets their `in_progress` shared tasks to `pending` with
-`owner` cleared. In server mode, active team membership prevents idle
-session reclamation.
+prefix), `workspace` path, and whether the member is `working`, `idle` or
+`offline`. Members are removed on leave, and when their session is deleted from the
+Core. When a member's session closes or its
+process exits it goes `offline`: its mail is kept until it is back, and its
+`in_progress` shared tasks return to `pending` with `owner` cleared. In server
+mode, a session in a team is never reclaimed while idle, even one that has
+nothing saved.
 
 - `team_session_list` lists teammates (without joining) along with their
   `workspace` path.
@@ -146,7 +154,7 @@ session reclamation.
   included in `team_task_list` or automatically sent to children.
 - `team_task_claim` takes an unowned pending task for the current session
   once its dependencies are complete. `team_task_update` can assign `owner`
-  by registered session ID from `team_session_list`. Direct assignment does
+  by the ID of an online member from `team_session_list`. Direct assignment does
   not check dependencies, notify the owner or start execution.
 - `send_message` with `session` sends a message (`steer` default, or
   `follow_up`), prefixed with `[Team message from <label> (<id>)]:`. Working
@@ -373,9 +381,9 @@ Per-task options:
 `/sidebar` (`Ctrl-B`) toggles the agents sidebar (`/sidebar close` closes it).
 On terminals at least 100 columns wide it opens automatically while a subagent
 or background workflow runs, closing once idle unless opened manually. It also
-stays open while other sessions of the joined team are open. On
-narrower terminals, the status band shows active counts and focusing opens a
-full page.
+opens automatically whenever the session is in a team, even when no other
+member is open. On narrower terminals, the status band shows active counts and
+focusing opens a full page.
 
 The working row shows the number of background shell commands still running
 in the current session, even with the sidebar open. `Bash ●2` means two
