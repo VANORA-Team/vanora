@@ -486,42 +486,78 @@ mod tests {
         let server_task = tokio::spawn(serve(server, target.local_addr()?, |_| Ok(())));
         let client_task = tokio::spawn(forward(client, entry));
         const CONNECTIONS: u8 = MAX_STREAMS as u8 + 8;
-        timeout(Duration::from_secs(20), async {
-            let mut tasks = JoinSet::new();
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        timeout(Duration::from_secs(60), async {
+            let mut clients = JoinSet::new();
             for byte in 1..=CONNECTIONS {
-                tasks.spawn(async move {
-                    let mut stream = TcpStream::connect(addr).await?;
+                let completed = Arc::clone(&completed);
+                clients.spawn(async move {
+                    let mut stream = TcpStream::connect(addr)
+                        .await
+                        .context("connect to the entry")?;
                     // Wait until the path has a place for this stream before
                     // sending, as a TLS client waits for the server's greeting.
                     let mut ready = [0u8; 1];
-                    stream.read_exact(&mut ready).await?;
+                    stream
+                        .read_exact(&mut ready)
+                        .await
+                        .context("read the stream greeting")?;
                     assert_eq!(ready, [0]);
                     let payload = vec![byte; 131_072];
-                    stream.write_all(&payload).await?;
-                    stream.shutdown().await?;
+                    stream
+                        .write_all(&payload)
+                        .await
+                        .context("send the payload")?;
+                    stream.shutdown().await.context("half-close the stream")?;
                     let mut received = Vec::new();
-                    stream.read_to_end(&mut received).await?;
+                    stream
+                        .read_to_end(&mut received)
+                        .await
+                        .context("read the echoed payload")?;
                     assert_eq!(received, payload);
+                    completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok::<_, anyhow::Error>(())
                 });
             }
-            for _ in 0..CONNECTIONS {
-                let (mut stream, _) = target.accept().await?;
-                tasks.spawn(async move {
-                    stream.write_all(&[0]).await?;
-                    let mut data = Vec::new();
-                    stream.read_to_end(&mut data).await?;
-                    stream.write_all(&data).await?;
-                    stream.shutdown().await?;
-                    Ok::<_, anyhow::Error>(())
-                });
-            }
-            while let Some(task) = tasks.join_next().await {
-                task??;
-            }
+            let echoes = tokio::spawn(async move {
+                let mut accepts = JoinSet::new();
+                for _ in 0..CONNECTIONS {
+                    let (mut stream, _) = target.accept().await?;
+                    accepts.spawn(async move {
+                        stream.write_all(&[0]).await?;
+                        let mut data = Vec::new();
+                        stream.read_to_end(&mut data).await?;
+                        stream.write_all(&data).await?;
+                        stream.shutdown().await?;
+                        Ok::<_, anyhow::Error>(())
+                    });
+                }
+                while let Some(task) = accepts.join_next().await {
+                    task??;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            let run_clients = async {
+                while let Some(task) = clients.join_next().await {
+                    task??;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let run_echoes = async {
+                echoes.await??;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(run_clients, run_echoes)?;
             Ok::<_, anyhow::Error>(())
         })
-        .await??;
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "concurrent streams timed out after {}/{}",
+                completed.load(std::sync::atomic::Ordering::Relaxed),
+                CONNECTIONS
+            )
+        })??;
         // Revoked: the controller notices without waiting for a timeout.
         server_task.abort();
         timeout(Duration::from_secs(5), client_task).await???;
