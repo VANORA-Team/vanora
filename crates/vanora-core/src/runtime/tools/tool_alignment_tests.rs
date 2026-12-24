@@ -1468,6 +1468,34 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
     assert_eq!(snapshots[0].session_id, id);
     assert!(snapshots[0].is_running());
 
+    // An empty write_stdin read on a still-running watched session retains
+    // completion delivery metadata and guidance after the initial bash handoff.
+    let poll = run_write_stdin(
+        &json!({"sessionId": id, "yieldMs": 0}),
+        &executor,
+        &cancellation,
+        &SteeringSignal::default(),
+        "process-poll-running",
+        &mut emit,
+    )
+    .await?;
+    assert!(!poll.is_error, "{}", poll.content);
+    assert!(
+        poll.content
+            .contains("(no new output)\n\nProcess running with session ID "),
+        "{}",
+        poll.content
+    );
+    assert!(
+        poll.content.contains(BACKGROUND_COMPLETION_GUIDANCE),
+        "{}",
+        poll.content
+    );
+    assert_eq!(
+        poll.details.as_ref().unwrap()["completionNotification"],
+        json!(true)
+    );
+
     // Release the process with the input it waits for. The write does not wait
     // for output, so the exit and its buffered output are left for the read
     // below.
@@ -1522,6 +1550,10 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         read.is_error,
         "non-zero exit from background process should mark write_stdin as error"
     );
+    assert_ne!(
+        read.details.as_ref().unwrap()["completionNotification"],
+        json!(true)
+    );
     Ok(())
 }
 
@@ -1566,6 +1598,10 @@ async fn steering_releases_stdin_reads_without_replaying_input() -> Result<()> {
                 }
                 self.local.read_session(id, wait).await
             })
+        }
+
+        fn has_completion_watcher(&self, id: &str) -> bool {
+            self.local.has_completion_watcher(id)
         }
     }
 

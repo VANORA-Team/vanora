@@ -31,7 +31,7 @@ pub(crate) use system_prompt::{
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
 pub(crate) use tool_catalog::{EditToolPreference, ModelToolCatalog, RequestTools};
-pub(crate) use work_state::WorkState;
+pub(crate) use work_state::{WorkState, watched_running_processes};
 
 use context::{
     CompactionGoalEvents, LiveContextUsage, OverflowRecoveryOutcome, compact_and_retry_overflow,
@@ -885,6 +885,7 @@ async fn run_prompt_body(
     let work_notice = |todos: &TodoState,
                        goal: &GoalState,
                        workflows: &WorkflowRegistry,
+                       executor: &dyn ToolCommandExecutor,
                        permissions: &SessionPermissions,
                        messages: &[Message],
                        ended: bool| {
@@ -896,6 +897,7 @@ async fn run_prompt_body(
             goal,
             background_subagents,
             workflows,
+            Some(executor),
             session_id,
             has_subagent_tool,
         )
@@ -929,7 +931,15 @@ async fn run_prompt_body(
             )?;
         }
         if !work_ended
-            && let Some(notice) = work_notice(todos, goal, workflows, permissions, messages, false)
+            && let Some(notice) = work_notice(
+                todos,
+                goal,
+                workflows,
+                command_executor.as_ref(),
+                permissions,
+                messages,
+                false,
+            )
         {
             append_message(messages, notice, persist)?;
         }
@@ -1112,8 +1122,15 @@ async fn run_prompt_body(
                 pending_wire_messages.push(message);
             }
             let ended = std::mem::take(&mut work_ended);
-            if let Some(notice) = work_notice(todos, goal, workflows, permissions, messages, ended)
-            {
+            if let Some(notice) = work_notice(
+                todos,
+                goal,
+                workflows,
+                command_executor.as_ref(),
+                permissions,
+                messages,
+                ended,
+            ) {
                 append_message(messages, notice, persist)?;
             }
         }
@@ -1325,7 +1342,15 @@ async fn run_prompt_body(
         let compacted = std::mem::take(&mut overflow_compacted)
             || matches!(compaction, compaction::CompactionOutcome::Compacted(_));
         if compacted
-            && let Some(notice) = work_notice(todos, goal, workflows, permissions, messages, false)
+            && let Some(notice) = work_notice(
+                todos,
+                goal,
+                workflows,
+                command_executor.as_ref(),
+                permissions,
+                messages,
+                false,
+            )
         {
             append_message(messages, notice, persist)?;
             request_view = None;

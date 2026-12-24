@@ -8,8 +8,10 @@
 use std::fmt::Write as _;
 
 use super::{Message, compaction::is_checkpoint_message, unix_timestamp_ms};
+use crate::protocol::BackgroundProcessSnapshot;
 use crate::runtime::{
     BackgroundSubagentManager, BackgroundSubagentSnapshot, GoalState, TodoState, TodoStatus,
+    ToolCommandExecutor,
     subagent_runtime::MAX_ACTIVE_SUBAGENT_THREADS,
     workflow::{self, WorkflowRegistry, WorkflowRunSnapshot},
 };
@@ -52,6 +54,19 @@ pub(crate) struct WorkState {
     delegates: bool,
 }
 
+/// Running background shell sessions whose exit will be delivered to this session.
+pub(crate) fn watched_running_processes(
+    executor: &dyn ToolCommandExecutor,
+) -> Vec<BackgroundProcessSnapshot> {
+    executor
+        .background_processes()
+        .into_iter()
+        .filter(|process| {
+            process.is_running() && executor.has_completion_watcher(&process.session_id)
+        })
+        .collect()
+}
+
 impl WorkState {
     /// Read the state of `session`. `delegates` tells whether it can start
     /// agents or workflows.
@@ -60,6 +75,7 @@ impl WorkState {
         goal: &GoalState,
         manager: Option<&BackgroundSubagentManager>,
         workflows: &WorkflowRegistry,
+        executor: Option<&dyn ToolCommandExecutor>,
         session: &str,
         delegates: bool,
     ) -> Self {
@@ -78,7 +94,8 @@ impl WorkState {
             .into_iter()
             .filter(WorkflowRunSnapshot::is_active)
             .collect::<Vec<_>>();
-        Self::new(todos, goal, &runs, &workflows, delegates)
+        let processes = executor.map(watched_running_processes).unwrap_or_default();
+        Self::new(todos, goal, &runs, &workflows, &processes, delegates)
     }
 
     fn new(
@@ -86,6 +103,7 @@ impl WorkState {
         goal: &GoalState,
         runs: &[BackgroundSubagentSnapshot],
         workflows: &[WorkflowRunSnapshot],
+        processes: &[BackgroundProcessSnapshot],
         delegates: bool,
     ) -> Self {
         let items = todos.items();
@@ -110,7 +128,11 @@ impl WorkState {
                 let _ = write!(body, "\n- and {} more", open.len() - MAX_LISTED);
             }
         }
-        if !runs.is_empty() || !workflows.is_empty() {
+        let processes = processes
+            .iter()
+            .filter(|process| process.is_running())
+            .collect::<Vec<_>>();
+        if !runs.is_empty() || !workflows.is_empty() || !processes.is_empty() {
             body.push_str("\nRunning in the background, with results delivered on completion:");
             for run in runs.iter().take(MAX_LISTED) {
                 let finished = run
@@ -135,10 +157,20 @@ impl WorkState {
                     body.push_str(", queued");
                 }
             }
-            let _ = write!(
-                body,
-                "\nUp to {MAX_ACTIVE_SUBAGENT_THREADS} agents can run at once."
-            );
+            for process in processes.iter().take(MAX_LISTED) {
+                let _ = write!(
+                    body,
+                    "\n- shell session {} ({})",
+                    process.session_id,
+                    label(&process.command)
+                );
+            }
+            if !runs.is_empty() || !workflows.is_empty() {
+                let _ = write!(
+                    body,
+                    "\nUp to {MAX_ACTIVE_SUBAGENT_THREADS} agents can run at once."
+                );
+            }
         }
         Self {
             body: (!body.is_empty()).then_some(body),
@@ -263,7 +295,7 @@ mod tests {
     }
 
     fn state(todos: &TodoState, workflows: &[WorkflowRunSnapshot]) -> WorkState {
-        WorkState::new(todos, &GoalState::default(), &[], workflows, true)
+        WorkState::new(todos, &GoalState::default(), &[], workflows, &[], true)
     }
 
     fn turn() -> Message {
@@ -340,6 +372,49 @@ mod tests {
             .notice(&[], true)
             .expect("a workflow runs");
         assert!(text(&notice).contains("workflow wf-1 (Review the change)"));
+
+        let processes = [
+            BackgroundProcessSnapshot {
+                session_id: "cmd-1-0".to_owned(),
+                command: "cargo test -p vanora-core".to_owned(),
+                working_directory: "/repo".to_owned(),
+                status: crate::protocol::BackgroundProcessStatus::Running,
+                exit_code: None,
+                timed_out: false,
+                started_at_ms: 1,
+                ended_at_ms: None,
+                output_preview: String::new(),
+            },
+            BackgroundProcessSnapshot {
+                session_id: "cmd-2-0".to_owned(),
+                command: "cargo test -p vanora-tui".to_owned(),
+                working_directory: "/repo".to_owned(),
+                status: crate::protocol::BackgroundProcessStatus::Exited,
+                exit_code: Some(0),
+                timed_out: false,
+                started_at_ms: 2,
+                ended_at_ms: Some(3),
+                output_preview: String::new(),
+            },
+        ];
+        let process_notice = WorkState::new(
+            &TodoState::default(),
+            &GoalState::default(),
+            &[],
+            &[],
+            &processes,
+            true,
+        )
+        .notice(&[], true)
+        .expect("a background shell session runs");
+        assert!(
+            text(&process_notice).contains("shell session cmd-1-0 (cargo test -p vanora-core)"),
+            "{process_notice:?}"
+        );
+        assert!(
+            !text(&process_notice).contains("cmd-2-0"),
+            "{process_notice:?}"
+        );
     }
 
     #[test]
@@ -374,7 +449,7 @@ mod tests {
             .execute(&json!({"action": "set", "title": "Ship it"}))
             .unwrap();
         paused.pause().unwrap();
-        let on_hold = WorkState::new(&started, &paused, &[], &[], true);
+        let on_hold = WorkState::new(&started, &paused, &[], &[], &[], true);
         assert!(on_hold.stop_reminder(&[turn()]).is_none());
         let notice = on_hold.notice(&[turn()], true).expect("work ended");
         assert!(!text(&notice).contains(NEXT_GUIDANCE), "{notice:?}");

@@ -1090,6 +1090,13 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         processes
     }
 
+    fn has_completion_watcher(&self, id: &str) -> bool {
+        if !id.starts_with("sbx-") {
+            return self.local.has_completion_watcher(id);
+        }
+        self.tracker.is_completion_watched(id)
+    }
+
     fn stop_background_session(&self, id: &str) -> Result<bool> {
         if !id.starts_with("sbx-") {
             return self.local.stop_background_session(id);

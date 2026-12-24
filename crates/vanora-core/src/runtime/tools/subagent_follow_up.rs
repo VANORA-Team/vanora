@@ -92,6 +92,7 @@ pub(crate) struct FollowUpContext<'a> {
     pub(crate) config: &'a SubagentConfig,
     pub(crate) manager: &'a BackgroundSubagentManager,
     pub(crate) workflows: &'a WorkflowRegistry,
+    pub(crate) executor: &'a dyn crate::runtime::ToolCommandExecutor,
     pub(crate) session_allowed_tools: &'a mut HashSet<String>,
     /// Whether the parent may change files. Otherwise it cannot integrate
     /// anything, and is not asked to.
@@ -126,6 +127,7 @@ impl FollowUp {
             config,
             manager,
             workflows,
+            executor,
             session_allowed_tools,
             can_integrate,
             todos,
@@ -195,7 +197,10 @@ impl FollowUp {
                     overdue.join(", ")
                 ));
             }
-        } else if manager.active_count() > 0 || !active_workflows().is_empty() {
+        } else if manager.active_count() > 0
+            || !active_workflows().is_empty()
+            || !crate::runtime::agent::watched_running_processes(executor).is_empty()
+        {
             return None;
         }
 
@@ -230,6 +235,7 @@ impl FollowUp {
                 goal,
                 Some(manager),
                 workflows,
+                Some(executor),
                 session.unwrap_or_default(),
                 false,
             )

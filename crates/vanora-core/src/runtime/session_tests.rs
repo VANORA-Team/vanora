@@ -6042,4 +6042,140 @@ mod session_initialization_tests {
             "navigating to a branch with different permissions must revoke session grants"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_goal_and_open_checklist_wait_for_watched_background_bash() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let (config, transport) = tool_config(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool(
+                    "start-bash",
+                    "bash",
+                    json!({
+                        "command": "IFS= read -r line; printf 'verified:%s' \"$line\"",
+                        "yieldMs": 250
+                    }),
+                ),
+                completion(json!({"content": "Waiting for background verification."})),
+                completion(json!({
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "find-todo",
+                            "type": "function",
+                            "function": {
+                                "name": "tool_search",
+                                "arguments": json!({"query": "select:todo"}).to_string()
+                            }
+                        },
+                        {
+                            "index": 1,
+                            "id": "complete-goal",
+                            "type": "function",
+                            "function": {
+                                "name": "goal",
+                                "arguments": json!({
+                                    "action": "complete",
+                                    "evidence": "background command printed verified:ok"
+                                }).to_string()
+                            }
+                        }
+                    ]
+                })),
+                call_tool(
+                    "finish-todo",
+                    "tool_call",
+                    json!({
+                        "name": "todo",
+                        "arguments": {
+                            "todos": [
+                                {"title": "Apply change", "status": "completed"},
+                                {"title": "Run verification", "status": "completed"}
+                            ]
+                        }
+                    }),
+                ),
+                completion(json!({"content": "Verification passed."})),
+            ],
+        )?;
+        let mut session = AgentSession::create(config, store)?;
+        session.apply_goal_action(&json!({"action": "set", "objective": "Verify the fix"}))?;
+        session.todos.execute(&json!({
+            "todos": [
+                {"title": "Apply change", "status": "completed"},
+                {"title": "Run verification", "status": "in_progress"}
+            ]
+        }))?;
+        let queue = session.queue_handle();
+        queue.enable_background_input();
+
+        let mut started_session_id = None;
+        session
+            .prompt("Run verification".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd {
+                    id,
+                    details: Some(details),
+                    ..
+                } = event
+                    && id == "start-bash"
+                {
+                    started_session_id = details["sessionId"].as_str().map(str::to_owned);
+                }
+                Ok(())
+            })
+            .await?;
+
+        let session_id = started_session_id.context("expected background bash session ID")?;
+        assert_eq!(
+            transport.request_count(),
+            2,
+            "active goal and open checklist must wait for watched background bash instead of spinning"
+        );
+        assert!(
+            session.goal_state().active().is_some(),
+            "goal should remain active while waiting for background completion"
+        );
+
+        session
+            .command_executor
+            .write_session(&session_id, b"ok\n".to_vec())
+            .await?;
+        let completion = queue.next_background_input().await;
+        assert!(matches!(
+            completion,
+            BackgroundInput::ProcessCompleted {
+                session_id: ref completed_id,
+                exit_code: Some(0),
+                ..
+            } if *completed_id == session_id
+        ));
+
+        session
+            .prompt_from_background(completion, &CancellationToken::new(), &mut |_| Ok(()))
+            .await?;
+        assert_eq!(transport.request_count(), 5);
+        assert!(
+            transport.request_body(2)["messages"]
+                .to_string()
+                .contains("verified:ok"),
+            "wakeup turn should receive background process output"
+        );
+        assert_eq!(
+            session.goal_state().current().map(|goal| goal.status),
+            Some(crate::runtime::goal::GoalStatus::Completed)
+        );
+        assert!(
+            session
+                .todo_state()
+                .items()
+                .iter()
+                .all(|item| item.status == TodoStatus::Completed),
+            "wakeup turn should settle the checklist"
+        );
+        Ok(())
+    }
 }

@@ -34,6 +34,32 @@ impl Drop for ActiveTriggerAuthorGuard {
     }
 }
 
+/// Whether watched background work is running in a session whose completions
+/// will start a new turn while idle.
+fn has_awaited_background_work(
+    queue: &AgentQueueHandle,
+    executor: &dyn ToolCommandExecutor,
+    subagents: &BackgroundSubagentManager,
+    workflows: &workflow::WorkflowRegistry,
+    session_id: &str,
+) -> bool {
+    if queue.background_sender().is_none() {
+        return false;
+    }
+    if !agent::watched_running_processes(executor).is_empty() {
+        return true;
+    }
+    if subagents.runs().into_iter().any(|run| {
+        !run.status.is_terminal()
+            && (session_id.is_empty() || run.parent_session_id.as_deref() == Some(session_id))
+    }) {
+        return true;
+    }
+    workflow::workflow_runs(workflows)
+        .into_iter()
+        .any(|run| run.is_active())
+}
+
 /// Text, visible reasoning and tool calls all count as activity on a continuation.
 pub(crate) fn goal_turn_has_activity(message: Option<&Value>, tool_calls: usize) -> bool {
     tool_calls > 0
@@ -1411,6 +1437,13 @@ impl AgentSession {
                     && !permission.plan.is_active()
                     && !pass_ended_in_error.load(Ordering::Relaxed)
                     && !queue.has_pending()
+                    && !has_awaited_background_work(
+                        &queue,
+                        command_executor.as_ref(),
+                        background_subagents,
+                        &*workflows,
+                        &session_id,
+                    )
                     && let Some(current) = goal.active()
                 {
                     let text = crate::runtime::goal::continuation_prompt(current);
@@ -1439,6 +1472,7 @@ impl AgentSession {
                             config: &*subagent_config,
                             manager: background_subagents,
                             workflows: &*workflows,
+                            executor: command_executor.as_ref(),
                             session_allowed_tools: &mut *session_allowed_tools,
                             can_integrate,
                             todos: &*todos,

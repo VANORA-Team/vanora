@@ -234,7 +234,7 @@ pub(crate) fn registered_input_schema(
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
-pub(crate) const BACKGROUND_COMPLETION_GUIDANCE: &str = "The result will be delivered to this session on completion and can start a new turn while idle.";
+pub(crate) const BACKGROUND_COMPLETION_GUIDANCE: &str = "Continue with any independent work while it runs. The result will be delivered to this session on completion and can start a new turn while idle; end the turn only once nothing else can advance without it.";
 
 const TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES: usize = 8 * 1024;
 

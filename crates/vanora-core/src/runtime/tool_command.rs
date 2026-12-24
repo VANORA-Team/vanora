@@ -263,7 +263,9 @@ impl ToolCommandCompletion {
             target,
             failure_note,
         } = self;
-        target.watch(async move {
+        let watched_id = id.clone();
+        let watched_tracker = tracker.clone();
+        let watched = target.watch(async move {
             let (exit_code, timed_out) = exit.await;
             let (output, output_truncated) = tracker.retained_output(&id);
             Some(crate::runtime::BackgroundInput::ProcessCompleted {
@@ -274,7 +276,11 @@ impl ToolCommandCompletion {
                 output_truncated,
                 sandbox_note: failure_note.take_for_exit(exit_code, timed_out),
             })
-        })
+        });
+        if watched {
+            watched_tracker.mark_completion_watched(&watched_id);
+        }
+        watched
     }
 }
 
@@ -484,6 +490,11 @@ pub trait ToolCommandExecutor: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
+    /// Whether an active background completion watcher will deliver this session's exit.
+    fn has_completion_watcher(&self, _id: &str) -> bool {
+        false
+    }
+
     /// Complete once the command of a session has ended, however it ended.
     /// Backends that cannot observe that complete at once.
     fn session_ended(&self, _id: &str) -> ToolCommandFuture<'static, ()> {
@@ -595,6 +606,7 @@ struct BackgroundProcessEntry {
     exit_code: Option<Option<i32>>,
     timed_out: bool,
     backgrounded: bool,
+    completion_watched: bool,
     truncated_front: bool,
     preview: VecDeque<u8>,
 }
@@ -630,6 +642,7 @@ impl BackgroundProcessTracker {
                 exit_code: None,
                 timed_out: false,
                 backgrounded: false,
+                completion_watched: false,
                 truncated_front: false,
                 preview: VecDeque::new(),
             },
@@ -683,6 +696,21 @@ impl BackgroundProcessTracker {
             entry.backgrounded = true;
             Self::prune_locked(&mut inner);
         }
+    }
+
+    pub(crate) fn mark_completion_watched(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.entries.get_mut(id) {
+            entry.completion_watched = true;
+        }
+    }
+
+    pub(crate) fn is_completion_watched(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .entries
+            .get(id)
+            .is_some_and(|entry| entry.completion_watched && entry.exit_code.is_none())
     }
 
     pub(crate) fn remove(&self, id: &str) {
@@ -873,6 +901,10 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
 
     fn background_processes(&self) -> Vec<crate::protocol::BackgroundProcessSnapshot> {
         self.tracker.snapshots()
+    }
+
+    fn has_completion_watcher(&self, id: &str) -> bool {
+        self.tracker.is_completion_watched(id)
     }
 
     fn stop_background_session(&self, id: &str) -> Result<bool> {
@@ -2835,6 +2867,10 @@ pub(crate) mod test_support {
             completion: ToolCommandCompletion,
         ) -> ToolCommandFuture<'a, bool> {
             self.local.watch_session_completion(id, completion)
+        }
+
+        fn has_completion_watcher(&self, id: &str) -> bool {
+            self.local.has_completion_watcher(id)
         }
 
         fn mark_session_backgrounded(&self, id: &str) {

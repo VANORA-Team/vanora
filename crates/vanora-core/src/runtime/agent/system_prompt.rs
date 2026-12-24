@@ -22,14 +22,18 @@ pub(crate) const PERSISTENT_INSTRUCTIONS: &str = concat!(
     "In Persistent mode, work through the user's request to a verified result. ",
     "Use the available time to test assumptions, try alternatives after failures, and make meaningful improvements within scope. ",
     "Address steering messages and return to unfinished work. Respect the user's time limits, approvals, and stop requests. ",
+    "While background work runs, keep advancing any independent work; if all remaining progress depends on pending background results that will be delivered on completion, end the current turn and continue verification when they arrive. ",
     "Finish when the requested outcome is verified or further progress requires the user. Do not spend time just to fill the budget."
 );
 
 const NO_IDLE_WAITING: &str = concat!(
     "Use tools for work that advances the request. Put calls that do not need each other's ",
-    "results in one response, so that they run together. Do not issue sleep commands, timed wait ",
-    "actions, or repeated status queries just to pass time. If you have no useful action ",
-    "this turn, return control.",
+    "results in one response, so that they run together. While background commands, subagents, ",
+    "or workflows run, continue with any independent work that does not need their results yet. ",
+    "Do not issue sleep commands, timed wait actions, or repeated status or output queries just ",
+    "to pass time. Only when no independent work remains and progress depends on background ",
+    "results that will be delivered on completion, end the turn without tool calls and continue ",
+    "when they arrive; if nothing else is pending, return control.",
 );
 
 /// Render the selected identity at request time. A shared base prompt can outlive

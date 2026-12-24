@@ -899,6 +899,10 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
         self.inner.watch_session_completion(id, completion)
     }
 
+    fn has_completion_watcher(&self, id: &str) -> bool {
+        self.inner.has_completion_watcher(id)
+    }
+
     fn reset_sessions(&self) {
         self.inner.reset_sessions();
     }

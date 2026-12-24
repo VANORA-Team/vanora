@@ -83,7 +83,11 @@ pub(super) async fn run_write_stdin(
             }
         }
     };
-    process_snapshot_result(snapshot, terminate, call_id, emit_event)
+    let completion_watched = !terminate
+        && !snapshot.timed_out
+        && matches!(snapshot.status, ToolCommandSessionStatus::Running)
+        && executor.has_completion_watcher(&snapshot.id);
+    process_snapshot_result(snapshot, terminate, completion_watched, call_id, emit_event)
 }
 
 async fn write_and_read(
@@ -127,6 +131,7 @@ fn take_output_text(snapshot: &mut ToolCommandSessionSnapshot) -> String {
 fn process_snapshot_result(
     snapshot: ToolCommandSessionSnapshot,
     terminate: bool,
+    completion_watched: bool,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
@@ -136,7 +141,12 @@ fn process_snapshot_result(
                 snapshot.status,
                 ToolCommandSessionStatus::Exited { exit_code } if exit_code != Some(0)
             ));
-    let (content, output, details) = format_process_snapshot(snapshot);
+    let (mut content, output, mut details) = format_process_snapshot(snapshot);
+    if completion_watched {
+        details.get_or_insert_with(|| json!({}))["completionNotification"] = json!(true);
+        content.push('\n');
+        content.push_str(super::BACKGROUND_COMPLETION_GUIDANCE);
+    }
     if let Some(output) = output {
         let mut output_events = ToolOutputEventEmitter::new(call_id);
         output_events.push(&output, emit_event)?;

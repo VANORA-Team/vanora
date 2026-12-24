@@ -200,13 +200,13 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write_stdin".to_owned(),
-            description: "Accesses a running bash session by ID. chars sends exact input, including any newline. Empty or omitted chars collects output without writing. terminate stops the process group.".to_owned(),
+            description: "Accesses a running bash session by ID. chars sends exact input, including any newline. Empty or omitted chars reads newly produced output once without writing; do not poll in a loop waiting for a command to finish. terminate stops the process group.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "sessionId": {"type": "string", "description": "Session ID returned by bash."},
                     "chars": {"type": "string", "description": "Exact input to send. Empty or omitted reads without writing."},
-                    "yieldMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Time to wait for output (capped at 30000 ms). Defaults to 250 ms when sending chars and 1000 ms when polling."},
+                    "yieldMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Time to wait for output (capped at 30000 ms). Defaults to 250 ms when sending chars and 1000 ms when reading."},
                     "terminate": {"type": "boolean", "description": "Stops the process group. Incompatible with chars and yieldMs."}
                 },
                 "required": ["sessionId"],
