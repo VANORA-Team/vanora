@@ -45,14 +45,14 @@ use retry::{
     request_options_with_response_observer, retry_delay_ms,
 };
 use tool_catalog::search_and_load_tools;
+pub(crate) use turn_output::{
+    StreamedAssistantContent, assistant_message_from_completion, synthetic_interrupted_tool_result,
+    tool_result_message_with_blocks_and_details,
+};
 use turn_output::{
     append_message, append_tool_result_message, emit_message_start_end, finish_cancelled,
     finish_cancelled_after_tool_turn, finish_cancelled_tool_batch, finish_plugin_reply,
     record_room_chatter, tool_result_message, tool_result_message_with_details, unix_timestamp_ms,
-};
-pub(crate) use turn_output::{
-    assistant_message_from_completion, synthetic_interrupted_tool_result,
-    tool_result_message_with_blocks_and_details,
 };
 
 use std::{
@@ -77,8 +77,8 @@ use crate::runtime::{
     ToolWorkspace,
     mcp::McpClientManager,
     model::{
-        Completion, Message, PiAssistantContent, PiInputContent, PiTextContent, ToolCall, ToolSpec,
-        UserInput, pending_pi_assistant_event_value,
+        Completion, Message, PiAssistantContent, PiInputContent, ToolCall, ToolSpec, UserInput,
+        pending_pi_assistant_event_value,
     },
     permissions::{AutoReviewer, SessionPermissions},
     plugins::{PluginActions, PluginManager},
@@ -1128,6 +1128,8 @@ async fn run_prompt_body(
                 return finish_cancelled(
                     messages,
                     String::new(),
+                    Vec::new(),
+                    request_options.thinking_name().map(str::to_owned),
                     turn,
                     false,
                     None,
@@ -1258,6 +1260,8 @@ async fn run_prompt_body(
             return finish_cancelled(
                 messages,
                 String::new(),
+                Vec::new(),
+                request_options.thinking_name().map(str::to_owned),
                 turn,
                 false,
                 None,
@@ -1306,6 +1310,8 @@ async fn run_prompt_body(
             return finish_cancelled(
                 messages,
                 String::new(),
+                Vec::new(),
+                request_options.thinking_name().map(str::to_owned),
                 turn,
                 false,
                 None,
@@ -1506,6 +1512,7 @@ async fn run_prompt_body(
             assistant_timestamp,
         )?;
         let mut streamed_text = String::new();
+        let mut streamed_content = StreamedAssistantContent::default();
         let sink_ref = Mutex::new(&mut *sink);
         let sink_error = Mutex::new(None::<String>);
         let stream_started = AtomicBool::new(false);
@@ -1721,6 +1728,40 @@ async fn run_prompt_body(
                             .get_or_insert_with(Instant::now);
                     }
                 }
+                let event = match event {
+                    AssistantStreamEvent::TextDelta {
+                        content_index,
+                        delta,
+                    } if redactor.is_some() => AssistantStreamEvent::TextDelta {
+                        content_index,
+                        delta: redactor.expect("checked").redact_text(&delta),
+                    },
+                    AssistantStreamEvent::TextEnd {
+                        content_index,
+                        content,
+                    } if redactor.is_some() => AssistantStreamEvent::TextEnd {
+                        content_index,
+                        content: redactor.expect("checked").redact_text(&content),
+                    },
+                    AssistantStreamEvent::ThinkingDelta {
+                        content_index,
+                        delta,
+                    } if redactor.is_some() => AssistantStreamEvent::ThinkingDelta {
+                        content_index,
+                        delta: redactor.expect("checked").redact_text(&delta),
+                    },
+                    AssistantStreamEvent::ThinkingEnd {
+                        content_index,
+                        content,
+                    } if redactor.is_some() => AssistantStreamEvent::ThinkingEnd {
+                        content_index,
+                        content: redactor.expect("checked").redact_text(&content),
+                    },
+                    other => other,
+                };
+                // Record redacted streamed blocks before sentinel deferral so an aborted turn
+                // persists every thinking and text fragment that was already received.
+                streamed_content.observe_stream_event(&event);
                 if deferring_sentinel
                     && matches!(
                         &event,
@@ -1741,20 +1782,6 @@ async fn run_prompt_body(
                     return Err(anyhow::anyhow!("agent event sink already failed"));
                 }
                 let event = match event {
-                    AssistantStreamEvent::TextDelta {
-                        content_index,
-                        delta,
-                    } if redactor.is_some() => AssistantStreamEvent::TextDelta {
-                        content_index,
-                        delta: redactor.expect("checked").redact_text(&delta),
-                    },
-                    AssistantStreamEvent::ThinkingDelta {
-                        content_index,
-                        delta,
-                    } if redactor.is_some() => AssistantStreamEvent::ThinkingDelta {
-                        content_index,
-                        delta: redactor.expect("checked").redact_text(&delta),
-                    },
                     AssistantStreamEvent::ToolCallStart {
                         content_index,
                         id,
@@ -1982,9 +2009,15 @@ async fn run_prompt_body(
                         },
                     })?;
                 }
+                let redacted_text = redactor
+                    .map(|redactor| redactor.redact_text(&streamed_text))
+                    .unwrap_or(streamed_text);
+                let partial_content = streamed_content.into_content(&redacted_text);
                 return finish_cancelled(
                     messages,
-                    streamed_text,
+                    redacted_text,
+                    partial_content,
+                    request_options.thinking_name().map(str::to_owned),
                     turn,
                     stream_started.load(Ordering::Relaxed),
                     Some(assistant_timestamp),
@@ -2022,6 +2055,7 @@ async fn run_prompt_body(
             Ok(completion) => completion,
             Err(error) => {
                 let aborted = cancellation.is_cancelled();
+                let partial_content = streamed_content.into_content(&streamed_text);
                 Completion {
                     text: streamed_text.clone(),
                     stop_reason: Some(if aborted { "aborted" } else { "error" }.to_owned()),
@@ -2030,14 +2064,7 @@ async fn run_prompt_body(
                     } else {
                         format!("{error:#}")
                     }),
-                    content: if streamed_text.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![PiAssistantContent::Text(PiTextContent {
-                            text: streamed_text.clone(),
-                            text_signature: None,
-                        })]
-                    },
+                    content: partial_content,
                     ..Completion::default()
                 }
             }

@@ -59,6 +59,8 @@ pub(crate) fn terminal_failure_assistant_message(
     error_message: &str,
     aborted: bool,
     partial_text: &str,
+    partial_content: Vec<model::PiAssistantContent>,
+    thinking_level: Option<String>,
 ) -> Result<(model::Message, Value)> {
     let (provider_id, api, model_id) = provider.history_identity();
     let timestamp = SystemTime::now()
@@ -68,19 +70,31 @@ pub(crate) fn terminal_failure_assistant_message(
         .min(u128::from(u64::MAX)) as u64;
     let stop_reason = if aborted { "aborted" } else { "error" };
     let usage = ProviderUsage::default();
+    let content = if partial_content.is_empty() {
+        vec![model::PiAssistantContent::Text(model::PiTextContent {
+            text: partial_text.to_owned(),
+            text_signature: None,
+        })]
+    } else {
+        partial_content
+    };
     let completion = model::Completion {
         text: partial_text.to_owned(),
         usage: Some(usage.clone()),
         stop_reason: Some(stop_reason.to_owned()),
         error_message: Some(error_message.to_owned()),
-        content: vec![model::PiAssistantContent::Text(model::PiTextContent {
-            text: partial_text.to_owned(),
-            text_signature: None,
-        })],
+        content,
         ..model::Completion::default()
     };
-    let replay =
-        completion.to_pi_assistant_message(provider_id, api, model_id, None, "", timestamp, None);
+    let replay = completion.to_pi_assistant_message(
+        provider_id,
+        api,
+        model_id,
+        thinking_level,
+        "",
+        timestamp,
+        None,
+    );
     let message = model::Message::Assistant {
         text: partial_text.to_owned(),
         tool_calls: Vec::new(),
@@ -764,6 +778,7 @@ impl AgentSession {
         let turn_finished = AtomicBool::new(false);
         let assistant_message_open = AtomicBool::new(false);
         let assistant_text = Mutex::new(String::new());
+        let assistant_content = Mutex::new(agent::StreamedAssistantContent::default());
         let current_turn = AtomicUsize::new(1);
         let retry_number = AtomicUsize::new(0);
         let notification_plugins = Arc::clone(&self.plugins);
@@ -862,12 +877,20 @@ impl AgentSession {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clear();
+                    assistant_content
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
                 }
                 AgentEvent::MessageEnd { message }
                     if message.get("role").and_then(Value::as_str) == Some("assistant") =>
                 {
                     assistant_message_open.store(false, Ordering::Relaxed);
                     assistant_text
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    assistant_content
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clear();
@@ -879,6 +902,14 @@ impl AgentSession {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push_str(text);
+                }
+                AgentEvent::AssistantStream { event }
+                    if assistant_message_open.load(Ordering::Relaxed) =>
+                {
+                    assistant_content
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .observe_stream_event(event);
                 }
                 AgentEvent::AgentEnd => pass_open.store(false, Ordering::Relaxed),
                 _ => {}
@@ -1480,14 +1511,22 @@ impl AgentSession {
                 {
                     let _ = tracked_sink(event);
                 }
-                let partial_text = if assistant_message_open.load(Ordering::Relaxed) {
-                    assistant_text
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                } else {
-                    String::new()
-                };
+                let (partial_text, partial_content) =
+                    if assistant_message_open.load(Ordering::Relaxed) {
+                        let text = assistant_text
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        let content = std::mem::take(
+                            &mut *assistant_content
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        )
+                        .into_content(&text);
+                        (text, content)
+                    } else {
+                        (String::new(), Vec::new())
+                    };
                 if !sink_failed.load(Ordering::Relaxed)
                     && pass_open.load(Ordering::Relaxed)
                     && !turn_finished.load(Ordering::Relaxed)
@@ -1496,6 +1535,8 @@ impl AgentSession {
                         &message,
                         cancellation.is_cancelled(),
                         &partial_text,
+                        partial_content,
+                        self.request_options.thinking_name().map(str::to_owned),
                     )
                 {
                     // Only expose the terminal failure in the active context

@@ -895,6 +895,12 @@ pub(crate) mod test_support {
                 stall: true,
             }
         }
+
+        /// Deliver `self.body` first, then keep the stream open until the caller aborts.
+        pub(crate) fn stalled_after(mut self) -> Self {
+            self.stall = true;
+            self
+        }
     }
 
     type Handler = Box<dyn Fn(&ProviderHttpRequest) -> MockResponse + Send + Sync>;
@@ -988,11 +994,18 @@ pub(crate) mod test_support {
                     Ok(ProviderHttpResponse { metadata, body })
                 }),
                 None if response.stall => {
-                    self.open_bodies
-                        .lock()
-                        .expect("open body list is not poisoned")
-                        .push(sender);
-                    Box::pin(async move { Ok(ProviderHttpResponse { metadata, body }) })
+                    let body_bytes = response.body;
+                    let open_bodies = &self.open_bodies;
+                    Box::pin(async move {
+                        if !body_bytes.is_empty() {
+                            let _ = sender.send(Ok(body_bytes)).await;
+                        }
+                        open_bodies
+                            .lock()
+                            .expect("open body list is not poisoned")
+                            .push(sender);
+                        Ok(ProviderHttpResponse { metadata, body })
+                    })
                 }
                 None => {
                     let body_bytes = response.body;

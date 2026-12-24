@@ -391,6 +391,184 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn cancelling_mid_thinking_persists_streamed_thinking_and_keeps_next_turn_clean()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let turn1 = {
+            let thinking_chunk = json!({
+                "id": "fixture-turn1",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "First thinking chain"}, "finish_reason": null}]
+            });
+            let tool_chunk = json!({
+                "id": "fixture-turn1",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "write-1",
+                            "type": "function",
+                            "function": {
+                                "name": "write",
+                                "arguments": json!({"path": "note.txt", "content": "saved"}).to_string()
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            });
+            MockResponse::new(
+                200,
+                format!("data: {thinking_chunk}\n\ndata: {tool_chunk}\n\ndata: [DONE]\n\n"),
+            )
+        };
+        let turn2_stalled = {
+            let thinking_chunk = json!({
+                "id": "fixture-turn2",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Second thinking chain"}, "finish_reason": null}]
+            });
+            MockResponse::new(200, format!("data: {thinking_chunk}\n\n")).stalled_after()
+        };
+        let turn3 = {
+            let thinking_chunk = json!({
+                "id": "fixture-turn3",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Third thinking chain"}, "finish_reason": null}]
+            });
+            let text_chunk = json!({
+                "id": "fixture-turn3",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "delta": {"content": "Final reply"}, "finish_reason": "stop"}]
+            });
+            MockResponse::new(
+                200,
+                format!("data: {thinking_chunk}\n\ndata: {text_chunk}\n\ndata: [DONE]\n\n"),
+            )
+        };
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![turn1, turn2_stalled, turn3],
+        )?;
+        let cancellation = CancellationToken::new();
+        let mut saw_second_thinking = false;
+        session
+            .prompt_with_cancel("Start task".into(), &cancellation, &mut |event| {
+                if let AgentEvent::AssistantStream {
+                    event: AssistantStreamEvent::ThinkingDelta { delta, .. },
+                } = event
+                    && delta.contains("Second thinking chain")
+                {
+                    saw_second_thinking = true;
+                    cancellation.cancel();
+                }
+                Ok(())
+            })
+            .await?;
+        assert!(
+            saw_second_thinking,
+            "second turn thinking delta must stream"
+        );
+
+        let history = crate::runtime::session_rpc::session_history_response(
+            &crate::protocol::RpcCommand::GetMessages {
+                id: None,
+                limit: Some(50),
+            },
+            session.session_read_handle().as_ref(),
+            None,
+            crate::runtime::session_rpc::SessionHistoryFormat::VanoraWebSocket,
+        )
+        .expect("get_messages response");
+        let messages = history
+            .data
+            .expect("get_messages payload")
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .expect("persisted messages array");
+        let assistants: Vec<&Value> = messages
+            .iter()
+            .filter(|message| message["type"] == "assistant")
+            .collect();
+        assert_eq!(
+            assistants.len(),
+            2,
+            "expected completed and aborted turns: {assistants:?}"
+        );
+        let thinking_texts = |assistant: &Value| -> Vec<String> {
+            assistant["payload"]["replay"]["content"]
+                .as_array()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|block| block["type"] == "thinking")
+                        .filter_map(|block| block["thinking"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(thinking_texts(assistants[0]), vec!["First thinking chain"]);
+        assert_eq!(assistants[1]["payload"]["stop_reason"], "aborted");
+        assert_eq!(
+            thinking_texts(assistants[1]),
+            vec!["Second thinking chain"],
+            "aborted turn must persist its streamed thinking block: {}",
+            assistants[1]
+        );
+
+        let mut next_thinking = String::new();
+        session
+            .prompt("Follow up".into(), &mut |event| {
+                if let AgentEvent::AssistantStream {
+                    event: AssistantStreamEvent::ThinkingDelta { delta, .. },
+                } = event
+                {
+                    next_thinking.push_str(&delta);
+                }
+                Ok(())
+            })
+            .await?;
+        assert_eq!(next_thinking, "Third thinking chain");
+        assert!(
+            !transport
+                .request_body(2)
+                .to_string()
+                .contains("Second thinking chain"),
+            "aborted assistant message must not be sent upstream on the next turn"
+        );
+        let final_assistant = session
+            .messages
+            .iter()
+            .rev()
+            .find(|message| matches!(message, crate::runtime::model::Message::Assistant { .. }))
+            .expect("final assistant message");
+        let crate::runtime::model::Message::Assistant {
+            text,
+            replay: Some(replay),
+            ..
+        } = final_assistant
+        else {
+            panic!("expected assistant replay message");
+        };
+        assert_eq!(text, "Final reply");
+        assert!(replay.content.iter().any(|block| matches!(
+            block,
+            crate::runtime::model::PiAssistantContent::Thinking(thinking)
+                if thinking.thinking == "Third thinking chain"
+        )));
+        Ok(())
+    }
+
     // The fixture never releases stdin until it has seen the replacement request.
     // A natural yield would also report a running process, so check the handoff
     // while the only event waking the blocked prompt is the user's steer.

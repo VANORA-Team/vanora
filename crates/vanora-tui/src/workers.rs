@@ -3372,6 +3372,10 @@ pub(crate) async fn run_remote_session_connection(
                                 *pending_abort_id = None;
                                 *abort_pending = false;
                                 *cancel_event_reported = false;
+                                // Hold outgoing prompts, queue inputs, and post-abort tree
+                                // navigation until the post-abort history refresh completes so
+                                // `RemoteHistoryReloaded` cannot overwrite a newly started turn.
+                                history_loaded = false;
                                 let history_id = format!("t{tab_id}-history");
                                 writer
                                     .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {

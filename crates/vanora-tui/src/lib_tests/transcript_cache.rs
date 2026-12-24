@@ -446,6 +446,61 @@ fn thinking_deltas_stream_on_each_side_of_a_tool(#[case] next_response: bool) {
 }
 
 #[test]
+fn interrupted_thinking_clears_stream_state_for_reused_content_index() {
+    init_test_theme();
+    let mut app = test_app();
+    let stream =
+        |app: &mut App, event| app.handle_agent_event(AgentEvent::AssistantStream { event });
+
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    });
+    stream(
+        &mut app,
+        AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "Interrupted reasoning".to_owned(),
+        },
+    );
+    app.handle_worker_event(UiEvent::RemoteTurnInterrupted);
+    assert!(
+        app.streaming_thinking.is_empty(),
+        "interrupting a turn must clear streaming thinking blocks before content indexes are reused"
+    );
+
+    // Without an explicit AgentStart or stream Start, reusing content_index 0 on the next
+    // response must open a separate block instead of reconciling the interrupted run.
+    stream(
+        &mut app,
+        AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "Next reasoning".to_owned(),
+        },
+    );
+    stream(
+        &mut app,
+        AssistantStreamEvent::ThinkingEnd {
+            content_index: 0,
+            content: "Next reasoning".to_owned(),
+        },
+    );
+
+    let shown = painted_thinking_text(&app.transcript, false);
+    let first = shown
+        .find("Interrupted reasoning")
+        .unwrap_or_else(|| panic!("missing interrupted thinking: {shown}"));
+    let notice = shown
+        .find("■ Interrupted")
+        .unwrap_or_else(|| panic!("missing interrupted notice: {shown}"));
+    let second = shown
+        .find("Next reasoning")
+        .unwrap_or_else(|| panic!("missing next thinking: {shown}"));
+    assert_eq!(shown.matches("Interrupted reasoning").count(), 1, "{shown}");
+    assert_eq!(shown.matches("Next reasoning").count(), 1, "{shown}");
+    assert!(first < notice && notice < second, "{shown}");
+}
+
+#[test]
 fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
     init_test_theme();
     let mut app = test_app();

@@ -1,18 +1,160 @@
 //! Transcript records and event output for completed and cancelled turns.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde_json::Value;
 
 use crate::runtime::{
-    AgentEvent, ProviderUsage,
+    AgentEvent, AssistantStreamEvent, ProviderUsage,
     model::{
-        Completion, Message, PiAssistantContent, PiInputContent, PiTextContent,
+        Completion, Message, PiAssistantContent, PiInputContent, PiTextContent, PiThinkingContent,
         PiToolResultMessage, ToolCall, UserInput, pending_pi_assistant_event_value,
     },
     provider::ProviderClient,
 };
+
+/// Accumulates streamed thinking and text blocks by provider `content_index` so an aborted or
+/// failed request can still persist what the model already showed to the user.
+#[derive(Default)]
+pub(crate) struct StreamedAssistantContent {
+    blocks: BTreeMap<usize, PiAssistantContent>,
+}
+
+impl StreamedAssistantContent {
+    pub(crate) fn clear(&mut self) {
+        self.blocks.clear();
+    }
+
+    pub(crate) fn observe_stream_event(&mut self, event: &AssistantStreamEvent) {
+        match event {
+            AssistantStreamEvent::Start => self.blocks.clear(),
+            AssistantStreamEvent::ThinkingStart { content_index } => {
+                self.blocks.entry(*content_index).or_insert_with(|| {
+                    PiAssistantContent::Thinking(PiThinkingContent {
+                        thinking: String::new(),
+                        thinking_signature: None,
+                        redacted: None,
+                    })
+                });
+            }
+            AssistantStreamEvent::ThinkingDelta {
+                content_index,
+                delta,
+            } => match self.blocks.entry(*content_index).or_insert_with(|| {
+                PiAssistantContent::Thinking(PiThinkingContent {
+                    thinking: String::new(),
+                    thinking_signature: None,
+                    redacted: None,
+                })
+            }) {
+                PiAssistantContent::Thinking(block) => block.thinking.push_str(delta),
+                slot => {
+                    *slot = PiAssistantContent::Thinking(PiThinkingContent {
+                        thinking: delta.clone(),
+                        thinking_signature: None,
+                        redacted: None,
+                    });
+                }
+            },
+            AssistantStreamEvent::ThinkingEnd {
+                content_index,
+                content,
+            } => {
+                let slot = self.blocks.entry(*content_index).or_insert_with(|| {
+                    PiAssistantContent::Thinking(PiThinkingContent {
+                        thinking: String::new(),
+                        thinking_signature: None,
+                        redacted: None,
+                    })
+                });
+                if !content.trim().is_empty() {
+                    match slot {
+                        PiAssistantContent::Thinking(block) => block.thinking = content.clone(),
+                        slot => {
+                            *slot = PiAssistantContent::Thinking(PiThinkingContent {
+                                thinking: content.clone(),
+                                thinking_signature: None,
+                                redacted: None,
+                            });
+                        }
+                    }
+                }
+            }
+            AssistantStreamEvent::TextStart { content_index } => {
+                self.blocks.entry(*content_index).or_insert_with(|| {
+                    PiAssistantContent::Text(PiTextContent {
+                        text: String::new(),
+                        text_signature: None,
+                    })
+                });
+            }
+            AssistantStreamEvent::TextDelta {
+                content_index,
+                delta,
+            } => match self.blocks.entry(*content_index).or_insert_with(|| {
+                PiAssistantContent::Text(PiTextContent {
+                    text: String::new(),
+                    text_signature: None,
+                })
+            }) {
+                PiAssistantContent::Text(block) => block.text.push_str(delta),
+                slot => {
+                    *slot = PiAssistantContent::Text(PiTextContent {
+                        text: delta.clone(),
+                        text_signature: None,
+                    });
+                }
+            },
+            AssistantStreamEvent::TextEnd {
+                content_index,
+                content,
+            } => {
+                let slot = self.blocks.entry(*content_index).or_insert_with(|| {
+                    PiAssistantContent::Text(PiTextContent {
+                        text: String::new(),
+                        text_signature: None,
+                    })
+                });
+                if !content.trim().is_empty() {
+                    match slot {
+                        PiAssistantContent::Text(block) => block.text = content.clone(),
+                        slot => {
+                            *slot = PiAssistantContent::Text(PiTextContent {
+                                text: content.clone(),
+                                text_signature: None,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn into_content(self, fallback_text: &str) -> Vec<PiAssistantContent> {
+        let mut content: Vec<PiAssistantContent> = self
+            .blocks
+            .into_values()
+            .filter(|block| match block {
+                PiAssistantContent::Thinking(thinking) => !thinking.thinking.trim().is_empty(),
+                PiAssistantContent::Text(text) => !text.text.is_empty(),
+                PiAssistantContent::ToolCall(_) => true,
+            })
+            .collect();
+        let has_text = content
+            .iter()
+            .any(|block| matches!(block, PiAssistantContent::Text(text) if !text.text.is_empty()));
+        if !has_text && !fallback_text.is_empty() {
+            content.push(PiAssistantContent::Text(PiTextContent {
+                text: fallback_text.to_owned(),
+                text_signature: None,
+            }));
+        }
+        content
+    }
+}
 
 /// Build the assistant transcript message and its tool-call projection from one
 /// completed provider response. Shared by the interactive agent loop and the
@@ -55,6 +197,8 @@ pub(crate) fn assistant_message_from_completion(
 pub(super) fn finish_cancelled<P, F>(
     messages: &mut Vec<Message>,
     text: String,
+    content: Vec<PiAssistantContent>,
+    thinking_level: Option<String>,
     turn: usize,
     assistant_started: bool,
     assistant_timestamp: Option<u64>,
@@ -73,33 +217,32 @@ where
         text: text.clone(),
         stop_reason: Some("aborted".to_owned()),
         error_message: Some("Request was aborted".to_owned()),
-        content: if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![PiAssistantContent::Text(PiTextContent {
-                text: text.clone(),
-                text_signature: None,
-            })]
-        },
+        content,
         ..Completion::default()
     };
     let replay = completion.to_pi_assistant_message(
         provider_id,
         api,
         model_id,
-        None,
+        thinking_level,
         &text,
         timestamp,
         None,
     );
-    let message = Message::Assistant {
-        text,
+    let projected_text = if text.is_empty() {
+        replay.text_projection()
+    } else {
+        text
+    };
+    let mut message = Message::Assistant {
+        text: projected_text,
         tool_calls: Vec::new(),
         usage: None,
         stop_reason: Some("aborted".to_owned()),
         response_id: None,
         replay: Some(replay),
     };
+    super::bridge_privacy::redact_message(&mut message);
     if !assistant_started {
         sink(AgentEvent::MessageStart {
             message: pending_pi_assistant_event_value(provider_id, api, model_id, None, timestamp)?,
@@ -491,6 +634,8 @@ where
     finish_cancelled(
         messages,
         String::new(),
+        Vec::new(),
+        None,
         aborted_turn,
         false,
         None,

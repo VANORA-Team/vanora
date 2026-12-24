@@ -420,7 +420,7 @@ impl App {
         self.painted_submitted_prompt_text = None;
         self.user_message_open = false;
         self.clear_retry_status();
-        self.finish_streaming_thinking();
+        self.finish_thinking_response();
         self.finish_assistant_markdown();
         self.closed_streaming_text.clear();
         self.transcript.clear_streaming_tool_calls();
@@ -468,6 +468,7 @@ impl App {
                         self.transcript.interrupted_notice_shown = false;
                         self.painted_submitted_prompt = false;
                         self.user_message_open = false;
+                        self.finish_thinking_response();
                         self.closed_streaming_text.clear();
                         self.retry_stream_start_offset = Some(self.transcript.text.len());
                         self.assistant_needs_spacer = true;
@@ -860,7 +861,7 @@ impl App {
             AgentEvent::AgentError { message } => {
                 self.notification_error = Some(message);
                 self.turn_open = false;
-                self.finish_streaming_thinking();
+                self.finish_thinking_response();
                 self.finish_assistant_markdown();
                 self.closed_streaming_text.clear();
                 self.transcript.clear_streaming_tool_calls();
@@ -870,7 +871,7 @@ impl App {
                 self.turn_open = false;
                 self.painted_submitted_prompt = false;
                 self.user_message_open = false;
-                self.finish_streaming_thinking();
+                self.finish_thinking_response();
                 self.finish_assistant_markdown();
                 self.closed_streaming_text.clear();
                 self.transcript.clear_streaming_tool_calls();
@@ -1053,7 +1054,7 @@ impl App {
                     .finish_streaming_tool_call(content_index, id, name, arguments);
             }
             AssistantStreamEvent::Error { .. } => {
-                self.finish_streaming_thinking();
+                self.finish_thinking_response();
                 self.finish_assistant_markdown();
                 self.closed_streaming_text.clear();
                 self.transcript.clear_streaming_tool_calls();

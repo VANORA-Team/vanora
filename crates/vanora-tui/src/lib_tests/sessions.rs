@@ -3141,3 +3141,319 @@ fn session_tree_no_tools_filter_hides_real_formatted_tool_entries() {
     let no_tools_ids = ids(&flatten_session_tree(&state));
     assert_eq!(no_tools_ids, vec![user_id, call_id, assistant_id]);
 }
+
+#[tokio::test]
+async fn abort_history_reload_completes_before_dispatching_next_prompt() {
+    use axum::Router;
+    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use axum::routing::get;
+    use vanora_core::protocol::{RpcOutputRecord, RpcResponse};
+
+    widgets::init_test_theme();
+
+    let (server_in_tx, mut server_in_rx) = mpsc::unbounded_channel::<Value>();
+    let (server_out_tx, server_out_rx) = mpsc::unbounded_channel::<String>();
+    let server_out_rx = Arc::new(tokio::sync::Mutex::new(Some(server_out_rx)));
+    let ws_in_tx = server_in_tx.clone();
+    let ws_out_rx = Arc::clone(&server_out_rx);
+
+    let router = Router::new()
+        .route(
+            "/v2/health",
+            get(|| async {
+                axum::Json(json!({
+                    "status": "ok",
+                    "protocolVersion": vanora_core::protocol::PROTOCOL_VERSION,
+                }))
+            }),
+        )
+        .route(
+            "/v2/sessions/{id}/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let in_tx = ws_in_tx.clone();
+                let out_rx = Arc::clone(&ws_out_rx);
+                async move {
+                    ws.protocols([vanora_core::protocol::remote::CORE_WEBSOCKET_SUBPROTOCOL])
+                    .on_upgrade(move |mut socket: WebSocket| async move {
+                    let mut out_rx = out_rx
+                        .lock()
+                        .await
+                        .take()
+                        .expect("single websocket client");
+                    loop {
+                        tokio::select! {
+                            incoming = socket.recv() => {
+                                match incoming {
+                                    Some(Ok(Message::Text(text))) => {
+                                        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                                            let _ = in_tx.send(value);
+                                        }
+                                    }
+                                    Some(Ok(Message::Close(_))) | None => break,
+                                    _ => {}
+                                }
+                            }
+                            outgoing = out_rx.recv() => {
+                                let Some(text) = outgoing else { break };
+                                if socket.send(Message::Text(text.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let peer = RemotePeer::new(&format!("http://{address}"), "owner").unwrap();
+    let (writer, reader) = peer
+        .connect_session_with_subagents("s1", None)
+        .await
+        .expect("connect mock websocket")
+        .into_parts();
+
+    let (prompt_tx, prompt_rx) = mpsc::unbounded_channel();
+    let (_queue_tx, queue_rx) = mpsc::unbounded_channel();
+    let (_dequeue_tx, dequeue_rx) = mpsc::unbounded_channel();
+    let (_setting_tx, setting_rx) = mpsc::unbounded_channel();
+    let (_interaction_tx, interaction_rx) = mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+    let worker = tokio::spawn(run_remote_session_worker(RemoteSessionWorkerParams {
+        tab_id: 1,
+        session_id: "s1".to_owned(),
+        history_anchor: None,
+        peer,
+        writer,
+        reader,
+        prompt_rx,
+        queue_rx,
+        dequeue_rx,
+        setting_rx,
+        interaction_rx,
+        cancel_rx,
+        event_tx,
+        local_core: false,
+        shared_core: None,
+        replacement: None,
+    }));
+
+    let send_record = |record: RpcOutputRecord| {
+        server_out_tx
+            .send(serde_json::to_string(&record).unwrap())
+            .expect("send record to client");
+    };
+
+    // Complete initial history load.
+    let initial_history_id = loop {
+        let command = server_in_rx.recv().await.expect("initial command");
+        if command["type"] == "get_messages" {
+            break command["id"].as_str().unwrap().to_owned();
+        }
+    };
+    send_record(RpcOutputRecord::Response(RpcResponse::success(
+        Some(initial_history_id),
+        "get_messages",
+        Some(json!({"messages": []})),
+    )));
+    loop {
+        let (_, event) = event_rx.recv().await.expect("initial history event");
+        if matches!(event, UiEvent::RemoteHistoryLoaded { .. }) {
+            break;
+        }
+    }
+
+    // Submit prompt 1 and wait until the server receives it.
+    prompt_tx
+        .send(TuiPrompt {
+            text: "first prompt".to_owned(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    loop {
+        let command = server_in_rx.recv().await.expect("prompt 1 command");
+        if command["type"] == "prompt" {
+            assert_eq!(command["message"], "first prompt");
+            break;
+        }
+    }
+
+    // Press Esc (CancelCommand::User) and reply to clear_queue + abort.
+    cancel_tx.send_replace(CancelCommand::User);
+    let mut clear_id = None;
+    let mut abort_id = None;
+    while clear_id.is_none() || abort_id.is_none() {
+        let command = server_in_rx.recv().await.expect("cancel command");
+        match command["type"].as_str() {
+            Some("clear_queue") => clear_id = command["id"].as_str().map(str::to_owned),
+            Some("abort") => abort_id = command["id"].as_str().map(str::to_owned),
+            _ => {}
+        }
+    }
+    send_record(RpcOutputRecord::Response(RpcResponse::success(
+        clear_id,
+        "clear_queue",
+        Some(json!({"steering": [], "followUp": []})),
+    )));
+    send_record(RpcOutputRecord::Response(RpcResponse::success(
+        abort_id, "abort", None,
+    )));
+
+    // Wait for RemoteTurnInterrupted and the post-abort get_messages + trailing requests so the
+    // worker is back at its main select loop before we submit prompt 2.
+    loop {
+        let (_, event) = event_rx.recv().await.expect("interrupt event");
+        if matches!(event, UiEvent::RemoteTurnInterrupted) {
+            break;
+        }
+    }
+    let mut post_abort_history_id = None;
+    let mut saw_post_abort_stats = false;
+    while post_abort_history_id.is_none() || !saw_post_abort_stats {
+        let command = server_in_rx.recv().await.expect("post-abort refresh");
+        match command["type"].as_str() {
+            Some("get_messages") => {
+                post_abort_history_id = command["id"].as_str().map(str::to_owned)
+            }
+            Some("get_session_stats") => saw_post_abort_stats = true,
+            _ => {}
+        }
+    }
+
+    // Submit prompt 2 before the server answers get_messages, then push a barrier event through
+    // the WebSocket so the worker must poll its select loop before we inspect incoming commands.
+    prompt_tx
+        .send(TuiPrompt {
+            text: "second prompt".to_owned(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    for index in 0..4 {
+        let marker = format!("barrier-{index}");
+        send_record(RpcOutputRecord::Event(json!({
+            "type": "session_info_changed",
+            "name": marker,
+        })));
+        loop {
+            let (_, event) = event_rx.recv().await.expect("barrier event");
+            if matches!(event, UiEvent::SessionNameInfo(Some(ref name)) if name == &marker) {
+                break;
+            }
+        }
+    }
+    while let Ok(command) = server_in_rx.try_recv() {
+        assert_ne!(
+            command["type"], "prompt",
+            "prompt 2 must wait until post-abort get_messages completes: {command}"
+        );
+    }
+
+    // Now answer get_messages with the persisted interrupted thinking chain.
+    send_record(RpcOutputRecord::Response(RpcResponse::success(
+        post_abort_history_id,
+        "get_messages",
+        Some(json!({
+            "messages": [
+                {"type": "user", "payload": "first prompt"},
+                {
+                    "type": "assistant",
+                    "payload": {
+                        "text": "",
+                        "stop_reason": "aborted",
+                        "error_message": "Request was aborted",
+                        "replay": {
+                            "content": [{"type": "thinking", "thinking": "Aborted thought"}],
+                            "stopReason": "aborted",
+                            "errorMessage": "Request was aborted"
+                        }
+                    }
+                }
+            ]
+        })),
+    )));
+
+    let mut app = test_app();
+    app.pending_remote_prompt = Some(PendingRemotePrompt {
+        text: "second prompt".to_owned(),
+        image_count: 0,
+    });
+    app.painted_submitted_prompt = true;
+    app.painted_submitted_prompt_text = Some("second prompt".to_owned());
+
+    loop {
+        let (_, event) = event_rx.recv().await.expect("reloaded history event");
+        let is_reload = matches!(event, UiEvent::RemoteHistoryReloaded(_));
+        app.handle_worker_event(event);
+        if is_reload {
+            break;
+        }
+    }
+
+    // Prompt 2 is dispatched only after the reload finished, so its streamed thinking arrives
+    // after RemoteHistoryReloaded and stays intact in the transcript.
+    let next_prompt = loop {
+        let command = server_in_rx.recv().await.expect("deferred prompt 2");
+        if command["type"] == "prompt" {
+            break command;
+        }
+    };
+    assert_eq!(next_prompt["message"], "second prompt");
+
+    app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    });
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "Next thought".to_owned(),
+        },
+    });
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::ThinkingEnd {
+            content_index: 0,
+            content: "Next thought".to_owned(),
+        },
+    });
+
+    let rendered = app.transcript.with_rendered(
+        &TranscriptRenderRequest {
+            expanded: &HashSet::new(),
+            all_tool_details_expanded: false,
+            focused: None,
+            width: 80,
+            workspace_root: None,
+            hide_thinking: false,
+            toggled_thinking: &HashSet::new(),
+            summary_cards_expanded: false,
+            toggled_summary_cards: &HashSet::new(),
+            tool_details_key: "Ctrl+O",
+        },
+        |rendered| {
+            (0..rendered.line_count())
+                .map(|index| line_text(rendered.line(index)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        },
+    );
+    let aborted = rendered
+        .find("Aborted thought")
+        .unwrap_or_else(|| panic!("missing aborted thinking: {rendered}"));
+    let second = rendered
+        .find("second prompt")
+        .unwrap_or_else(|| panic!("missing second prompt: {rendered}"));
+    let next = rendered
+        .find("Next thought")
+        .unwrap_or_else(|| panic!("missing next thinking: {rendered}"));
+    assert!(aborted < second && second < next, "{rendered}");
+
+    cancel_tx.send_replace(CancelCommand::Shutdown);
+    let _ = worker.await;
+    server.abort();
+}
