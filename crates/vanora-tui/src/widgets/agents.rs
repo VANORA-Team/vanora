@@ -384,11 +384,14 @@ fn push_team_rows(
         .map(|root| root.display().to_string());
     for session in &app.team_sessions {
         let key = AgentKey::Team(session.id.clone());
-        let working = session.status == vanora_core::runtime::TeamSessionStatus::Working;
-        let (glyph, color, state, state_color) = if working {
-            ("●", "accent", "working", "accent")
+        // The member's own state says whether its session is open: a closed one reads offline
+        // and is never described as working, whatever its last status was.
+        let state = session.state();
+        let working = state == "working";
+        let (glyph, color, state_color) = if working {
+            ("●", "accent", "accent")
         } else {
-            ("○", "muted", "idle", "dim")
+            ("○", "muted", "dim")
         };
         rows.push(SidebarRow {
             line: spread(
@@ -406,25 +409,29 @@ fn push_team_rows(
         });
         // What a member works on is the board task it took; failing that, where it works when
         // that is somewhere else than this session (and not already used as the session's label).
+        // A member whose session is closed says nothing about what it does.
         let owns = |owner: &str| owner == session.id || Some(owner) == session.name.as_deref();
-        let detail = app
-            .team_tasks
-            .iter()
-            .find(|task| task.status == "in_progress" && task.owner.as_deref().is_some_and(owns))
-            .map(|task| task.title.clone())
-            .or_else(|| {
-                crate::team_session_has_name_or_title(session)
-                    .then(|| {
-                        session
-                            .workspace
-                            .as_deref()
-                            .filter(|workspace| Some(*workspace) != own_workspace.as_deref())
-                            .and_then(crate::workspace_dir_name)
-                            .map(|name| format!("in {name}"))
-                    })
-                    .flatten()
-            });
-        if let Some(detail) = detail {
+        let detail = session.online.then(|| {
+            app.team_tasks
+                .iter()
+                .find(|task| {
+                    task.status == "in_progress" && task.owner.as_deref().is_some_and(owns)
+                })
+                .map(|task| task.title.clone())
+                .or_else(|| {
+                    crate::team_session_has_name_or_title(session)
+                        .then(|| {
+                            session
+                                .workspace
+                                .as_deref()
+                                .filter(|workspace| Some(*workspace) != own_workspace.as_deref())
+                                .and_then(crate::workspace_dir_name)
+                                .map(|name| format!("in {name}"))
+                        })
+                        .flatten()
+                })
+        });
+        if let Some(detail) = detail.flatten() {
             push_detail_row(rows, "   ", &detail, width, &key);
         }
     }

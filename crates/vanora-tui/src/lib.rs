@@ -185,9 +185,9 @@ pub fn is_interactive_invocation(argv: impl IntoIterator<Item = OsString>) -> bo
 }
 
 /// Whether the agents sidebar takes the right of the screen: on a terminal wide enough for it,
-/// while a subagent or workflow is active, other sessions of the team are open or the reader
-/// keeps it open, and while no page takes the whole screen. The agent page shows beside it, so it
-/// stays with that page open.
+/// while a subagent or workflow is active, other sessions of the team are open, the session is
+/// in a team or the reader keeps it open, and while no page takes the whole screen. The agent
+/// page shows beside it, so it stays with that page open.
 pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
     width >= 100
         && !app.sidebar_dismissed
@@ -195,6 +195,7 @@ pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
             || app.sidebar_focused
             || app.agent_view.is_some()
             || !app.team_sessions.is_empty()
+            || app.team_name.is_some()
             || app.has_active_workflows()
             || app
                 .subagent_runs
@@ -259,11 +260,8 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
         ]));
     }
     for session in &app.team_sessions {
-        let state = if session.status == vanora_core::runtime::TeamSessionStatus::Working {
-            "working"
-        } else {
-            "idle"
-        };
+        // What the member is doing, including whether its session is still open.
+        let state = session.state();
         let mut spans = vec![
             text::plain("  "),
             text::span(

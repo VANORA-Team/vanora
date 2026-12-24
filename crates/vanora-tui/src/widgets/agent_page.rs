@@ -935,7 +935,10 @@ fn workflow_page(page: &mut Page, app: &App, workflow: &WorkflowRunSnapshot, now
 /// A team session: the shared tasks it owns, then what it did, read from the conversation it
 /// saved, the way an agent's history reads.
 fn team_page(page: &mut Page, app: &App, session: &TeamSession) {
-    let working = session.status == vanora_core::runtime::TeamSessionStatus::Working;
+    // The member's own state says what it does: a session that is closed reads offline and is
+    // never described as working, whatever its last status was.
+    let state = session.state();
+    let working = state == "working";
     page.line(title_line(
         if working { "●" } else { "○" },
         if working { "accent" } else { "muted" },
@@ -943,7 +946,7 @@ fn team_page(page: &mut Page, app: &App, session: &TeamSession) {
     ));
     let read = app.team_histories.get(&session.id);
     // Whether it works now, which team it belongs to, and how many messages it has saved.
-    let mut facts = vec![if working { "working" } else { "idle" }.to_owned()];
+    let mut facts = vec![state.to_owned()];
     if let Some(team) = &app.team_name {
         facts.push(format!("team {team}"));
     }

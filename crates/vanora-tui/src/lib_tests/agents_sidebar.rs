@@ -1022,6 +1022,7 @@ fn team_app() -> App {
             title: None,
             workspace: Some("/work/vanora".to_owned()),
             status: vanora_core::runtime::TeamSessionStatus::Working,
+            online: true,
             updated_at: NOW / 1_000 - 30,
         },
         vanora_core::runtime::TeamSession {
@@ -1030,6 +1031,7 @@ fn team_app() -> App {
             title: Some("Fix the flaky retry test".to_owned()),
             workspace: Some("/work/vanora-retry".to_owned()),
             status: vanora_core::runtime::TeamSessionStatus::Idle,
+            online: true,
             updated_at: NOW / 1_000 - 5,
         },
     ];
@@ -1070,7 +1072,7 @@ fn reviewer_history(revision: u64) -> vanora_core::runtime::TeamSessionHistory {
 
 #[test]
 fn team_members_show_who_they_are_whether_they_work_and_on_what() {
-    let app = team_app();
+    let mut app = team_app();
     let rows = crate::widgets::agents::sidebar_rows(&app, 44, NOW);
     let texts = texts(&rows);
     let at = |needle: &str| {
@@ -1142,6 +1144,31 @@ fn team_members_show_who_they_are_whether_they_work_and_on_what() {
     };
     assert!(!keys[..team].iter().any(finished), "{keys:?}");
     assert!(keys[team..].iter().any(finished), "{keys:?}");
+
+    // A member whose session is closed keeps its place and reads offline, whatever it last did,
+    // and says nothing about what it works on.
+    app.team_sessions[0].online = false;
+    // `texts` is taken by the rows read above in this test, so the closed member's rows are
+    // read here directly.
+    let closed_rows = crate::widgets::agents::sidebar_rows(&app, 44, NOW);
+    let closed: Vec<String> = closed_rows
+        .iter()
+        .map(|row| crate::line_text(&row.line))
+        .collect();
+    let row = closed
+        .iter()
+        .position(|row| row.contains("Code reviewer"))
+        .unwrap_or_else(|| panic!("{closed:#?}"));
+    assert!(closed[row].starts_with(" ○ Code reviewer"), "{closed:#?}");
+    assert!(closed[row].trim_end().ends_with("offline"), "{closed:#?}");
+    assert!(
+        !closed[row].contains("working"),
+        "a closed session is never described as working: {closed:#?}"
+    );
+    assert!(
+        !closed[row + 1].contains("↳"),
+        "a closed session shows no detail row: {closed:#?}"
+    );
 }
 
 #[test]
@@ -1345,11 +1372,11 @@ fn a_session_in_no_team_shows_no_team() {
             .any(|key| matches!(key, AgentKey::Team(_)))
     );
 
-    // Joined but alone: the section says so, and nothing opens the sidebar by itself.
+    // Joined but alone: the sidebar is open on the team it belongs to, and says it has no other member.
     app.team_name = Some("vanora".to_owned());
     app.subagent_runs.clear();
     app.workflow_runs.clear();
-    assert!(!crate::subagent_sidebar_visible(&app, 140));
+    assert!(crate::subagent_sidebar_visible(&app, 140));
     let alone = texts(&crate::widgets::agents::sidebar_rows(&app, 44, NOW));
     assert!(
         alone
@@ -1479,6 +1506,13 @@ fn a_team_sessions_page_reads_its_conversation_as_it_goes() {
         "{text}"
     );
     assert!(text.contains("cargo test parser"), "{text}");
+
+    // A session that is closed reads offline on its page, whatever it last did.
+    app.team_sessions[0].online = false;
+    let text = page_text(&app, &reviewer, 90);
+    assert!(text.contains("○ Code reviewer"), "{text}");
+    assert!(text.contains("offline · team vanora"), "{text}");
+    assert!(!text.contains("working · team vanora"), "{text}");
 }
 
 #[test]
