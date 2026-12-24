@@ -608,56 +608,125 @@ pub(crate) fn slice_display_columns(text: &str, start: usize, end: usize) -> Str
     selected
 }
 
-/// Restyles the cells of `line` in `start..=end` with the selection style (the `selectedBg` token,
-/// or reverse video when the theme leaves it unset), leaving every other cell and every frame glyph
-/// untouched.
+/// Restyles the cells of `line` in `start..=end` with a selection style that contrasts against the
+/// cell's surface background, leaving every other cell and every frame glyph untouched.
 ///
-/// Spans that embed a terminal escape sequence (an OSC 8 hyperlink) are kept whole so splitting
-/// them cannot break the sequence; they simply keep their own background.
+/// Bare terminal rows keep the theme's `selectedBg` token (or reverse video when unset), while
+/// tinted panel rows such as user messages elevate selection contrast and foreground readability.
+/// Spans that embed a terminal escape sequence (such as an OSC 8 hyperlink) are split around the
+/// sequence rather than through it, so the sequence keeps its terminal state.
 pub(crate) fn highlight_selection_columns(
     line: Line<'static>,
     start: usize,
     end: usize,
 ) -> Line<'static> {
-    let background = theme::selection_style();
     let mut spans = Vec::new();
     let mut column = 0usize;
+    let mut open_link: Option<String> = None;
+    let line_bg = line.style.bg.filter(|&color| color != Color::Reset);
+    let line_fg = line.style.fg.filter(|&color| color != Color::Reset);
     for span in line.spans {
         // A frame glyph is never part of the selection, so it never takes the highlight.
-        if span.content.contains('\x1b') || text::is_decoration(span.style) {
+        if text::is_decoration(span.style) {
             column += display_width(&span.content);
             spans.push(span);
             continue;
         }
+        let base = span.style;
+        let surface_bg = base.bg.filter(|&color| color != Color::Reset).or(line_bg);
+        let foreground = base.fg.filter(|&color| color != Color::Reset).or(line_fg);
+        let selected_patch = theme::selection_style_for(surface_bg, foreground);
+        let mut rest = span.content.as_ref();
         let mut run = String::new();
         let mut run_selected = false;
-        for grapheme in span.content.graphemes(true) {
-            let width = grapheme_width(grapheme);
-            let selected = width > 0 && column <= end && column + width > start;
-            if !run.is_empty() && selected != run_selected {
-                let style = if run_selected {
-                    span.style.patch(background)
+        while !rest.is_empty() {
+            if let Some(len) = terminal_escape_sequence_len(rest) {
+                let seq = &rest[..len];
+                flush_selection_run(
+                    &mut spans,
+                    &mut run,
+                    run_selected,
+                    base,
+                    selected_patch,
+                    open_link.as_deref(),
+                );
+                if let Some(target) = parse_osc8_sequence(seq) {
+                    open_link = target.map(|_| seq.to_owned());
                 } else {
-                    span.style
-                };
-                spans.push(text::span(style, std::mem::take(&mut run)));
+                    spans.push(text::span(base, seq.to_owned()));
+                }
+                rest = &rest[len..];
+                continue;
+            }
+            let grapheme = rest
+                .graphemes(true)
+                .next()
+                .expect("a non-empty string has a grapheme");
+            let width = grapheme_width(grapheme);
+            // A zero-width grapheme stays attached to its surrounding run instead of splitting
+            // styling between a base character and its combining mark.
+            let selected = if width == 0 {
+                if run.is_empty() {
+                    column >= start && column <= end
+                } else {
+                    run_selected
+                }
+            } else {
+                column <= end && column + width > start
+            };
+            if !run.is_empty() && selected != run_selected {
+                flush_selection_run(
+                    &mut spans,
+                    &mut run,
+                    run_selected,
+                    base,
+                    selected_patch,
+                    open_link.as_deref(),
+                );
             }
             if run.is_empty() {
                 run_selected = selected;
             }
             run.push_str(grapheme);
             column += width;
+            rest = &rest[grapheme.len()..];
         }
-        if !run.is_empty() {
-            let style = if run_selected {
-                span.style.patch(background)
-            } else {
-                span.style
-            };
-            spans.push(text::span(style, run));
-        }
+        flush_selection_run(
+            &mut spans,
+            &mut run,
+            run_selected,
+            base,
+            selected_patch,
+            open_link.as_deref(),
+        );
     }
     Line::from(spans).style(line.style)
+}
+
+/// Pushes the pending run of [`highlight_selection_columns`] with `base` patched by
+/// `selected_patch` when the run lies inside the selection.
+fn flush_selection_run(
+    spans: &mut Vec<Span<'static>>,
+    run: &mut String,
+    run_selected: bool,
+    base: Style,
+    selected_patch: Style,
+    open_link: Option<&str>,
+) {
+    if run.is_empty() {
+        return;
+    }
+    let style = if run_selected {
+        base.patch(selected_patch)
+    } else {
+        base
+    };
+    let text = std::mem::take(run);
+    let content = match open_link {
+        Some(open) => format!("{open}{text}\x1b]8;;\x1b\\"),
+        None => text,
+    };
+    spans.push(text::span(style, content));
 }
 
 /// One column range the open search highlights on one document row.
@@ -983,5 +1052,147 @@ mod tests {
         crate::paint::paint_text_line(&mut buffer, 0, &highlighted);
         assert_eq!(buffer[(0, 0)].symbol(), format!("{open}hello {close}"));
         assert_eq!(buffer[(6, 0)].symbol(), format!("{open}world{close}"));
+    }
+
+    #[test]
+    fn selection_style_contrasts_against_panel_surfaces_and_preserves_legibility() {
+        crate::widgets::init_test_theme();
+        let dark_selected = theme::color("selectedBg").expect("dark theme sets selectedBg");
+        let dark_user_bg = theme::color("userMessageBg").expect("dark theme sets userMessageBg");
+        let dark_user_text =
+            theme::color("userMessageText").expect("dark theme sets userMessageText");
+        let dark_link = theme::color("mdLink").expect("dark theme sets mdLink");
+
+        // Bare terminal backgrounds keep `selectedBg` directly without changing fg or modifiers.
+        assert_eq!(
+            theme::selection_style_with(
+                Some(dark_selected),
+                None,
+                Some(dark_user_text),
+                Some(dark_user_text),
+            ),
+            Style::new().bg(dark_selected)
+        );
+
+        // Identical RGB panel and selection tokens (built-in `light` and generated `system` themes)
+        // must step away from the surface while keeping foreground text legible.
+        let light_bg = theme::fixed_color("okhsl(235 19% 91%)").expect("light blueBg");
+        let light_text = theme::fixed_color("okhsl(225 5% 27%)").expect("light text");
+        let system_dark_bg = theme::fixed_color("okhsl(231.5 42% 25%)").expect("system dark bg");
+        let system_dark_text = theme::fixed_color("okhsl(231.5 4% 89%)").expect("system dark text");
+        for (label, panel_bg, text_fg) in [
+            ("light identical", light_bg, light_text),
+            ("system dark identical", system_dark_bg, system_dark_text),
+        ] {
+            let style = theme::selection_style_with(
+                Some(panel_bg),
+                Some(panel_bg),
+                Some(text_fg),
+                Some(text_fg),
+            );
+            let bg = style.bg.expect("RGB selection produces a background color");
+            assert_ne!(bg, panel_bg, "{label}: selection must differ from surface");
+            let bg_contrast = theme::color_wcag_contrast(bg, panel_bg).expect("RGB contrast");
+            assert!(
+                bg_contrast >= 1.65,
+                "{label}: expected >= 1.65 surface contrast, got {bg_contrast:.2}"
+            );
+            let effective_fg = style.fg.unwrap_or(text_fg);
+            let fg_contrast = theme::color_wcag_contrast(effective_fg, bg).expect("fg contrast");
+            assert!(
+                fg_contrast >= 4.5,
+                "{label}: expected >= 4.5 text contrast, got {fg_contrast:.2}"
+            );
+        }
+
+        // Close dark RGB tokens (`dark.json` `userBg` vs `blueBg`) elevate the background, leave
+        // legible `userMessageText` untouched, and upgrade low-contrast foregrounds.
+        let dark_plain = theme::selection_style_with(
+            Some(dark_selected),
+            Some(dark_user_bg),
+            Some(dark_user_text),
+            Some(dark_user_text),
+        );
+        let dark_plain_bg = dark_plain.bg.expect("dark selection background");
+        assert!(
+            theme::color_wcag_contrast(dark_plain_bg, dark_user_bg).expect("contrast") >= 1.65,
+            "dark user message selection must clearly stand apart from userMessageBg"
+        );
+        assert_eq!(
+            dark_plain.fg, None,
+            "already-legible userMessageText keeps its own foreground"
+        );
+
+        for (label, low_fg) in [
+            ("mdLink", dark_link),
+            ("SEARCH_CURRENT_TEXT", SEARCH_CURRENT_TEXT),
+        ] {
+            let upgraded = theme::selection_style_with(
+                Some(dark_selected),
+                Some(dark_user_bg),
+                Some(low_fg),
+                Some(dark_user_text),
+            );
+            let bg = upgraded.bg.expect("selection background");
+            let fg = upgraded
+                .fg
+                .expect("low-contrast foreground must be upgraded");
+            let fg_contrast = theme::color_wcag_contrast(fg, bg).expect("fg contrast");
+            assert!(
+                fg_contrast >= 4.5,
+                "{label}: upgraded foreground contrast was {fg_contrast:.2}"
+            );
+        }
+
+        // 256-color custom themes stay within `Color::Indexed` instead of forcing 24-bit RGB.
+        let indexed = theme::selection_style_with(
+            Some(Color::Indexed(25)),
+            Some(Color::Indexed(25)),
+            Some(Color::Indexed(255)),
+            Some(Color::Indexed(255)),
+        );
+        let indexed_bg = indexed.bg.expect("indexed selection background");
+        assert!(
+            matches!(indexed_bg, Color::Indexed(_)),
+            "expected indexed color, got {indexed_bg:?}"
+        );
+        assert!(
+            theme::color_wcag_contrast(indexed_bg, Color::Indexed(25)).expect("contrast") >= 1.65
+        );
+
+        // Identical ANSI-16 colors and unset `selectedBg` fall back to reverse video.
+        assert_eq!(
+            theme::selection_style_with(Some(Color::Blue), Some(Color::Blue), None, None),
+            Style::new().add_modifier(Modifier::REVERSED)
+        );
+        assert_eq!(
+            theme::selection_style_with(None, Some(dark_user_bg), Some(dark_user_text), None),
+            Style::new().add_modifier(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn highlight_selection_columns_splits_osc8_hyperlinks_on_panel_rows() {
+        crate::widgets::init_test_theme();
+        let open = "\x1b]8;;https://example.com/docs\x1b\\";
+        let close = "\x1b]8;;\x1b\\";
+        let user_bg = theme::color("userMessageBg").expect("dark theme sets userMessageBg");
+        let band = text::user_message_band_row(
+            Line::from(vec![text::span(
+                theme::fg("mdLink"),
+                format!("{open}hello world{close}"),
+            )]),
+            16,
+        );
+
+        let highlighted = highlight_selection_columns(band, 6, 10);
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 16, 1));
+        crate::paint::paint_text_line(&mut buffer, 0, &highlighted);
+
+        assert_eq!(buffer[(0, 0)].symbol(), format!("{open}hello {close}"));
+        assert_eq!(buffer[(0, 0)].bg, user_bg);
+        assert_eq!(buffer[(6, 0)].symbol(), format!("{open}world{close}"));
+        assert_ne!(buffer[(6, 0)].bg, user_bg);
+        assert!(theme::color_wcag_contrast(buffer[(6, 0)].bg, user_bg).expect("contrast") >= 1.65);
     }
 }

@@ -117,6 +117,75 @@ fn a_drag_selection_keeps_its_highlight_across_frames() {
 }
 
 #[test]
+fn dragging_across_a_user_message_highlights_against_its_band() {
+    init_test_theme();
+    let mut app = test_app();
+    app.quiet_startup = true;
+    app.copy_on_select = true;
+    append_user_transcript_message(
+        &mut app.transcript,
+        "Check [docs](https://example.com) now",
+        "",
+    );
+    let tabs = [test_tab(1)];
+    let (rows, hits) = draw_rows(&app, &tabs, 80, 24);
+    let plain_rows: Vec<String> = rows.iter().map(|line| strip_ansi(line)).collect();
+    let row = plain_rows
+        .iter()
+        .position(|line| line.contains("Check") && line.contains("docs"))
+        .expect("the user message is visible") as u16;
+    let line = &plain_rows[usize::from(row)];
+    let byte_check = line.find("Check").expect("Check is present");
+    let check_col = text_util::display_width(&line[..byte_check]) as u16;
+    let byte_docs = line.find("docs").expect("docs is present");
+    let docs_col = text_util::display_width(&line[..byte_docs]) as u16;
+    let bar_col = line
+        .find(USER_MESSAGE_BAR)
+        .map(|byte| text_util::display_width(&line[..byte]) as u16)
+        .expect("user message bar is present");
+
+    let now = Instant::now();
+    // Press on 'k' in "Check" and drag through "docs".
+    conversation::press(
+        &mut app,
+        &hits,
+        mouse_event(MouseEventKind::Down(MouseButton::Left), row, check_col + 4),
+        now,
+    );
+    conversation::drag(&mut app, &hits, left_drag(row, docs_col + 3), now);
+    let buffer = draw_frame_buffer(&app, &tabs, 80, 24);
+    let (_, hits) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(
+        conversation::release(&mut app, &hits, now)
+            .map(|(text, _)| text)
+            .as_deref(),
+        Some("k docs")
+    );
+
+    let user_bg = theme::bg("userMessageBg")
+        .bg
+        .expect("the userMessageBg token has a background");
+    // Unselected band cells keep `userMessageBg` and the left accent bar is never selected.
+    let byte_now = line.find("now").expect("now is present");
+    let now_col = text_util::display_width(&line[..byte_now]) as u16;
+    assert_eq!(buffer[(check_col, row)].bg, user_bg);
+    assert_eq!(buffer[(now_col, row)].bg, user_bg);
+    assert_ne!(buffer[(bar_col, row)].bg, buffer[(check_col + 4, row)].bg);
+
+    // Selected cells on both plain user text and the OSC 8 link clearly contrast with the band.
+    for col in [check_col + 4, docs_col] {
+        let cell_bg = buffer[(col, row)].bg;
+        assert_ne!(cell_bg, user_bg, "column {col} must change color");
+        let contrast =
+            theme::color_wcag_contrast(cell_bg, user_bg).expect("RGB selection contrast");
+        assert!(
+            contrast >= 1.65,
+            "column {col}: expected >= 1.65 contrast against userMessageBg, got {contrast:.2}"
+        );
+    }
+}
+
+#[test]
 fn a_markdown_selection_copies_the_same_source_after_resize() {
     init_test_theme();
     let mut app = test_app();

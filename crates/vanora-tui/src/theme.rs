@@ -20,7 +20,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use palette::{Okhsl, OklabHue, Oklch, Srgb, convert::FromColorUnclamped};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -702,8 +702,183 @@ pub(crate) fn style(foreground: Option<&str>, background: Option<&str>) -> Style
 pub(crate) fn selection_style() -> Style {
     match color("selectedBg") {
         Some(color) if color != Color::Reset => Style::new().bg(color),
-        _ => Style::new().add_modifier(ratatui::style::Modifier::REVERSED),
+        _ => Style::new().add_modifier(Modifier::REVERSED),
     }
+}
+
+/// Minimum WCAG luminance contrast between a text selection highlight and a tinted panel surface
+/// behind it (`userMessageBg`, `customMessageBg`, tool panels).
+const SELECTION_SURFACE_MIN_CONTRAST: f64 = 1.65;
+const SELECTION_DARK_INK: (u8, u8, u8) = (0x1b, 0x1b, 0x1f);
+const SELECTION_LIGHT_INK: (u8, u8, u8) = (0xff, 0xff, 0xff);
+
+/// Converts a ratatui color with a fixed sRGB value (24-bit RGB or xterm-256 cube/grayscale) into
+/// sRGB channels. ANSI 0–15 and named colors depend on the terminal palette and return `None`.
+pub(crate) fn color_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
+    match color {
+        Color::Rgb(red, green, blue) => Some((red, green, blue)),
+        Color::Indexed(index @ 16..=231) => {
+            let n = index - 16;
+            let level = |value: u8| if value == 0 { 0 } else { 55 + 40 * value };
+            Some((level(n / 36), level((n / 6) % 6), level(n % 6)))
+        }
+        Color::Indexed(index @ 232..=255) => {
+            let gray = 8 + 10 * (index - 232);
+            Some((gray, gray, gray))
+        }
+        _ => None,
+    }
+}
+
+/// WCAG 2 luminance contrast between two colors that have fixed sRGB channels.
+#[cfg(test)]
+pub(crate) fn color_wcag_contrast(first: Color, second: Color) -> Option<f64> {
+    Some(wcag_contrast(color_to_rgb(first)?, color_to_rgb(second)?))
+}
+
+/// Maps an sRGB triple to the nearest fixed xterm-256 color index (`16..=255`), avoiding ANSI
+/// slots `0..=15` whose colors are controlled by the terminal theme.
+fn rgb_to_indexed256((red, green, blue): (u8, u8, u8)) -> u8 {
+    let mut best_index = 25u8;
+    let mut best_distance = u32::MAX;
+    for index in 16u8..=255 {
+        let Some((cand_r, cand_g, cand_b)) = color_to_rgb(Color::Indexed(index)) else {
+            continue;
+        };
+        let dr = i32::from(red) - i32::from(cand_r);
+        let dg = i32::from(green) - i32::from(cand_g);
+        let db = i32::from(blue) - i32::from(cand_b);
+        let distance = (dr * dr + dg * dg + db * db) as u32;
+        if distance < best_distance {
+            best_distance = distance;
+            best_index = index;
+        }
+    }
+    best_index
+}
+
+fn match_color_space(template: Color, rgb: (u8, u8, u8)) -> Color {
+    if matches!(template, Color::Indexed(_)) {
+        Color::Indexed(rgb_to_indexed256(rgb))
+    } else {
+        Color::Rgb(rgb.0, rgb.1, rgb.2)
+    }
+}
+
+/// Derives a selection background color that visibly stands apart from `surface_rgb` while keeping
+/// the hue family of `selected_rgb`.
+fn distinct_selection_rgb(selected_rgb: (u8, u8, u8), surface_rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+    if wcag_contrast(selected_rgb, surface_rgb) >= SELECTION_SURFACE_MIN_CONTRAST {
+        return selected_rgb;
+    }
+    let sel = oklab::rgb_to_okhsl(selected_rgb);
+    let surf = oklab::rgb_to_okhsl(surface_rgb);
+    // Keep monochrome themes achromatic while giving chromatic themes a vivid selection tint.
+    let saturation = if sel.s >= 0.06 {
+        sel.s.clamp(0.52, 0.75)
+    } else {
+        sel.s
+    };
+    let lightness = if surf.l <= 0.5 {
+        (surf.l.max(sel.l) + 0.16).clamp(0.36, 0.65)
+    } else {
+        (surf.l.min(sel.l) - 0.19).clamp(0.35, 0.76)
+    };
+    let primary = oklab::okhsl_to_rgb(sel.h, saturation, lightness);
+    let primary_contrast = wcag_contrast(primary, surface_rgb);
+    if primary_contrast >= SELECTION_SURFACE_MIN_CONTRAST {
+        return primary;
+    }
+    let alt_lightness = if surf.l <= 0.5 {
+        (surf.l - 0.22).max(0.10)
+    } else {
+        (surf.l + 0.22).min(0.94)
+    };
+    let alternate = oklab::okhsl_to_rgb(sel.h, saturation, alt_lightness);
+    if wcag_contrast(alternate, surface_rgb) > primary_contrast {
+        alternate
+    } else {
+        primary
+    }
+}
+
+/// The style a text selection paints on top of `surface_bg` with `foreground`.
+///
+/// Bare terminal backgrounds keep the theme's `selectedBg` token directly. Tinted panel surfaces
+/// such as `userMessageBg` and `customMessageBg` elevate contrast when `selectedBg` would match or
+/// blend into the panel, and upgrade low-contrast foregrounds to stay legible.
+pub(crate) fn selection_style_for(surface_bg: Option<Color>, foreground: Option<Color>) -> Style {
+    selection_style_with(
+        color("selectedBg"),
+        surface_bg,
+        foreground,
+        color("userMessageText").or_else(|| color("text")),
+    )
+}
+
+pub(crate) fn selection_style_with(
+    selected_bg: Option<Color>,
+    surface_bg: Option<Color>,
+    foreground: Option<Color>,
+    fallback_text: Option<Color>,
+) -> Style {
+    let non_reset = |color: Option<Color>| color.filter(|&color| color != Color::Reset);
+    let Some(sel_color) = non_reset(selected_bg) else {
+        return Style::new().add_modifier(Modifier::REVERSED);
+    };
+    let Some(surf_color) = non_reset(surface_bg) else {
+        return Style::new().bg(sel_color);
+    };
+    let (Some(sel_rgb), Some(surf_rgb)) = (color_to_rgb(sel_color), color_to_rgb(surf_color))
+    else {
+        return if sel_color == surf_color {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new().bg(sel_color)
+        };
+    };
+
+    let bg_rgb = distinct_selection_rgb(sel_rgb, surf_rgb);
+    let bg_color = match_color_space(sel_color, bg_rgb);
+    let painted_bg_rgb = color_to_rgb(bg_color).unwrap_or(bg_rgb);
+    let fg_color = non_reset(foreground);
+    let fallback_color = non_reset(fallback_text);
+    let readable = if let Some(fg_rgb) = fg_color.and_then(color_to_rgb) {
+        wcag_contrast(fg_rgb, painted_bg_rgb) >= TEXT_MINIMUM_WCAG_CONTRAST
+    } else if fg_color.is_none() {
+        if let Some(fb_rgb) = fallback_color.and_then(color_to_rgb) {
+            wcag_contrast(fb_rgb, painted_bg_rgb) >= TEXT_MINIMUM_WCAG_CONTRAST
+        } else {
+            let expected_ink = if oklab::rgb_to_okhsl(surf_rgb).l <= 0.5 {
+                SELECTION_LIGHT_INK
+            } else {
+                SELECTION_DARK_INK
+            };
+            wcag_contrast(expected_ink, painted_bg_rgb) >= TEXT_MINIMUM_WCAG_CONTRAST
+        }
+    } else {
+        true
+    };
+
+    if readable {
+        return Style::new().bg(bg_color);
+    }
+    if let Some(fallback) = fallback_color
+        && let Some(fb_rgb) = color_to_rgb(fallback)
+        && wcag_contrast(fb_rgb, painted_bg_rgb) >= TEXT_MINIMUM_WCAG_CONTRAST
+    {
+        return Style::new().fg(fallback).bg(bg_color);
+    }
+    let best_ink = if wcag_contrast(SELECTION_LIGHT_INK, painted_bg_rgb)
+        >= wcag_contrast(SELECTION_DARK_INK, painted_bg_rgb)
+    {
+        SELECTION_LIGHT_INK
+    } else {
+        SELECTION_DARK_INK
+    };
+    Style::new()
+        .fg(match_color_space(sel_color, best_ink))
+        .bg(bg_color)
 }
 
 /// The style for one foreground token.
