@@ -4416,6 +4416,9 @@ async fn drive_child_agent(
         _ = cancellation.cancelled() => bail!("subagent execution cancelled before start"),
         result = Box::pin(config.subagent_client(&resolved)) => result?,
     };
+    if let Some(step) = step {
+        step.set_context_window(provider.context_window());
+    }
     let child_config = child_config.as_deref().unwrap_or(config);
     let mut child_request_options = child_config.request_options.clone();
     // Peers can share a cache route without inheriting the parent's continuation,
@@ -4680,9 +4683,6 @@ async fn drive_child_agent(
     let mut no_persist_goal = |_goal: &GoalState| -> Result<()> { Ok(()) };
     let mut no_persist_todos = |_todos: &TodoState| -> Result<()> { Ok(()) };
     let mut sink = |event: AgentEvent| -> Result<()> {
-        if let Some(progress) = step {
-            progress.observe(&event);
-        }
         // Observe the child itself. Background launches have no result yet,
         // and a completed task can be read or resumed many times.
         if let Some(record) = background_subagents.and_then(|m| m.record_usage.as_ref()) {
@@ -4700,6 +4700,9 @@ async fn drive_child_agent(
                     log::warn!("vanora: could not record subagent usage: {error}");
                 }
             }
+        }
+        if let Some(progress) = step {
+            progress.observe(&event);
         }
         if let AgentEvent::TurnStart { turn } = event
             && turn_limit_exceeded(turn, max_turns)

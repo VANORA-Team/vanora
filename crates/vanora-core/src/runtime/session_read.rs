@@ -343,7 +343,7 @@ impl SessionStatsTokens {
 }
 
 impl SessionCacheUsage {
-    fn add(&mut self, prompt: u64, read: Option<u64>, write: Option<u64>) {
+    pub(crate) fn add(&mut self, prompt: u64, read: Option<u64>, write: Option<u64>) {
         self.prompt = self.prompt.saturating_add(prompt);
         if let Some(read) = read {
             self.reported_prompt = self.reported_prompt.saturating_add(prompt);
@@ -354,6 +354,10 @@ impl SessionCacheUsage {
             self.write = self.write.saturating_add(write);
             self.known_write = true;
         }
+    }
+
+    pub fn hit_rate(&self) -> Option<f64> {
+        (self.known_read && self.prompt > 0).then(|| self.read as f64 / self.prompt as f64 * 100.0)
     }
 }
 

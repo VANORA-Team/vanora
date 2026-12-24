@@ -5054,8 +5054,14 @@ mod session_initialization_tests {
             .await?
             .context("missing delegated result")?;
         assert_eq!(task.steps[0].output.as_deref(), Some("result"));
+        assert_eq!(task.steps[0].tokens, 27);
+        assert_eq!(task.steps[0].cache.prompt, 80);
+        assert_eq!(task.steps[0].cache.read, 60);
+        assert!(task.steps[0].cache.known_read);
+        assert_eq!(task.steps[0].context_tokens, 80);
         let stats = session.session_stats();
         assert_eq!(stats.tokens.total, 87);
+        assert_eq!(stats.cost, task.steps[0].cost);
         assert_eq!(stats.cache_by_source["subagent"].read, 60);
         assert_eq!(stats.cache_by_model["groq/gpt-4o-mini"].prompt, 80);
         assert_eq!(stats.last_cache_hit_rate, None);

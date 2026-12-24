@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vanora_core::runtime::{
-    SubagentHistoryEntry, SubagentHistoryPage, SubagentStepStatus, TeamSessionHistory,
+    SubagentHistoryEntry, SubagentHistoryPage, SubagentStepSnapshot, SubagentStepStatus,
+    TeamSessionHistory,
 };
 
 use super::*;
@@ -819,6 +820,18 @@ impl App {
                 (run.steps.len() == 1).then(|| (task_id.clone(), 0))
             }
             AgentKey::Step { task_id, index } => Some((task_id.clone(), *index)),
+            AgentKey::Workflow(_) | AgentKey::Team(_) => None,
+        }
+    }
+
+    /// The subagent step whose page the reader is looking at, if any.
+    pub(crate) fn viewed_subagent_step(&self) -> Option<&SubagentStepSnapshot> {
+        match self.agent_view.as_ref()? {
+            AgentKey::Run(task_id) => {
+                let run = self.subagent_run(task_id)?;
+                (run.steps.len() == 1).then(|| &run.steps[0])
+            }
+            AgentKey::Step { task_id, index } => self.subagent_run(task_id)?.steps.get(*index),
             AgentKey::Workflow(_) | AgentKey::Team(_) => None,
         }
     }

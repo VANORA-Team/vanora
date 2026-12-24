@@ -451,7 +451,9 @@ fn mark_segment(app: &App, surface: Style, working_row: bool) -> Segment {
 fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
     let muted = surface.patch(theme::fg("muted"));
     let mut segments = Vec::new();
-    if let Some(rate) = app.last_cache_hit_rate.filter(|rate| rate.is_finite()) {
+    let subagent = app.viewed_subagent_step();
+    let cache_rate = subagent.map_or(app.last_cache_hit_rate, |step| step.cache.hit_rate());
+    if let Some(rate) = cache_rate.filter(|rate| rate.is_finite()) {
         // A warm cache is the cheap path, so the rate reads green once most of the prompt hits it.
         let token = if rate >= 70.0 {
             "success"
@@ -480,7 +482,18 @@ fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
             ],
         ));
     }
-    if let Some(window) = app.displayed_plan_quota_window() {
+    if let Some(step) = subagent {
+        if step.cost.is_finite() && (step.cost > 0.0 || app.subscription_credential) {
+            let mut spans = vec![text::span(
+                surface.patch(theme::fg("warning")),
+                format!("${:.3}", step.cost),
+            )];
+            if app.subscription_credential {
+                spans.push(text::span(muted, " sub"));
+            }
+            segments.push(Segment::new(SegmentKind::Cost, spans));
+        }
+    } else if let Some(window) = app.displayed_plan_quota_window() {
         // The window that runs out first is the one that stops the work, so it speaks for the plan
         // until the reader clicks through to another.
         let left = window.remaining_percent();
@@ -679,11 +692,18 @@ fn gauge_spans(app: &App, width: usize, border: Style) -> (Vec<Span<'static>>, O
     if width == 0 {
         return (Vec::new(), None);
     }
-    let window = app.context_window.unwrap_or(0);
+    let (window, percent) = match app.viewed_subagent_step() {
+        Some(step) => {
+            let window = step.context_window;
+            let percent = (window > 0)
+                .then(|| (step.context_tokens as f64 / window as f64 * 100.0).clamp(0.0, 100.0));
+            (window, percent)
+        }
+        None => (app.context_window.unwrap_or(0), app.context_percent),
+    };
     let window_label = format!(" {}", format_token_count(window));
     let icon = compact_icon(app);
     let icon_width = display_width(&icon.content);
-    let percent = app.context_percent;
     let percent_text = match percent {
         Some(percent) => format!("{percent:.0}%"),
         None => "?".to_owned(),
@@ -1282,6 +1302,82 @@ mod tests {
             .finish(420, first_token + std::time::Duration::from_secs(10));
         app.session_cost = 0.25;
         app
+    }
+
+    #[test]
+    fn viewing_a_subagent_shows_its_usage_in_the_band() {
+        use vanora_core::runtime::{
+            BackgroundSubagentKind, BackgroundSubagentSnapshot, BackgroundSubagentStatus,
+            SessionCacheUsage, SubagentStepSnapshot, SubagentStepStatus,
+        };
+
+        init_test_theme();
+        let mut app = usage_app();
+        app.subagent_runs = vec![BackgroundSubagentSnapshot {
+            task_id: "run".to_owned(),
+            parent_session_id: None,
+            kind: BackgroundSubagentKind::Single,
+            status: BackgroundSubagentStatus::Completed,
+            steps: vec![SubagentStepSnapshot {
+                id: "step-1".to_owned(),
+                agent: "worker".to_owned(),
+                prompt: "change files".to_owned(),
+                cwd: None,
+                owns: Vec::new(),
+                status: SubagentStepStatus::Completed,
+                model: Some("subagent-model".to_owned()),
+                model_source: None,
+                branch: None,
+                output: Some("done".to_owned()),
+                value: None,
+                error: None,
+                started_at_ms: Some(1),
+                ended_at_ms: Some(2),
+                activity: None,
+                last_progress_at_ms: None,
+                log: Vec::new(),
+                turns: 2,
+                tool_calls: 1,
+                tokens: 1_000,
+                cache: SessionCacheUsage {
+                    prompt: 1_000,
+                    reported_prompt: 1_000,
+                    read: 800,
+                    write: 0,
+                    known_read: true,
+                    known_write: false,
+                },
+                cost: 0.75,
+                context_tokens: 80_000,
+                context_window: 200_000,
+                history_revision: 0,
+                delivery: None,
+            }],
+            output: None,
+            error: None,
+            started_at_ms: 1,
+            ended_at_ms: Some(2),
+            origin: None,
+        }];
+        app.agent_view = Some(crate::AgentKey::Run("run".to_owned()));
+        let text = band_text(&app, 140);
+        assert!(text.contains("cache 80.0%"), "{text:?}");
+        assert!(text.contains("$0.750"), "{text:?}");
+        assert!(text.contains("40%"), "{text:?}");
+        assert!(!text.contains("cache 76.4%"), "{text:?}");
+        assert!(!text.contains("$0.250"), "{text:?}");
+
+        app.agent_view = Some(crate::AgentKey::Step {
+            task_id: "run".to_owned(),
+            index: 0,
+        });
+        assert!(band_text(&app, 140).contains("cache 80.0%"));
+
+        app.agent_view = None;
+        let text = band_text(&app, 140);
+        assert!(text.contains("cache 76.4%"), "{text:?}");
+        assert!(text.contains("$0.250"), "{text:?}");
+        assert!(text.contains("25%"), "{text:?}");
     }
 
     #[test]

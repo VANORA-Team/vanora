@@ -30,7 +30,7 @@ use tokio::{
 };
 
 use crate::runtime::{
-    AgentQueueHandle, CancellationToken, PromptBehavior,
+    AgentQueueHandle, CancellationToken, PromptBehavior, SessionCacheUsage,
     subagent_history::{Recorded, StepHistory, SubagentHistoryPage},
     subagent_request::{SubagentInvocation, SubagentTask},
 };
@@ -185,7 +185,7 @@ impl SubagentStepStatus {
 }
 
 /// One agent or lane in a run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubagentStepSnapshot {
     pub id: String,
@@ -231,6 +231,18 @@ pub struct SubagentStepSnapshot {
     /// Tokens the agent's model requests have used.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub tokens: u64,
+    /// Prompt cache usage of the agent's model requests.
+    #[serde(default)]
+    pub cache: SessionCacheUsage,
+    /// Estimated spend of the agent's model requests, in USD.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub cost: f64,
+    /// Prompt tokens of the agent's latest model request.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub context_tokens: u64,
+    /// Context window of the agent's model, when known.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub context_window: u64,
     /// The revision of the agent's detailed history, which
     /// [`SubagentControl::history`] reads. It moves whenever the history
     /// changes, so a frontend showing the history knows when to read it again.
@@ -296,6 +308,10 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
 /// The steps of a run built from its task specs. A pending step has not
 /// started, so it has no start time.
 fn steps_from_specs(
@@ -327,6 +343,10 @@ fn steps_from_specs(
             turns: 0,
             tool_calls: 0,
             tokens: 0,
+            cache: SessionCacheUsage::default(),
+            cost: 0.0,
+            context_tokens: 0,
+            context_window: 0,
             history_revision: 0,
             delivery: None,
         })
@@ -1570,7 +1590,7 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 /// Queryable snapshot retained for a background invocation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundSubagentSnapshot {
     pub task_id: String,
@@ -2531,6 +2551,19 @@ impl StepProgress {
         });
     }
 
+    pub(crate) fn set_context_window(&self, context_window: u64) {
+        if context_window == 0 {
+            return;
+        }
+        self.update_step(|step| {
+            if step.context_window == context_window {
+                return false;
+            }
+            step.context_window = context_window;
+            true
+        });
+    }
+
     pub(crate) fn set_delivery(&self, state: Option<SubagentDeliveryState>) {
         self.run.set_delivery(self.index, state);
     }
@@ -2757,15 +2790,53 @@ fn observe_progress(step: &mut SubagentStepSnapshot, event: &crate::runtime::Age
             };
             push_log(step, format!("“{line}”"));
         }
-        AgentEvent::TurnEnd {
-            usage: Some(usage), ..
+        AgentEvent::TurnEnd { usage, .. } => {
+            if let Some(usage) = usage {
+                observe_usage(step, usage, None);
+            }
+        }
+        AgentEvent::CompactionEnd {
+            result: Some(result),
+            ..
         } => {
-            let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
-            step.tokens = step.tokens.saturating_add(tokens);
+            if let Some(usage) = result.usage.as_ref() {
+                observe_usage(step, usage, Some(result.estimated_tokens_after));
+            } else {
+                step.context_tokens = result.estimated_tokens_after;
+            }
         }
         _ => return false,
     }
     true
+}
+
+/// Add one child model response's usage to the step's totals and context.
+fn observe_usage(
+    step: &mut SubagentStepSnapshot,
+    usage: &crate::runtime::ProviderUsage,
+    context_tokens: Option<u64>,
+) {
+    let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+    step.tokens = step.tokens.saturating_add(tokens);
+    let read = (usage.cache_read_tokens > 0 || !usage.cache_read_unreported)
+        .then_some(usage.cache_read_tokens);
+    let write = (usage.cache_write_tokens > 0 || !usage.cache_write_unreported)
+        .then_some(usage.cache_write_tokens);
+    let prompt = usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens);
+    if prompt > 0 {
+        step.cache.add(prompt, read, write);
+    }
+    if let Some(cost) = &usage.cost
+        && cost.total.is_finite()
+    {
+        step.cost += cost.total;
+    }
+    if let Some(context_tokens) = context_tokens.or((prompt > 0).then_some(prompt)) {
+        step.context_tokens = context_tokens;
+    }
 }
 
 fn push_log(step: &mut SubagentStepSnapshot, entry: String) {

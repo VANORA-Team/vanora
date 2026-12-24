@@ -1002,6 +1002,50 @@ pub(crate) async fn request_remote_session_stats(
     Ok(())
 }
 
+/// Whether a subagent snapshot carries usage or a terminal state the last
+/// stats request did not include.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SubagentUsageMarker {
+    tokens: u64,
+    cache_prompt: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cost_bits: u64,
+    terminal: bool,
+}
+
+fn subagent_usage_changed(
+    known: &mut HashMap<(String, usize), SubagentUsageMarker>,
+    runs: &[vanora_core::runtime::BackgroundSubagentSnapshot],
+) -> bool {
+    let mut changed = false;
+    for run in runs {
+        let run_terminal = matches!(
+            run.status,
+            vanora_core::runtime::BackgroundSubagentStatus::Completed
+                | vanora_core::runtime::BackgroundSubagentStatus::Failed
+                | vanora_core::runtime::BackgroundSubagentStatus::Cancelled
+                | vanora_core::runtime::BackgroundSubagentStatus::Interrupted
+        );
+        for (index, step) in run.steps.iter().enumerate() {
+            let marker = SubagentUsageMarker {
+                tokens: step.tokens,
+                cache_prompt: step.cache.prompt,
+                cache_read: step.cache.read,
+                cache_write: step.cache.write,
+                cost_bits: step.cost.to_bits(),
+                terminal: run_terminal || step.status.is_terminal(),
+            };
+            let key = (run.task_id.clone(), index);
+            if known.get(&key) != Some(&marker) {
+                known.insert(key, marker);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 pub(crate) async fn send_remote_queue_input(
     tab_id: usize,
     writer: &mut RemoteSessionWriter,
@@ -1113,6 +1157,7 @@ pub(crate) async fn run_remote_session_connection(
     // acknowledge an approval from a different stream or cause it to be retried automatically.
     let mut interaction_acks = HashMap::new();
     let mut latest_stats_id: Option<String> = None;
+    let mut subagent_usage = HashMap::new();
     let mut refresh_state_ids = HashMap::<String, u64>::new();
     if *clear_queue_pending {
         *queue_clear_reason = QueueRestoreReason::Interrupted;
@@ -1971,11 +2016,23 @@ pub(crate) async fn run_remote_session_connection(
                 if control_type == Some(vanora_core::protocol::EVENT_SUBAGENT_RUNS) {
                     if let RpcOutputRecord::Event(Value::Object(mut event)) = record
                         && let Some(runs) = event.remove("runs")
-                        && let Ok(runs) = serde_json::from_value(runs)
+                        && let Ok(runs) = serde_json::from_value::<
+                            Vec<vanora_core::runtime::BackgroundSubagentSnapshot>,
+                        >(runs)
                     {
+                        let refresh_stats = subagent_usage_changed(&mut subagent_usage, &runs);
                         event_tx
                             .send((tab_id, UiEvent::SubagentRuns(runs)))
                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        if refresh_stats {
+                            request_remote_session_stats(
+                                tab_id,
+                                &mut writer,
+                                next_command_id,
+                                &mut latest_stats_id,
+                            )
+                            .await?;
+                        }
                     }
                     continue;
                 }
