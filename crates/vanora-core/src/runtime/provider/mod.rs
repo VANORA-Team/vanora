@@ -1400,9 +1400,17 @@ impl ProviderClient {
         }
     }
 
-    pub(crate) fn supports_inline_compaction(&self, options: &ProviderRequestOptions) -> bool {
+    fn supports_server_compaction(&self) -> bool {
+        match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiCodexResponses(_) => self.provider_id == "openai-codex",
+            ProviderAdapter::OpenAiResponses(provider) => provider.supports_server_compaction(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn supports_inline_compaction(&self) -> bool {
         matches!(self.adapter.as_ref(), ProviderAdapter::OpenAiResponses(provider)
-            if provider.supports_inline_compaction(options))
+            if provider.supports_inline_compaction())
     }
 
     /// Run the provider's native server-side context compaction, if it has one.
@@ -1413,6 +1421,9 @@ impl ProviderClient {
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
     ) -> Result<Option<ServerCompaction>> {
+        if !self.supports_server_compaction() {
+            return Ok(None);
+        }
         let mut effective_options = options.clone();
         if options.api_key.is_none()
             && let Some(token) = self.resolve_dynamic_oauth_token().await?
@@ -1420,12 +1431,10 @@ impl ProviderClient {
             effective_options.api_key = Some(SecretString::from(token));
         }
         match self.adapter.as_ref() {
-            ProviderAdapter::OpenAiResponses(provider) if provider.supports_server_compaction() => {
-                provider
-                    .compact_context(messages, system, tools, &effective_options)
-                    .await
-                    .map(Some)
-            }
+            ProviderAdapter::OpenAiResponses(provider) => provider
+                .compact_context(messages, system, tools, &effective_options)
+                .await
+                .map(Some),
             ProviderAdapter::OpenAiCodexResponses(provider) => {
                 let mut on_text = |_text: &str| Ok(());
                 provider

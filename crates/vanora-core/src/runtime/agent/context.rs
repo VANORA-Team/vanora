@@ -410,6 +410,7 @@ pub(super) fn compaction_lifecycle_event_to_agent_event(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn compact_manually(
     provider: &ProviderClient,
+    config: &crate::runtime::SubagentConfig,
     messages: &mut Vec<Message>,
     tool_specs: &[ToolSpec],
     system_prompt: &str,
@@ -429,6 +430,7 @@ pub(crate) async fn compact_manually(
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<crate::runtime::ManualCompactionResult> {
     let before_compact = Some(compaction::BeforeCompactContext {
+        config,
         plugins,
         cwd,
         session_id,

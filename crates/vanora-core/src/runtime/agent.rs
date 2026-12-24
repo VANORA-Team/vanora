@@ -729,6 +729,7 @@ async fn run_prompt_body(
         None => reviewer,
     };
     let before_compact_ctx = compaction::BeforeCompactContext {
+        config: subagent_config,
         plugins,
         cwd: tool_dir,
         session_id,
@@ -1543,7 +1544,6 @@ async fn run_prompt_body(
             .then(|| {
                 compaction::inline_threshold(
                     provider,
-                    request_options,
                     compaction_settings,
                     compaction_trigger_percent,
                 )

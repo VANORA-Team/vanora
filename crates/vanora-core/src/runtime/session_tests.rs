@@ -1740,13 +1740,31 @@ mod session_initialization_tests {
         MockResponse::new(200, wire)
     }
 
+    fn vanora_responses_provider(
+        config: &RunConfig,
+        model: Value,
+    ) -> Result<provider::ProviderClient> {
+        let model = model_catalog::parse_provider_catalog("vanora", json!([model]))?
+            .pop()
+            .context("missing gateway model")?;
+        provider::ProviderClient::new_with_model_record(
+            config.provider.clone(),
+            config.api,
+            (&config.model, Some(model)),
+            config.api_key.clone(),
+            config.base_url.clone(),
+            None,
+            None,
+        )
+    }
+
     #[tokio::test]
-    async fn vanora_gpt_compacts_inline_and_replays_the_saved_checkpoint() -> Result<()> {
+    async fn vanora_compaction_follows_the_catalog_and_replays_checkpoints() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
         config.provider = "vanora".parse()?;
-        config.model = "gpt-fixture".to_owned();
+        config.model = "gateway-alias".to_owned();
         config.base_url = Some("http://127.0.0.1:9/v1".to_owned());
         let deadline = json!({"type":"reasoning_deadline","reason":"activated","deadline":"2030-01-02T10:00:00Z"});
         let before = json!({"type":"current_time_reminder","current_time":"2030-01-01T10:00:00Z"});
@@ -1790,23 +1808,14 @@ mod session_initialization_tests {
             ),
         ]);
         config.request_options.http_transport = Some(transport.clone());
-        let mut models = crate::runtime::model_catalog::parse_provider_catalog(
-            "vanora",
-            json!({"models": [{
-                "id": "gpt-fixture", "api": "openai-responses", "contextWindow": 4000, "maxTokens": 64,
-                "reasoning": true, "thinkingLevelMap": {"persistent":"persistent"},
-            }]}),
-        )?;
-        let model = models.pop().expect("fixture model");
         let provider = || {
-            provider::ProviderClient::new_with_model_record(
-                config.provider.clone(),
-                config.api,
-                (&config.model, Some(model.clone())),
-                config.api_key.clone(),
-                config.base_url.clone(),
-                None,
-                None,
+            vanora_responses_provider(
+                &config,
+                json!({
+                    "id": config.model, "api": "openai-responses", "contextWindow": 4000, "maxTokens": 64,
+                    "supported_endpoint_types": ["openai-response", "openai-response-compact"],
+                    "reasoning": true, "thinkingLevelMap": {"persistent":"persistent"},
+                }),
             )
         };
         let mut session = AgentSession::create(config.clone(), store.clone())?;
@@ -2078,66 +2087,77 @@ mod session_initialization_tests {
         Ok(())
     }
 
-    // Only the effective credential can enable inline compaction. Configured
-    // gateways and the manual checkpoint case do not exercise key overrides.
+    // A GPT name previously enabled inline compaction on Vanora, and an API key
+    // plus a model version did the same on the public endpoint.
+    #[rstest::rstest]
+    #[case("vanora", "http://127.0.0.1:9/v1")]
+    #[case("openai", "https://api.openai.com/v1")]
     #[tokio::test]
-    async fn openai_inline_compaction_follows_the_request_key() -> Result<()> {
-        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
-
+    async fn unadvertised_compaction_stays_local(
+        #[case] provider: &str,
+        #[case] url: &str,
+    ) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut config = run_config(directory.path());
+        config.provider = provider.parse()?;
         config.model = "gpt-5.2".into();
-        config.base_url = Some("https://api.openai.com/v1".into());
+        config.base_url = Some(url.into());
         config.request_options.api_key = Some("sk-fixture".to_owned().into());
-        let event =
-            json!({"type":"response.completed","response":{"id":"resp_ok","status":"completed"}});
-        let transport = MockTransport::with_responses(vec![MockResponse::new(
-            200,
-            format!("data: {event}\n\n"),
-        )]);
+        let transport = MockTransport::with_responses(vec![
+            responses_reply(
+                "resp_summary",
+                vec![responses_text("The archive is signed.")],
+                None,
+            ),
+            responses_reply("resp_next", vec![responses_text("Done")], None),
+        ]);
         config.request_options.http_transport = Some(transport.clone());
-        let mut session = AgentSession::new(config)?;
+        let mut session = AgentSession::new(config.clone())?;
+        if provider == "vanora" {
+            session.provider = vanora_responses_provider(
+                &config,
+                json!({
+                    "id": config.model, "api": "openai-responses", "contextWindow": 128000,
+                    "supported_endpoint_types": ["openai-response"]
+                }),
+            )?;
+        }
         session.set_auto_compaction_enabled(true)?;
-        session.prompt("first".into(), &mut |_| Ok(())).await?;
-        assert_eq!(
-            transport.request_body(0)["context_management"][0]["type"],
-            "compaction"
-        );
+        session.set_compaction_trigger_percent(Some(1));
+        session.compaction_settings.keep_recent_tokens = 1;
+        session.messages = vec![model::Message::User("Earlier turn. ".repeat(1_200))];
+        session.prompt("Continue".into(), &mut |_| Ok(())).await?;
+        let summary = transport.request_body(0);
+        assert!(summary.get("context_management").is_none());
+        assert!(summary["input"].to_string().contains("<conversation>"));
+        let next = transport.request_body(1);
+        assert!(next.get("context_management").is_none());
+        assert!(next["input"].to_string().contains("The archive is signed."));
         Ok(())
     }
 
-    // A model with in-band tool declarations must see them again after the
-    // checkpoint. The inline compaction fixture above uses top-level tools.
+    // Existing OpenAI checkpoints must still restore in-band tools on replay.
     #[tokio::test]
-    async fn openai_manual_compaction_redeclares_tools_after_the_checkpoint() -> Result<()> {
-        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
-
+    async fn openai_redeclares_tools_after_a_saved_compaction_checkpoint() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let checkpoint = json!({"type": "compaction", "encrypted_content": "opaque"});
-        let completed = |id: &str, output: Vec<Value>| {
-            let event = json!({"type": "response.completed", "response": {
-                "status": "completed", "id": id, "output": output
-            }});
-            MockResponse::new(200, format!("data: {event}\n\n"))
-        };
-        let transport = MockTransport::with_responses(vec![
-            completed("resp_compact", vec![checkpoint.clone()]),
-            completed("resp_next", vec![]),
-        ]);
+        let transport =
+            MockTransport::with_responses(vec![responses_reply("resp_next", vec![], None)]);
         let mut config = run_config(directory.path());
         config.model = "gpt-6.2-sol".into();
         config.base_url = Some("https://api.openai.com/v1".into());
         config.api_key = "sk-fixture".into();
         config.request_options.http_transport = Some(transport.clone());
         let mut session = AgentSession::new(config)?;
-        session.messages = vec![model::Message::User("Covered by the checkpoint".to_owned())];
-        session.compact(None).await?;
-        let request = transport.request_body(0);
-        let input = request["input"].as_array().context("compaction input")?;
-        assert_eq!(input.last().unwrap()["type"], "compaction_trigger");
-
+        session.messages = vec![agent::compaction_entry_message(&json!({
+            "summary":"", "tokensBefore":30000,
+            "details": {"kind": model::SERVER_COMPACTION_STOP_REASON, "checkpoint": {
+                "version":1, "provider":"openai", "api":"openai-responses", "model":"gpt-6.2-sol",
+                "retainedMessages":0, "tokensBefore":30000, "compactionItem":checkpoint
+            }}
+        }))?];
         session.prompt("Continue".into(), &mut |_| Ok(())).await?;
-        let replay = transport.request_body(1);
+        let replay = transport.request_body(0);
         let input = replay["input"].as_array().context("replay input")?;
         let checkpoint_index = input
             .iter()
@@ -2155,19 +2175,21 @@ mod session_initialization_tests {
         Ok(())
     }
 
-    // An opaque checkpoint can hide more history than the next model can read in one request.
+    // A switch can require a portable summary even with auto-compaction off.
+    // Exercise both a readable native checkpoint and a producer that has gone away.
     #[tokio::test]
     async fn local_compaction_after_switching_from_a_server_checkpoint() {
         let mut errors = Vec::new();
-        for (case, automatic, recent_repeats, input_limit) in [
-            ("manual", false, 7_000, 448_000),
-            ("threshold", true, 7_000, 448_000),
+        for (case, automatic, recent_repeats, source_available, input_limit) in [
+            ("manual", None, 7_000, true, 448_000),
+            ("threshold", Some(true), 7_000, true, 448_000),
             // With little recent history, the normal cut would retain the entire transcript.
             // A stricter provider limit also requires retrying with smaller batches.
-            ("short tail", false, 0, 350_000),
+            ("short tail", Some(false), 0, false, 350_000),
         ] {
             if let Err(error) =
-                compact_after_model_switch(automatic, recent_repeats, input_limit).await
+                compact_after_model_switch(automatic, recent_repeats, source_available, input_limit)
+                    .await
             {
                 errors.push(format!("{case}: {error:#}"));
             }
@@ -2176,8 +2198,9 @@ mod session_initialization_tests {
     }
 
     async fn compact_after_model_switch(
-        automatic: bool,
+        automatic: Option<bool>,
         recent_repeats: usize,
+        source_available: bool,
         input_limit: usize,
     ) -> Result<()> {
         const EARLY_DETAIL: &str = "Use release_manifest.toml as the reference";
@@ -2186,14 +2209,16 @@ mod session_initialization_tests {
         const FOLLOW_UP: &str = "Continue the manifest comparison";
         const RAW_TEXT: &str = "Raw fixture output 🧪. ";
         const OPAQUE: &str = "opaque-switch-fixture";
+        const ARCHIVED: &str = "Previous window's completed investigation";
 
         let directory = tempfile::tempdir()?;
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
+        config.provider = "vanora".parse()?;
         config.model = "gpt-5.4".into();
         config.api_key = "sk-compaction-fixture".into();
         config.api_key_override = Some(config.api_key.clone());
-        config.base_url = Some("https://api.openai.com/v1".into());
+        config.base_url = Some("http://127.0.0.1:9/v1".into());
         let transport = MockTransport::with_handler(move |request| {
             let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
             let input = body["input"].to_string();
@@ -2204,6 +2229,22 @@ mod session_initialization_tests {
                         vec![json!({"type": "compaction", "encrypted_content": OPAQUE})],
                         None,
                     );
+                }
+                if input.contains(OPAQUE)
+                    && !input.contains(EARLY_DETAIL)
+                    && !input.contains(RECENT)
+                {
+                    assert!(!input.contains(FOLLOW_UP) && !input.contains(ARCHIVED));
+                    assert!(body.get("context_management").is_none());
+                    return if source_available {
+                        responses_reply(
+                            "resp_portable",
+                            vec![responses_text(&format!("{EARLY_DETAIL}. {LATE_DETAIL}."))],
+                            None,
+                        )
+                    } else {
+                        MockResponse::new(403, r#"{"error":{"message":"model unavailable"}}"#)
+                    };
                 }
                 return if input.contains(OPAQUE) {
                     responses_reply("resp_recent", vec![responses_text("Agreed.")], Some(27_000))
@@ -2216,6 +2257,13 @@ mod session_initialization_tests {
                 };
             }
 
+            assert!(body.get("context_management").is_none());
+            assert!(!input.contains("compaction_trigger"));
+            assert!(!input.contains(OPAQUE));
+            if source_available || !input.contains("<conversation>") {
+                assert!(!input.contains(ARCHIVED), "reopened an older window");
+                assert!(!input.contains(RAW_TEXT), "expanded the old checkpoint");
+            }
             if input.encode_utf16().count() > input_limit {
                 return MockResponse::new(
                     400,
@@ -2237,9 +2285,23 @@ mod session_initialization_tests {
             responses_reply("resp_follow_up", vec![responses_text("Continuing.")], None)
         });
         config.request_options.http_transport = Some(transport.clone());
-        let mut session = AgentSession::create(config, store)?;
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        session.provider = vanora_responses_provider(
+            &config,
+            json!({
+                "id": config.model, "api": "openai-responses", "contextWindow": 272000,
+                "supported_endpoint_types": ["openai-response-compact"]
+            }),
+        )?;
+        session
+            .runtime_provider_overrides
+            .entry("openai".into())
+            .or_default()
+            .api_key = Some(config.api_key.clone());
         session.set_auto_compaction_enabled(false)?;
         session.set_auto_retry_enabled(false)?;
+        session.prompt(ARCHIVED.into(), &mut |_| Ok(())).await?;
+        session.compact(None).await?;
         session
             .prompt(
                 format!("{EARLY_DETAIL}\n{}{LATE_DETAIL}", RAW_TEXT.repeat(24_000)),
@@ -2255,9 +2317,9 @@ mod session_initialization_tests {
             .await?;
         session.set_model("openai", "gpt-4o-mini").await?;
 
-        let local = if automatic {
+        let local = if let Some(enabled) = automatic {
             session.set_compaction_trigger_percent(Some(50));
-            session.set_auto_compaction_enabled(true)?;
+            session.set_auto_compaction_enabled(enabled)?;
             let mut compacted = None;
             session
                 .prompt(FOLLOW_UP.into(), &mut |event| {
@@ -2290,6 +2352,18 @@ mod session_initialization_tests {
             replay.contains(&summary) && replay.contains(RECENT) && replay.contains(FOLLOW_UP)
         );
         anyhow::ensure!(!replay.contains(OPAQUE) && !replay.contains(RAW_TEXT));
+        if automatic == Some(false) {
+            let id = session.session_id().context("saved session")?;
+            drop(session);
+            config.provider = "openai".parse()?;
+            config.model = "gpt-4o-mini".into();
+            let mut resumed = AgentSession::resume(config, store, id)?;
+            resumed
+                .prompt("Resume the comparison".into(), &mut |_| Ok(()))
+                .await?;
+            let request = transport.request_body(transport.request_count() - 1);
+            anyhow::ensure!(request["input"].to_string().contains(&summary));
+        }
         Ok(())
     }
 

@@ -81,6 +81,10 @@ fn codex_checkpoint_keeps_its_opaque_item_and_visible_tool_exchange() {
         &projected,
         &[&messages[1], &messages[2], &messages[4], &messages[5]],
     );
+
+    // A different model can use the retained exchange without the opaque item.
+    let switched = project_context_excluding(&messages, LOCAL_IDENTITY, &HashSet::from([3]));
+    assert_messages(&switched, &[&messages[1], &messages[2], &messages[5]]);
 }
 
 fn tool_exchange() -> [Message; 2] {

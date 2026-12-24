@@ -1704,6 +1704,7 @@ impl AgentSession {
             .queue
             .start(QueueRunState::Compaction, cancellation.clone())?;
         let compaction_active = Arc::clone(&self.compaction_active);
+        self.refresh_request_model()?;
         self.refresh_request_session_id();
 
         sink(AgentEvent::CompactionStart {
@@ -1753,6 +1754,7 @@ impl AgentSession {
             };
             let compacted = agent::compact_manually(
                 &self.provider,
+                &self.subagent_config,
                 &mut self.messages,
                 &tool_specs.specs,
                 &system_prompt,

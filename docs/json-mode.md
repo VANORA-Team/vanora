@@ -368,14 +368,21 @@ directory for configuration, credentials, and sessions.
   field across user and project layers). In a small context window the defaults
   for both are limited to a quarter of the window each. The same limit applies
   to your own values when they add up to the whole window or more.
-- **Native compaction** saves encrypted checkpoints for GPT models on Vanora
-  Responses and, with an `sk-` API key at `https://api.openai.com/v1`, for
-  GPT-5 models starting at GPT-5.2 and the GPT-6 family. Models that accept
-  mid-conversation system messages use a separate `compaction_trigger`
-  request. Other eligible models also support inline compaction through
-  `context_management`. Manual compaction and overflow recovery use a
-  separate request. Vanora uses a text summary for custom instructions or
-  when native compaction is unavailable or fails.
+- **Native compaction** saves encrypted checkpoints. Codex always supports it.
+  On Vanora API, the selected Responses model must list `openai-response-compact`
+  under `supported_endpoint_types` in `/v1/config`. When you switch models,
+  manual and automatic compaction follow the new model's capabilities.
+  Codex and eligible models that accept mid-conversation system messages use a
+  separate `compaction_trigger` request. Other eligible models also support
+  inline compaction through `context_management`. Manual compaction and
+  overflow recovery use a separate request. Vanora uses a text summary for
+  custom instructions or when native compaction is unavailable or fails.
+- **Switching models after native compaction.** If the new model cannot reuse
+  the latest encrypted checkpoint, Vanora asks the original model to turn its
+  checkpoint into a text summary. If that fails, the selected model summarizes
+  the saved history, which can take several requests. This runs before the next
+  prompt or manual compaction, even when automatic compaction is off. The
+  session saves the text summary for future turns and model switches.
 - **`sessionDir`:** directory storing session JSONL files (`~/` expanded;
   relative paths resolve from process cwd; default `~/.vanora/sessions/`).
   Project-level `sessionDir` applies after workspace trust. When RPC opens a
