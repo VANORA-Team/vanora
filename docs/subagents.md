@@ -117,11 +117,13 @@ exceptions and the evidence that the regression detects the original defect.
 
 ## Team sessions
 
-In the TUI, `/new` opens another independent session. `/team join` joins the
-workspace team, which linked Git worktrees share by default. Sessions in
-separate repositories or clones on the same host can join the same named
-team with `/team join <name>`. Each team has its own board. Switching teams
-doesn't move existing tasks. `/team leave` ends the current membership, and it
+In the TUI, `/new` opens another independent session. A session can also open
+one for itself with `team_session_create`, which starts a teammate in the
+session's team. `/team join` joins the workspace team, which linked Git
+worktrees share by default. Sessions in separate repositories or clones on the
+same host can join the same named team with `/team join <name>`. Each team has
+its own board. Switching teams doesn't move existing tasks. `/team leave` ends
+the current membership, and it
 is the only thing that does: a session stays a member of its team after its
 session is closed and after the Core restarts, and opening the session again
 returns it to its team. `/new` and forks keep the membership of the
@@ -130,7 +132,8 @@ its own when asked.
 
 `/resume` lists the sessions of a team with the team's name, including those
 that wait for their first message and closed sessions that saved a
-conversation. Search for the name to find them all.
+conversation. A teammate created with `team_session_create` is saved at once,
+so `/resume` lists it with its team. Search for the name to find them all.
 
 An agent can start a board even when no other members are listed. Creating,
 claiming or updating a task, or sending a team message, registers the current
@@ -149,6 +152,16 @@ nothing saved.
 
 - `team_session_list` lists teammates (without joining) along with their
   `workspace` path.
+- `team_session_create({name?, workspace?, task?})` opens a teammate and
+  returns its session ID. The teammate joins the team this session is in,
+  joining its workspace team first if this session is in none. It is an
+  ordinary session with its own tools, permissions and agents. `workspace` is
+  the directory it works in and defaults to this session's directory; `name`
+  is how it reads to its teammates; `task` is delivered as this session's
+  first message to it, and without one it waits for work. Only a session's
+  own agent can create teammates: child agents cannot. It needs a Core that
+  runs sessions and reports when there is none. Its permission class is the
+  same as starting a subagent (`agent`).
 - `team_task_create` creates an unowned pending task. `depends_on` lists
   prerequisite task IDs. Notes in `details` are stored on the board, not
   included in `team_task_list` or automatically sent to children.
