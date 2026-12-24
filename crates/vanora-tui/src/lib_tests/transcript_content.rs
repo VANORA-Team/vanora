@@ -429,6 +429,19 @@ fn tool_summary_paths_shorten_home_and_workspace_without_changing_input() {
         shorten_display_path(&workspace.to_string_lossy(), Some(&workspace), Some(&home)),
         "."
     );
+    assert_eq!(
+        shorten_display_path(r"\\?\D:\Code\vanora", None, None),
+        r"D:\Code\vanora"
+    );
+    let long_windows = format!(r"\\?\C:\{}", "segment\\".repeat(40));
+    assert_eq!(
+        shorten_display_path(&long_windows, None, None),
+        long_windows.strip_prefix(r"\\?\").unwrap()
+    );
+    assert_eq!(
+        shorten_display_path(r"\\?\UNC\server\share\file.rs", None, None),
+        r"\\server\share\file.rs"
+    );
 
     let read = tool_detail("read", json!({ "path": file_text, "limit": 10 }));
     assert_eq!(

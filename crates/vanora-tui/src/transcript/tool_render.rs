@@ -255,13 +255,14 @@ pub(crate) fn shorten_display_path(
         return path.to_owned();
     }
     // Windows spells a resolved path with or without the `\\?\` prefix. The
-    // two compare unequal, and the prefix means nothing to a reader.
-    let path_buf = dunce::simplified(Path::new(path));
+    // prefix means nothing to a reader and can remain even when `dunce` keeps
+    // it for compatibility, such as on long paths or UNC paths.
+    let path_buf = crate::widgets::status_line::strip_verbatim_prefix(Path::new(path));
     if !path_buf.is_absolute() {
-        return path.to_owned();
+        return path_buf.to_string_lossy().into_owned();
     }
-    let workspace_root = workspace_root.map(dunce::simplified);
-    if let Some(root) = workspace_root {
+    let workspace_root = workspace_root.map(crate::widgets::status_line::strip_verbatim_prefix);
+    if let Some(root) = workspace_root.as_deref() {
         if path_buf == root {
             return ".".to_owned();
         }
@@ -272,6 +273,8 @@ pub(crate) fn shorten_display_path(
         }
     }
     if let Some(home) = home {
+        let home = crate::widgets::status_line::strip_verbatim_prefix(home);
+        let home = home.as_path();
         if path_buf == home {
             return "~".to_owned();
         }
@@ -291,7 +294,8 @@ pub(crate) fn shorten_paths_in_text(
 ) -> String {
     let mut shortened = text.to_owned();
     if let Some(root) = workspace_root {
-        let root = dunce::simplified(root).to_string_lossy();
+        let root = crate::widgets::status_line::strip_verbatim_prefix(root);
+        let root = root.to_string_lossy();
         let root = root.trim_end_matches(['/', '\\']);
         if !root.is_empty() {
             shortened = shortened.replace(&format!("{root}/"), "");
@@ -299,6 +303,7 @@ pub(crate) fn shorten_paths_in_text(
         }
     }
     if let Some(home) = home {
+        let home = crate::widgets::status_line::strip_verbatim_prefix(home);
         let home_text = home.to_string_lossy();
         let home_text = home_text.trim_end_matches(['/', '\\']);
         if !home_text.is_empty() {
