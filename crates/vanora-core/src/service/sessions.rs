@@ -943,7 +943,12 @@ impl SessionSupervisor {
 /// selected branch from the same project store; newly created sessions inherit
 /// the server's startup provider and tool configuration.
 #[derive(Clone)]
-pub struct SessionManager {
+pub struct SessionManager(Arc<SessionManagerInner>);
+
+/// The Core behind a [`SessionManager`] handle: its sessions and the configuration they are
+/// opened with.
+#[derive(Clone)]
+pub struct SessionManagerInner {
     pub(crate) supervisor: SessionSupervisor,
     pub(crate) store: SessionStore,
     config: Arc<RunConfig>,
@@ -1056,6 +1061,22 @@ impl ToolCommandExecutor for HostTaskShellUnavailable {
     }
 }
 
+impl std::ops::Deref for SessionManager {
+    type Target = SessionManagerInner;
+
+    fn deref(&self) -> &SessionManagerInner {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SessionManager {
+    /// A handle another reference shares is copied first, as a clone of the manager once was,
+    /// so changing one handle's options leaves the others as they were.
+    fn deref_mut(&mut self) -> &mut SessionManagerInner {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 impl SessionManager {
     /// Create a manager over one persistent session store and runtime config.
     pub fn new(store: SessionStore, config: RunConfig) -> Self {
@@ -1117,7 +1138,7 @@ impl SessionManager {
         } else {
             VanoraSettings::load_user(&user_config_dir)
         });
-        Self {
+        Self(Arc::new(SessionManagerInner {
             supervisor: SessionSupervisor::with_rpc_request_store(
                 crate::runtime::storage::state::path(&database_directory),
                 crate::runtime::storage::state::path(&user_config_dir),
@@ -1137,7 +1158,7 @@ impl SessionManager {
             workspace_resource_options: WorkspaceResourceOptions::new(user_config_dir),
             launcher: None,
             workspace_gate: Arc::new(AsyncRwLock::new(())),
-        }
+        }))
     }
 
     /// Set the initial runtime options captured when this server creates a session.
