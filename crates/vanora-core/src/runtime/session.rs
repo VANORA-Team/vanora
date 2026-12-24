@@ -2261,8 +2261,9 @@ impl AgentSession {
         self.command_executor.settle_sessions().await
     }
 
-    /// Give a local session's model read-only access to saved history in its
-    /// working directory. Hosted or shared runtimes should leave this disabled.
+    /// Give a local session's model read-only access to the current
+    /// conversation and saved history across working directories. Hosted or
+    /// shared runtimes should leave this disabled.
     /// Search results become part of the current conversation.
     pub fn enable_session_search(&mut self) {
         self.session_search_enabled = true;

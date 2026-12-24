@@ -632,7 +632,7 @@ where
                     "tool error: session_search is unavailable in this session".to_owned(),
                 );
             };
-            session_search::execute(&call.input, store, root, current_session).await
+            session_search::execute(&call.input, store, current_session).await
         }
         html_preview::TOOL_NAME => {
             return match html_preview::publish(&call.input, publish_preview) {

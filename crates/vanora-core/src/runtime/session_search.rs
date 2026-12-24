@@ -79,7 +79,25 @@ pub fn search_session_history_filtered(
 ) -> Result<Vec<SessionSearchHit>> {
     search_session_history_with_filter(
         store,
-        working_directory,
+        Some(working_directory),
+        query,
+        limit,
+        include_session,
+        &mut SessionSearchCache::default(),
+    )
+}
+
+/// Search saved history in every recorded working directory, keeping only the
+/// sessions selected by `include_session`.
+pub fn search_session_history_unscoped(
+    store: &SessionStore,
+    query: &str,
+    limit: usize,
+    include_session: impl Fn(SessionId) -> bool,
+) -> Result<Vec<SessionSearchHit>> {
+    search_session_history_with_filter(
+        store,
+        None,
         query,
         limit,
         include_session,
@@ -98,7 +116,7 @@ pub fn search_session_history_cached(
 ) -> Result<Vec<SessionSearchHit>> {
     search_session_history_with_filter(
         store,
-        working_directory,
+        Some(working_directory),
         query,
         limit,
         |id| Some(id) != exclude_session,
@@ -108,7 +126,7 @@ pub fn search_session_history_cached(
 
 fn search_session_history_with_filter(
     store: &SessionStore,
-    working_directory: &Path,
+    working_directory: Option<&Path>,
     query: &str,
     limit: usize,
     include_session: impl Fn(SessionId) -> bool,
@@ -119,10 +137,17 @@ fn search_session_history_with_filter(
         .case_insensitive(true)
         .build()?;
     let raw = RawFilter::new(query)?;
-    let working_directory = resolve_working_directory(working_directory)?;
-    if cache.working_directory.as_deref() != Some(working_directory.as_path()) {
+    let working_directory = working_directory
+        .map(resolve_working_directory)
+        .transpose()?;
+    let cache_scope = working_directory
+        .as_deref()
+        .map_or(SearchCacheScope::Unfiltered, |directory| {
+            SearchCacheScope::Workspace(directory.to_path_buf())
+        });
+    if cache.scope.as_ref() != Some(&cache_scope) {
         cache.sessions.clear();
-        cache.working_directory = Some(working_directory.clone());
+        cache.scope = Some(cache_scope);
     }
     // Visit likely recent sessions first. A file's mtime can precede its entries after
     // import or a clock change, so only entry timestamps may rule a session out.
@@ -146,9 +171,14 @@ fn search_session_history_with_filter(
                 Arc::clone(session)
             }
             _ => {
-                let Some(session) =
-                    read_session(store, session_id, stamp, &working_directory, &raw, cache)
-                else {
+                let Some(session) = read_session(
+                    store,
+                    session_id,
+                    stamp,
+                    working_directory.as_deref(),
+                    &raw,
+                    cache,
+                ) else {
                     continue;
                 };
                 session
@@ -162,6 +192,12 @@ fn search_session_history_with_filter(
     Ok(hits)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SearchCacheScope {
+    Workspace(PathBuf),
+    Unfiltered,
+}
+
 /// The visible text of saved sessions, kept between searches.
 ///
 /// Each session is keyed by its file's identity, length and modification time, so a session that changed
@@ -170,7 +206,7 @@ fn search_session_history_with_filter(
 /// hold the phrase is not kept: telling that took no parse.
 #[derive(Default)]
 pub struct SessionSearchCache {
-    working_directory: Option<PathBuf>,
+    scope: Option<SearchCacheScope>,
     sessions: HashMap<SessionId, CachedSession>,
 }
 
@@ -305,13 +341,14 @@ fn read_session(
     store: &SessionStore,
     session_id: SessionId,
     stamp: FileStamp,
-    working_directory: &Path,
+    working_directory: Option<&Path>,
     raw: &RawFilter,
     cache: &mut SessionSearchCache,
 ) -> Option<Arc<IndexedSession>> {
-    if store
-        .scan_session_metadata(session_id)
-        .is_some_and(|metadata| !matches_working_directory(metadata.cwd(), working_directory))
+    if let Some(working_directory) = working_directory
+        && store
+            .scan_session_metadata(session_id)
+            .is_some_and(|metadata| !matches_working_directory(metadata.cwd(), working_directory))
     {
         cache
             .sessions
@@ -325,7 +362,9 @@ fn read_session(
     drop(bytes);
     let snapshot = store.load_for_scan(session_id).ok()?;
     // The file can be replaced between scanning its header and taking the snapshot.
-    if !matches_working_directory(snapshot.cwd(), working_directory) {
+    if let Some(working_directory) = working_directory
+        && !matches_working_directory(snapshot.cwd(), working_directory)
+    {
         cache
             .sessions
             .insert(session_id, CachedSession::Elsewhere(stamp));

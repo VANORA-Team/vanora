@@ -116,12 +116,13 @@ offline without provider credentials.
   Windows; `tui.altScreen.search`). `Enter`/`Shift+Enter` or `↓`/`↑` step
   through matches; `Esc` closes.
 - **`session_search` tool**: read-only tool available to local CLI/TUI agents
-  with persistence enabled (`query`, optional `limit` `1–10`, default `5`),
-  scoped to other saved sessions for the current working directory. The TUI
-  card shows the query and previews up to three matches, or reports that none
-  matched. Expand the card to see all returned snippets and their session and
-  entry IDs. Remote TUIs offer interactive history search to owners and paired
-  devices only.
+  with persistence enabled (`query`, required `scope`, optional `limit` `1–10`,
+  default `5`). `scope: "current_session"` searches only the current
+  conversation; `scope: "global"` searches other saved conversations across
+  all working directories. The TUI card shows the query and previews up to
+  three matches, or reports that none matched. Expand the card to see all
+  returned snippets and their session and entry IDs. Remote TUIs offer
+  interactive history search to owners and paired devices only.
 
 ## Checkpoints
 
