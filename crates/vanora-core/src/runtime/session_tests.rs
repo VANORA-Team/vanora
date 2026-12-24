@@ -5586,12 +5586,50 @@ mod session_initialization_tests {
             crate::runtime::team::create_task(&root, &session_id, "standby task", "", &[]).unwrap();
         crate::runtime::team::claim_task(&root, &task.id, &session_id).unwrap();
 
-        // Switching via `/new` leaves the team and releases the member's in_progress task.
+        // Switching via `/new` releases the member's in_progress task; the conversation it was
+        // stays in the team it belonged to.
         session.new_session(None).unwrap();
         assert!(!session.has_nonpersistent_runtime_state());
         let tasks = crate::runtime::team::list_tasks(&root).unwrap();
         assert_eq!(tasks[0].status, "pending");
         assert_eq!(tasks[0].owner, None);
+        assert!(
+            crate::runtime::team::list(&root)
+                .unwrap()
+                .iter()
+                .any(|member| member.id == session_id),
+            "the conversation that joined the team keeps its membership"
+        );
+    }
+
+    #[test]
+    fn reopening_a_session_returns_it_to_the_team_it_belonged_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let id = SessionId::new();
+        let session = AgentSession::create_with_id(config.clone(), store.clone(), id).unwrap();
+        session.persist_pending_for_test().unwrap();
+        session.join_team(Some("standby-crew")).unwrap();
+        assert_eq!(
+            session.team_snapshot().team.as_deref(),
+            Some("standby-crew")
+        );
+        drop(session);
+
+        // The session is closed; its place in the team is kept.
+        let reopened = AgentSession::resume(config.clone(), store.clone(), id).unwrap();
+        assert_eq!(
+            reopened.team_snapshot().team.as_deref(),
+            Some("standby-crew")
+        );
+        assert!(reopened.has_nonpersistent_runtime_state());
+
+        // Leaving on purpose ends it: a later reopen reads as in no team.
+        reopened.leave_team().unwrap();
+        drop(reopened);
+        let alone = AgentSession::resume(config, store, id).unwrap();
+        assert_eq!(alone.team_snapshot().team, None);
     }
 
     #[test]

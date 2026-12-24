@@ -342,7 +342,7 @@ pub use subagents::{
     SubagentModelSource, SubagentModels, SubagentRoleModel, available_subagents_prompt,
     discover_agents, strip_subagent_catalog, validate_definition_isolation,
 };
-pub(crate) use team::JoinedTeam;
+pub(crate) use team::{JoinedTeam, forget, memberships, workspace_team_key};
 pub use team::{
     TeamMembership, TeamSession, TeamSessionHistory, TeamSessionStatus, TeamSnapshot, TeamTask,
 };

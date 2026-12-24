@@ -1038,10 +1038,7 @@ where
                         "\n- {}  {}  {}",
                         session.id,
                         session.label(),
-                        match session.status {
-                            crate::runtime::team::TeamSessionStatus::Working => "working",
-                            crate::runtime::team::TeamSessionStatus::Idle => "idle",
-                        }
+                        session.state()
                     ));
                     if let Some(workspace) = session.workspace.as_deref() {
                         output.push_str(&format!("  workspace={workspace}"));

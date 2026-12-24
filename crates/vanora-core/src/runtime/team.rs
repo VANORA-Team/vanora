@@ -9,9 +9,12 @@
 //! member registrations by team. A team is the workspace's unless the reader names one, so sessions in
 //! unrelated projects never see each other, and a session that joined no team sees no team.
 //!
-//! A member's registration lives as long as the member: a heartbeat keeps it fresh, says whether
-//! the session is working, and removes it when the session leaves or closes. A process that dies
-//! without leaving drops out once its registration goes stale.
+//! A member's registration is the live part: a heartbeat keeps it fresh, says whether the
+//! session is working, and removes it when the session closes. The membership is the lasting
+//! part: a session keeps its place in the team until it leaves on purpose, so it is listed as
+//! a member while its session is closed, keeps the mail it was sent, and is a member again
+//! when it is opened. A process that dies without leaving goes offline and comes back the
+//! same way.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -62,6 +65,10 @@ pub struct TeamSession {
     pub workspace: Option<String>,
     #[serde(default)]
     pub status: TeamSessionStatus,
+    /// Whether the member's session is open on this host. A member whose session is closed
+    /// keeps its place on the team and reads as offline.
+    #[serde(default = "online_by_default")]
+    pub online: bool,
     pub updated_at: u64,
 }
 
@@ -74,6 +81,23 @@ impl TeamSession {
             .map(str::to_owned)
             .unwrap_or_else(|| self.id.chars().take(8).collect())
     }
+
+    /// What the member is doing: `offline` while its session is closed, else `working` or
+    /// `idle`.
+    pub fn state(&self) -> &'static str {
+        if !self.online {
+            return "offline";
+        }
+        match self.status {
+            TeamSessionStatus::Working => "working",
+            TeamSessionStatus::Idle => "idle",
+        }
+    }
+}
+
+/// Registrations written before a session could be offline carry no such field.
+fn online_by_default() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -448,6 +472,20 @@ impl TeamMembership {
                 (name, root)
             }
         };
+        self.join_at(id, team, root, None)
+    }
+
+    /// Join the team named `team` at `root` as the session `id`, leaving any team it was in.
+    /// The team becomes the session's lasting one: only leaving takes it away. `restored` is the
+    /// registration the session had when it closed, whose title it keeps.
+    fn join_at(
+        &self,
+        id: &str,
+        team: String,
+        root: PathBuf,
+        restored: Option<&StoredTeamSession>,
+    ) -> Result<(String, PathBuf)> {
+        validate_id(id)?;
         let previous = {
             let mut member = self.member();
             if let Some(joined) = member
@@ -460,7 +498,10 @@ impl TeamMembership {
                 }
                 return Ok((team, root));
             }
-            let title = member.as_ref().and_then(|member| member.title.clone());
+            let title = member
+                .as_ref()
+                .and_then(|member| member.title.clone())
+                .or_else(|| restored.and_then(|stored| stored.session.title.clone()));
             let previous = member.replace(Member {
                 team: team.clone(),
                 root: root.clone(),
@@ -479,6 +520,10 @@ impl TeamMembership {
                 *member = previous;
                 return Err(error);
             }
+            if let Err(error) = self.remember(member.as_ref().expect("joined just now")) {
+                *member = previous;
+                return Err(error);
+            }
             if let Some(joined) = member.as_mut() {
                 joined.heartbeat = self.heartbeat();
             }
@@ -488,7 +533,8 @@ impl TeamMembership {
         Ok((team, root))
     }
 
-    /// The team the session `id` is in, joining the workspace's team first when it is in none.
+    /// The team the session `id` is in, joining the team it belongs to or the workspace's team
+    /// first when it is in none.
     pub(crate) fn ensure_joined(&self, id: &str) -> Result<PathBuf> {
         match self.current(id) {
             Some((_, root)) => {
@@ -497,17 +543,80 @@ impl TeamMembership {
                 }
                 Ok(root)
             }
-            None => self.join(id, None).map(|(_, root)| root),
+            None => match self.restore(id)? {
+                Some((_, root)) => Ok(root),
+                // A session that is open somewhere else is on its team there. Joining the
+                // workspace team in its name here would give it two members and two mailboxes.
+                None if self.held_elsewhere(id)? => {
+                    bail!("this session is on its team in another process that has it open")
+                }
+                None => self.join(id, None).map(|(_, root)| root),
+            },
         }
     }
 
-    /// Leave the team, removing the registration and releasing any in-progress tasks. Returns
-    /// the team left.
+    /// Return the session `id` to the team it belongs to, if it is in none. A session's
+    /// membership outlasts the worker that had it open, so opening it makes it a member again.
+    /// Returns the team it joined, or `None` while it belongs to none, and while another process
+    /// has it on the team.
+    pub(crate) fn restore(&self, id: &str) -> Result<Option<(String, PathBuf)>> {
+        validate_id(id)?;
+        if self.current(id).is_some() {
+            return Ok(None);
+        }
+        let Some(base) = self.0.base.as_deref() else {
+            return Ok(None);
+        };
+        let Some(connection) = state::open_existing(&base_state_path(base))? else {
+            return Ok(None);
+        };
+        let Some(membership) = membership_of(&connection, id)? else {
+            return Ok(None);
+        };
+        drop(connection);
+        if held_elsewhere(&membership) {
+            return Ok(None);
+        }
+        let root = team_root(base, &membership.key);
+        self.join_at(id, membership.name, root, Some(&membership.session))
+            .map(Some)
+    }
+
+    /// Whether another process has the session `id` on its team right now.
+    fn held_elsewhere(&self, id: &str) -> Result<bool> {
+        let Some(base) = self.0.base.as_deref() else {
+            return Ok(false);
+        };
+        let Some(connection) = state::open_existing(&base_state_path(base))? else {
+            return Ok(false);
+        };
+        Ok(membership_of(&connection, id)?
+            .as_ref()
+            .is_some_and(held_elsewhere))
+    }
+
+    /// Leave the team, removing the registration and releasing any in-progress tasks, and end
+    /// the membership. Returns the team left.
     pub(crate) fn leave(&self) -> Option<String> {
+        let (team, id) = self.detach()?;
+        if let Some(base) = self.0.base.as_deref()
+            && let Err(error) = remove_membership(base, &id)
+        {
+            log::warn!("vanora: could not end the team membership of {id}: {error:#}");
+        }
+        Some(team)
+    }
+
+    /// Take the session out of the team's live roster, as closing it does, without ending its
+    /// membership: it is a member again when it is opened. Returns the team and the session's id,
+    /// or `None` while it is in no team.
+    pub(crate) fn detach(&self) -> Option<(String, String)> {
         let removed = self.member().take();
-        let team = removed.as_ref().map(|member| member.team.clone());
+        let left = removed
+            .as_ref()
+            .map(|member| (member.team.clone(), member.id.clone()));
         drop(removed);
-        team
+        left
     }
 
     /// The directory a session in no team reads the workspace's team from, without joining it.
@@ -546,6 +655,20 @@ impl TeamMembership {
             Some(std::process::id()),
             self.is_desktop_restricted(),
         );
+        let _ = self.remember(member);
+    }
+
+    /// Keep the session's lasting place in the team in step with its live registration.
+    fn remember(&self, member: &Member) -> Result<()> {
+        write_membership(
+            &member.root,
+            &member.team,
+            &StoredTeamSession {
+                session: self.record(member),
+                pid: Some(std::process::id()),
+                restricted_desktop: self.is_desktop_restricted(),
+            },
+        )
     }
 
     /// What the member's registration says now.
@@ -560,6 +683,7 @@ impl TeamMembership {
             title: member.title.clone(),
             workspace: Some(self.0.workspace.display().to_string()),
             status: member.status,
+            online: true,
             updated_at: now(),
         }
     }
@@ -623,13 +747,14 @@ impl TeamMembership {
             return;
         };
         // Re-check membership and queue idle state after acquiring the inbox lock so a run that
-        // started concurrently consumes the mailbox at its turn boundary instead.
-        let still_idle = {
-            let member = self.member();
-            member.as_ref().is_some_and(|member| {
-                member.id == id && member.root == root && member.status == TeamSessionStatus::Idle
-            })
-        };
+        // started concurrently consumes the mailbox at its turn boundary instead. The membership
+        // is held from here until the mailbox is taken: closing the session takes the same lock,
+        // so mail is delivered to this conversation or left for the one it is addressed to, and
+        // never handed to the conversation that replaced it.
+        let member = self.member();
+        let still_idle = member.as_ref().is_some_and(|member| {
+            member.id == id && member.root == root && member.status == TeamSessionStatus::Idle
+        });
         if !still_idle || queue.status().running {
             return;
         }
@@ -735,6 +860,206 @@ fn team_storage(root: &Path) -> (PathBuf, &str) {
     (state::path(root), "")
 }
 
+/// The state database every team under `base` is stored in.
+fn base_state_path(base: &Path) -> PathBuf {
+    let directory = if base.ends_with("team") {
+        base.parent().unwrap_or(base)
+    } else {
+        base
+    };
+    state::path(directory)
+}
+
+/// The directory of the team with `key`, under the teams of `base`.
+fn team_root(base: &Path, key: &str) -> PathBuf {
+    base.join("teams").join(key)
+}
+
+/// A session's lasting place in a team: which team it belongs to, and its registration as it
+/// last was. It outlives the worker that had the session open.
+#[derive(Clone, Debug)]
+struct StoredMembership {
+    /// The team's directory name, which tells teams with the same name apart.
+    key: String,
+    /// The team's name as it reads to a person.
+    name: String,
+    session: StoredTeamSession,
+}
+
+/// The memberships of one team, or of every team without `team`, with their session ids.
+fn read_memberships(
+    connection: &Connection,
+    team: Option<&str>,
+) -> Result<Vec<(String, StoredMembership)>> {
+    let mut query = connection.prepare(
+        "SELECT id, team, name, record FROM team_memberships
+         WHERE (?1 IS NULL OR team = ?1) ORDER BY id",
+    )?;
+    let rows = query
+        .query_map(params![team], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut memberships = Vec::new();
+    for (id, key, name, record) in rows {
+        // A row that does not name a team directory, or a session, cannot be located.
+        if !is_team_key(&key) || validate_id(&id).is_err() {
+            eprintln!("vanora: ignoring unreadable team membership {id:?} in team {key:?}");
+            continue;
+        }
+        memberships.push((
+            id,
+            StoredMembership {
+                key,
+                name,
+                session: serde_json::from_str(&record)?,
+            },
+        ));
+    }
+    Ok(memberships)
+}
+
+/// Whether `key` is a team directory name, as [`team_dir`] makes it.
+fn is_team_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        })
+}
+
+/// Whether another process has the session on its team right now: it registered the member
+/// recently, and that process is still running.
+fn held_elsewhere(membership: &StoredMembership) -> bool {
+    let stored = &membership.session;
+    stored.pid.is_some_and(|pid| {
+        pid != std::process::id() && crate::runtime::daemon::endpoint_is_live(pid)
+    }) && now().saturating_sub(stored.session.updated_at) < SESSION_TTL_SECS
+}
+
+fn membership_of(connection: &Connection, id: &str) -> Result<Option<StoredMembership>> {
+    let row: Option<(String, String, String)> = connection
+        .query_row(
+            "SELECT team, name, record FROM team_memberships WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(key, name, record)| {
+        Ok(StoredMembership {
+            key,
+            name,
+            session: serde_json::from_str(&record)?,
+        })
+    })
+    .transpose()
+}
+
+/// Record the session's lasting place in the team at `root`, named `name`.
+fn write_membership(root: &Path, name: &str, record: &StoredTeamSession) -> Result<()> {
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO team_rosters (team) VALUES (?1)",
+        [team],
+    )?;
+    transaction.execute(
+        "INSERT INTO team_memberships (id, team, name, record) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET team = excluded.team, name = excluded.name, record = excluded.record",
+        params![record.session.id, team, name, serde_json::to_string(record)?],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn remove_membership(base: &Path, id: &str) -> Result<()> {
+    let mut connection = state::open(&base_state_path(base))?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute("DELETE FROM team_memberships WHERE id = ?1", [id])?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Whether `id` is on the team's live roster: its session is open on this host. A member whose
+/// session is closed keeps its place on the team, but not work that its tasks would hold until
+/// it is back.
+fn is_live_member(connection: &Connection, team: &str, id: &str) -> Result<bool> {
+    Ok(list_members(connection, team)?
+        .iter()
+        .any(|stored| stored.session.id == id))
+}
+
+/// The team's directory name for the workspace, which every member of its default team shares.
+pub(crate) fn workspace_team_key(agent_user_dir: &Path, workspace: &Path) -> Option<String> {
+    let base = base_dir(agent_user_dir)?;
+    let root = team_dir(&base, &workspace_team_name(workspace), Some(workspace));
+    root.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_owned)
+}
+
+/// A session's lasting place in a team, for a list of sessions that may have no worker here.
+#[derive(Clone, Debug)]
+pub(crate) struct TeamPlace {
+    pub session_id: String,
+    /// The team's name as it reads to a person.
+    pub team: String,
+    /// The team's directory name, which tells teams with the same name apart.
+    pub key: String,
+    /// The directory the session works in.
+    pub workspace: Option<String>,
+}
+
+/// Take a deleted session out of the team it belonged to: its membership, its live registration
+/// in every team, and the mail kept for it. A session that can never be opened again leaves, as
+/// it would on purpose.
+pub(crate) fn forget(agent_user_dir: &Path, id: &str) -> Result<()> {
+    validate_id(id)?;
+    let Some(base) = base_dir(agent_user_dir) else {
+        return Ok(());
+    };
+    let mut connection = state::open(&base_state_path(&base))?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let memberships = read_memberships(&transaction, None)?
+        .into_iter()
+        .filter(|(member, _)| member == id)
+        .map(|(_, membership)| membership)
+        .collect::<Vec<_>>();
+    transaction.execute("DELETE FROM team_memberships WHERE id = ?1", [id])?;
+    transaction.execute("DELETE FROM team_members WHERE id = ?1", [id])?;
+    transaction.commit()?;
+    for membership in memberships {
+        let inbox = inboxes_dir(&team_root(&base, &membership.key));
+        let _ = fs::remove_file(inbox.join(format!("{id}.jsonl")));
+        let _ = fs::remove_file(inbox.join(format!("{id}.lock")));
+    }
+    Ok(())
+}
+
+/// The team every session of this user belongs to, whether or not it is open.
+pub(crate) fn memberships(agent_user_dir: &Path) -> Result<Vec<TeamPlace>> {
+    let Some(base) = base_dir(agent_user_dir) else {
+        return Ok(Vec::new());
+    };
+    let Some(connection) = state::open_existing(&base_state_path(&base))? else {
+        return Ok(Vec::new());
+    };
+    Ok(read_memberships(&connection, None)?
+        .into_iter()
+        .map(|(session_id, membership)| TeamPlace {
+            session_id,
+            team: membership.name,
+            key: membership.key,
+            workspace: membership.session.session.workspace,
+        })
+        .collect())
+}
+
 fn inboxes_dir(root: &Path) -> PathBuf {
     root.join("inboxes")
 }
@@ -801,6 +1126,7 @@ pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Resul
             title: None,
             workspace: None,
             status: TeamSessionStatus::Idle,
+            online: true,
             updated_at: now(),
         },
         Some(std::process::id()),
@@ -825,7 +1151,20 @@ fn list_stored(root: &Path) -> Result<Vec<StoredTeamSession>> {
     let Some(connection) = state::open_existing(&path)? else {
         return Ok(Vec::new());
     };
-    list_members(&connection, team)
+    let mut members = list_members(&connection, team)?;
+    // A member whose session is closed keeps its place on the team until it leaves.
+    for (id, membership) in read_memberships(&connection, Some(team))? {
+        if members.iter().any(|stored| stored.session.id == id) {
+            continue;
+        }
+        let mut stored = membership.session;
+        stored.pid = None;
+        stored.session.online = false;
+        stored.session.status = TeamSessionStatus::Idle;
+        members.push(stored);
+    }
+    members.sort_by(|left, right| left.session.id.cmp(&right.session.id));
+    Ok(members)
 }
 
 fn list_members(connection: &Connection, team: &str) -> Result<Vec<StoredTeamSession>> {
@@ -1096,9 +1435,78 @@ mod tests {
         assert_eq!(mate.leave().as_deref(), Some("project"));
         assert!(snapshot(&lead, "lead")?.sessions.is_empty());
         assert!(list(&root)?.iter().all(|session| session.id != "mate"));
-        // Dropping the last handle on a membership leaves too.
+        // Closing the last session keeps it on the team, away until it is opened again.
         drop(lead);
-        assert!(list(&root)?.is_empty());
+        let left = list(&root)?;
+        assert_eq!(
+            left.iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            ["lead"]
+        );
+        assert!(!left[0].online);
+        assert_eq!(left[0].state(), "offline");
+        Ok(())
+    }
+
+    #[test]
+    fn a_deleted_session_leaves_its_team() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let agent_user_dir = data.path().join("agents");
+        let base = base_dir(&agent_user_dir).expect("the team directory");
+        let workspace = data.path().join("project");
+        let lead = TeamMembership::for_test(&base, &workspace);
+        let (_, root) = lead.join("lead", None)?;
+        let mate = TeamMembership::for_test(&base, &workspace);
+        mate.join("mate", None)?;
+        drop(mate);
+        assert!(list(&root)?.iter().any(|session| session.id == "mate"));
+
+        forget(&agent_user_dir, "mate")?;
+        assert!(list(&root)?.iter().all(|session| session.id != "mate"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_member_stays_in_its_team_until_it_leaves_on_purpose() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let base = data.path().join("team");
+        let workspace = data.path().join("project");
+        let lead = TeamMembership::for_test(&base, &workspace);
+        let (_, root) = lead.join("lead", None)?;
+        let mate = TeamMembership::for_test(&base, &workspace);
+        mate.join("mate", None)?;
+        let task = create_task(&root, "lead", "Review the parser", "", &[])?;
+        claim_task(&root, &task.id, "mate")?;
+
+        // The member's session closed. It is still a member, without the work it held.
+        drop(mate);
+        let members = list(&root)?;
+        assert_eq!(
+            members
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            ["lead", "mate"],
+            "closing a session does not end its membership"
+        );
+        assert!(members[0].online);
+        assert!(!members[1].online, "the closed session is away");
+        assert_eq!(members[1].state(), "offline");
+        let tasks = list_tasks(&root)?;
+        assert_eq!(tasks[0].status, "pending");
+        assert_eq!(tasks[0].owner, None);
+
+        // Mail its teammates sent while it was away waits for it.
+        send(&root, "lead", "mate", "Please check parser.rs", "follow_up")?;
+        assert_eq!(drain(&root, "mate")?.len(), 1);
+
+        // Leaving on purpose ends the membership.
+        let returning = TeamMembership::for_test(&base, &workspace);
+        returning.join("mate", None)?;
+        assert_eq!(returning.leave().as_deref(), Some("project"));
+        drop(returning);
+        assert!(list(&root)?.iter().all(|session| session.id != "mate"));
         Ok(())
     }
 
@@ -1248,6 +1656,7 @@ mod tests {
                 title: None,
                 workspace: Some(workspace.to_string_lossy().into_owned()),
                 status: TeamSessionStatus::Idle,
+                online: true,
                 updated_at: now(),
             },
             Some(std::process::id().wrapping_add(1)),
@@ -1511,21 +1920,23 @@ mod tests {
                     title: None,
                     workspace: None,
                     status: TeamSessionStatus::Working,
+                    online: true,
                     updated_at: now(),
                 },
                 Some(dead_pid),
                 false,
             )?;
-            // Mark the task in_progress owned by the dead PID member directly.
-            update_task(
-                &root,
-                &active.id,
-                Some("in_progress"),
-                Some("crashed"),
-                None,
-                None,
-                None,
-            )?;
+            // Leave the task in_progress under the dead member, as a process that dies while it
+            // holds a task does. The board is written directly: assigning work to a member that
+            // is not online is refused.
+            let (path, team) = team_storage(&root);
+            let connection = state::open(&path)?;
+            let mut store = read_tasks(&connection, team)?;
+            if let Some(task) = store.tasks.iter_mut().find(|task| task.id == active.id) {
+                task.status = "in_progress".to_owned();
+                task.owner = Some("crashed".to_owned());
+            }
+            write_tasks(&connection, team, &store)?;
             let claimed = claim_task(&root, &active.id, "lead")?;
             assert_eq!(claimed.status, "in_progress");
             assert_eq!(claimed.owner.as_deref(), Some("lead"));
@@ -1632,7 +2043,7 @@ pub(crate) fn session_history(
     known: Option<u64>,
 ) -> Result<TeamSessionHistory> {
     validate_id(id)?;
-    // Only a registered member is read; the store also holds every other saved session.
+    // Only a member is read; the store also holds every other saved session.
     let member = list(root)?
         .into_iter()
         .find(|session| session.id == id)
@@ -1897,9 +2308,9 @@ pub(crate) fn update_task(
         }
     }
     if let Some(owner) = owner {
-        if member_registration(&transaction, team, owner)?.is_none() {
+        if !is_live_member(&transaction, team, owner)? {
             bail!(
-                "team session {owner:?} is not registered. team_session_list shows other members' IDs. team_task_claim takes an available task for this session"
+                "team session {owner:?} is not online. team_session_list shows other members' IDs. team_task_claim takes an available task for this session"
             );
         }
         task.owner = Some(owner.to_owned());

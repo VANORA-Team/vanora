@@ -42,6 +42,30 @@ BEGIN
     DELETE FROM relay_paired_devices WHERE device_id=OLD.id;
 END;";
 
+pub(super) const TEAM_MEMBERSHIPS: &str = "
+CREATE TABLE IF NOT EXISTS team_memberships (
+    id TEXT PRIMARY KEY NOT NULL,
+    team TEXT NOT NULL,
+    name TEXT NOT NULL,
+    record TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS team_memberships_by_team ON team_memberships(team);
+";
+
+/// Give the team members that are online at the upgrade their lasting place, so closing their
+/// sessions does not take them off their teams. The team directory name stands in for its name
+/// until the member's next registration writes the real one; the window is the lifetime of a
+/// registration without a refresh.
+pub(super) const TEAM_MEMBERSHIP_BACKFILL: &str = "
+INSERT OR IGNORE INTO team_memberships (id, team, name, record)
+SELECT id, team,
+       CASE WHEN team GLOB '*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+            THEN substr(team, 1, length(team) - 9) ELSE team END,
+       registration
+FROM team_members
+WHERE updated_at >= CAST(strftime('%s','now') AS INTEGER) - 120;
+";
+
 pub(super) const HOST_TASKS: &str = "
 CREATE TABLE IF NOT EXISTS host_tasks (
     id TEXT PRIMARY KEY,
@@ -107,6 +131,7 @@ pub(super) fn initialize(connection: &rusqlite::Connection) -> rusqlite::Result<
     for table in [
         GRANTS,
         PAIRING,
+        TEAM_MEMBERSHIPS,
         HOST_TASKS,
         RPC_REQUESTS,
         SESSION_RUNS,

@@ -587,8 +587,10 @@ pub(crate) async fn run_worker(
                     // to restore, and once its last client left (a terminal
                     // opened and closed without a prompt) nobody can come back
                     // to it: release it instead of keeping it until the Core
-                    // stops.
-                    let unsaved = idle && !saved;
+                    // stops. The state a returning session needs stays: a
+                    // session in a team waits for its teammates' work, and its
+                    // membership is kept by that team.
+                    let unsaved = idle && !saved && !agent.has_nonpersistent_runtime_state();
                     if let Some(_attach) = retirement.begin(&mut commands, can_restore || unsaved) {
                         // The command loop is between requests. Dispose of the
                         // old agent before allowing another attachment to open it.

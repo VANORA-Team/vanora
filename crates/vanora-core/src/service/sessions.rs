@@ -2215,6 +2215,18 @@ impl SessionManager {
     ) -> Result<Vec<SessionListItem>> {
         let archived = self.session_archives()?.archived_sessions()?;
         let mut members = self.supervisor.team_members();
+        // A session's team outlasts the worker that had it open, so the teams of the sessions
+        // this process does not have open come from the shared registry.
+        let mut places = match crate::runtime::memberships(&self.config.agent_user_dir) {
+            Ok(places) => places
+                .into_iter()
+                .map(|place| (place.session_id.clone(), place))
+                .collect::<HashMap<_, _>>(),
+            Err(error) => {
+                eprintln!("vanora: could not read team memberships: {error:#}");
+                HashMap::new()
+            }
+        };
         if let Some((workspace, _)) = workspace {
             // A team can span linked worktrees and repositories. Its members
             // belong together in the list of any workspace that one works in.
@@ -2230,20 +2242,43 @@ impl SessionManager {
                 .map(|joined| joined.root.clone())
                 .collect::<HashSet<_>>();
             members.retain(|_, joined| teams.contains(&joined.root));
+            let mut team_keys = teams
+                .iter()
+                .filter_map(|root| root.file_name().and_then(std::ffi::OsStr::to_str))
+                .map(str::to_owned)
+                .collect::<HashSet<_>>();
+            // The workspace's own team is this list's even while none of its members is open
+            // here, as a member that closed is still a member.
+            team_keys.extend(crate::runtime::workspace_team_key(
+                &self.config.agent_user_dir,
+                workspace,
+            ));
+            places.retain(|_, place| {
+                team_keys.contains(&place.key)
+                    || place
+                        .workspace
+                        .as_deref()
+                        .is_some_and(|path| same_workspace(Path::new(path), workspace))
+            });
         }
         let mut summaries = Vec::new();
         for session_id in self.store.list_session_ids()? {
             let member = members.remove(&session_id);
+            let place = places.remove(&session_id.to_string());
             let archived_at_ms = archived.get(&session_id).copied();
             if archived_only != archived_at_ms.is_some() {
                 continue;
             }
             // A summary validates the session like a load but skips entry
             // payloads, so listing long sessions stays cheap.
-            let workspace = workspace.map(|(path, _)| path).filter(|_| member.is_none());
+            let workspace = workspace
+                .map(|(path, _)| path)
+                .filter(|_| member.is_none() && place.is_none());
             if let Some(mut summary) = self.read_list_summary(session_id, archived_at_ms, workspace)
             {
-                summary.team = member.map(|joined| joined.team);
+                summary.team = member
+                    .map(|joined| joined.team)
+                    .or_else(|| place.map(|place| place.team));
                 summaries.push(summary);
             }
         }
@@ -2499,6 +2534,7 @@ impl SessionManager {
             let runtime = sessions
                 .runtime_store()
                 .map_err(SessionAccessError::Failed)?;
+            let agent_user_dir = sessions.config.agent_user_dir.clone();
             tokio::task::spawn_blocking(move || {
                 let persisted = match store.session_summary(session_id) {
                     Ok(_) => true,
@@ -2512,6 +2548,14 @@ impl SessionManager {
                     .map_err(SessionAccessError::Failed)?;
                 if persisted {
                     store.delete_session(session_id)?;
+                }
+                // The session can never be opened again, so it leaves its team for good. The
+                // deletion stands even when the team cannot be reached.
+                if let Err(error) = crate::runtime::forget(&agent_user_dir, &session_id.to_string())
+                {
+                    eprintln!(
+                        "vanora: could not remove the deleted session from its team: {error:#}"
+                    );
                 }
                 Ok::<_, SessionAccessError>(())
             })
@@ -3390,6 +3434,67 @@ mod tests {
         teammate.team.leave();
         assert!(manager.session_summaries().expect("list again").is_empty());
         drop((draft, teammate));
+        manager.shutdown_workers().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_worker_is_gone_still_lists_its_team() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let workspace = resolve_workspace(directory.path()).expect("workspace");
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(&workspace),
+            workspace.clone(),
+            test_config::test_config(&workspace, "gpt-4o-mini", ThinkingSelection::Unspecified),
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        // A teammate that saved its conversation and joined a team from this Core.
+        let id = test_config::saved_session(&manager.store, &workspace, "gpt-4o-mini");
+        let teammate = manager.resume_session(id).await.expect("open the teammate");
+        teammate
+            .team
+            .join(&id.to_string(), Some("Release crew"))
+            .expect("join");
+        drop(teammate);
+        manager.shutdown_workers().await.expect("shutdown");
+
+        // Its worker is gone; the session is still listed with its team.
+        let listed = manager.session_summaries().expect("list sessions");
+        let row = listed
+            .iter()
+            .find(|item| item.session_id == id.to_string())
+            .expect("the saved teammate is listed");
+        assert_eq!(row.team.as_deref(), Some("Release crew"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_teammate_waiting_for_its_first_message_is_not_reclaimed() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(directory.path()),
+            directory.path().to_path_buf(),
+            test_config::test_config(
+                directory.path(),
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        let teammate = manager.create_session().expect("open a teammate");
+        let id = teammate.session_id();
+        teammate
+            .team
+            .join(&id.to_string(), Some("Release crew"))
+            .expect("join");
+        drop(teammate);
+
+        advance_past_idle_timeout().await;
+        assert_eq!(
+            manager.supervisor.session_ids(),
+            vec![id],
+            "a teammate waiting for work stays open"
+        );
         manager.shutdown_workers().await.expect("shutdown");
     }
 

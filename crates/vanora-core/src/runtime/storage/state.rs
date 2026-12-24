@@ -19,7 +19,7 @@ pub(crate) struct StoredRelayIdentity {
     pub(crate) device_seed: [u8; 32],
 }
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA: &str = "
@@ -100,7 +100,16 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
             schema::initialize(&transaction)?;
         }
         // Only later v1 databases included the Relay allowlist used by both pairing routes.
-        1 => transaction.execute_batch(schema::PAIRING)?,
+        1 => {
+            transaction.execute_batch(schema::PAIRING)?;
+            transaction.execute_batch(schema::TEAM_MEMBERSHIPS)?;
+            transaction.execute_batch(schema::TEAM_MEMBERSHIP_BACKFILL)?;
+        }
+        // Version 3 added the lasting team memberships of sessions whose workers closed.
+        2 => {
+            transaction.execute_batch(schema::TEAM_MEMBERSHIPS)?;
+            transaction.execute_batch(schema::TEAM_MEMBERSHIP_BACKFILL)?;
+        }
         VERSION => {
             transaction.commit()?;
             return Ok(connection);
@@ -178,6 +187,48 @@ pub(crate) fn enable_wal(connection: &Connection) -> rusqlite::Result<()> {
             result => return result,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn upgrading_keeps_the_team_members_that_are_still_online() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = path(directory.path());
+    let connection = open_private(&database)?;
+    connection.execute_batch(SCHEMA)?;
+    connection.execute_batch(schema::PAIRING)?;
+    connection.pragma_update(None, "user_version", 2)?;
+    connection.execute_batch(
+        "INSERT INTO team_members (team, id, updated_at, registration) VALUES
+         ('vanora-1a2b3c4d', 'online', CAST(strftime('%s','now') AS INTEGER),
+          '{\"id\":\"online\",\"updated_at\":1}'),
+         ('release-crew', 'gone', CAST(strftime('%s','now') AS INTEGER) - 1200,
+          '{\"id\":\"gone\",\"updated_at\":1}')",
+    )?;
+    drop(connection);
+
+    let connection = open(&database)?;
+    let mut query =
+        connection.prepare("SELECT id, team, name FROM team_memberships ORDER BY id")?;
+    let rows = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        [(
+            "online".to_owned(),
+            "vanora-1a2b3c4d".to_owned(),
+            "vanora".to_owned()
+        )],
+        "the online member keeps its place, named after its team; the one that is gone does not"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

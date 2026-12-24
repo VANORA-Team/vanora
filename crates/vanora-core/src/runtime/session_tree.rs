@@ -662,10 +662,22 @@ impl AgentSession {
         session.recover_checkpoint();
         session.restore_workflow_history();
         session.sync_session_name_state(session_name);
+        session.restore_team_membership();
         if selection_changed {
             session.persist_current_thinking_selection()?;
         }
         Ok(session)
+    }
+
+    /// Return the session to the team it belongs to. A session's membership outlasts the worker
+    /// that had it open, so opening the conversation makes it a member again.
+    fn restore_team_membership(&self) {
+        let Some(id) = self.session_id() else {
+            return;
+        };
+        if let Err(error) = self.subagent_config.team.restore(&id.to_string()) {
+            log::warn!("vanora: could not return session {id} to its team: {error:#}");
+        }
     }
 
     /// Keep the current transcript in place when a frontend opened a file directly.
@@ -705,8 +717,9 @@ impl AgentSession {
             .as_ref()
             .map(|persistence| self.creation_store(persistence))
             .transpose()?;
-        // The team was the old conversation's; the new one joins its own when asked.
-        self.subagent_config.team.leave();
+        // The team was the old conversation's, which is away now and keeps its membership; the
+        // new one joins its own when asked.
+        self.subagent_config.team.detach();
 
         let defaults = SessionDefaults {
             steering_mode: queue.steering_mode,
@@ -866,8 +879,9 @@ impl AgentSession {
         self.permission
             .revoke_session_grants(&mut self.session_allowed_tools);
         self.pending_switch.take();
-        // The team was the old conversation's; the forked conversation joins its own when asked.
-        self.subagent_config.team.leave();
+        // The team was the old conversation's, which is away now and keeps its membership; the
+        // forked conversation joins its own when asked.
+        self.subagent_config.team.detach();
         self.queue.reset_background_input();
         self.queue.clear_queue();
         self.queue.restore_modes(settings);
