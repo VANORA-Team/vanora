@@ -3321,6 +3321,8 @@ async fn host_tasks_respects_authorization_and_read_only_mode() -> Result<()> {
         origin: None,
         team: Default::default(),
         lifecycle: Default::default(),
+        mcp: None,
+        computer_use: None,
     };
     let mut allowed = HashSet::new();
     let mut started_at = None;

@@ -12,21 +12,21 @@ use serde_json::{Value, json};
 
 use super::{
     ChildPermission, SubagentLocation, SubagentResumePlan, ToolCall, authorize,
-    child_session_permissions, definition_permission_mode, deliver_isolated_work,
-    execute_subagent_work, format_subagent_results, permission_mode_for, run_child_agent,
+    child_session_permissions, deliver_isolated_work, execute_subagent_work,
+    format_subagent_results_for_invocation, resolve_task_definition, run_child_agent,
+    subagent_is_read_only,
 };
 use crate::runtime::{
-    AgentQueueHandle, CancellationToken, PermissionMode, SandboxMode, SubagentConfig,
-    SubagentDefinition, SubagentIsolation,
+    AgentQueueHandle, CancellationToken, SandboxMode, SubagentConfig, SubagentDefinition,
     interaction::InteractionClient,
-    permissions::{SessionPermissions, ToolCapability, classify_tool, is_protected_path},
+    permissions::{SessionPermissions, is_protected_path},
     subagent_request::{SubagentExecutionMode, SubagentInvocation, SubagentTask},
     subagent_runtime::{
         BackgroundSubagentManager, RunHandle, StepProgress, SubagentExecutionResult,
         execute_selected_subagent_invocation,
     },
-    subagent_workspace::{IsolatedSubagentWorkspace, repository_root, supports_worktree_isolation},
-    tool_command::{CommandConfinement, ToolCommandExecutor},
+    subagent_workspace::{IsolatedSubagentWorkspace, repository_root},
+    tool_command::ToolCommandExecutor,
     tool_fs::ToolWorkspace,
 };
 
@@ -43,7 +43,7 @@ impl fmt::Display for ScopedOutput {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_subagent_work(
-    mut invocation: SubagentInvocation,
+    invocation: SubagentInvocation,
     definitions: BTreeMap<String, SubagentDefinition>,
     root: PathBuf,
     workspace: ToolWorkspace,
@@ -60,54 +60,22 @@ pub(super) async fn dispatch_subagent_work(
 ) -> Result<(String, bool, Option<Value>)> {
     // Single steps inside a local workflow always run through the scoped
     // dispatcher so `cwd` authorization, structured `schema` outputs, and
-    // Git worktree isolation stay unified; omitted `isolation` follows the
-    // role's default (`worktree` inside a Git repo, `direct` otherwise).
+    // `_worktree` delivery metadata stay unified.
     let workflow_scoped = matches!(invocation, SubagentInvocation::Single(_))
         && permission.workflow.is_some()
         && (super::invocation_tasks(&invocation)
             .first()
             .is_some_and(|task| task.cwd.is_some())
             || workspace.has_local_skill_reader() && workspace.local_root().is_some());
-    // Read-only `isolation: none` roles follow an explicit `cwd` directly
-    // (including non-Git or external directories) unless they are part of a
-    // chain that shares an isolated worktree checkout.
-    if workspace.has_local_skill_reader() && workspace.local_root().is_some() {
-        let shares_chain_worktree = matches!(
-            &invocation,
-            SubagentInvocation::Chain(tasks)
-                if tasks.iter().any(|task| {
-                    task.isolation.is_none()
-                        && definitions
-                            .get(&task.agent)
-                            .is_some_and(|definition| {
-                                definition.isolation == SubagentIsolation::Worktree
-                            })
-                })
-        );
-        if !shares_chain_worktree {
-            let tasks: &mut [SubagentTask] = match &mut invocation {
-                SubagentInvocation::Single(task) => std::slice::from_mut(task),
-                SubagentInvocation::Parallel(tasks) | SubagentInvocation::Chain(tasks) => {
-                    tasks.as_mut_slice()
-                }
-            };
-            for task in tasks {
-                if task.isolation.is_none()
-                    && task.cwd.is_some()
-                    && definitions
-                        .get(&task.agent)
-                        .is_some_and(|definition| definition.isolation == SubagentIsolation::None)
-                {
-                    task.isolation = Some(SubagentExecutionMode::Direct);
-                }
-            }
-        }
-    }
-    if !workflow_scoped
-        && !super::invocation_tasks(&invocation)
-            .iter()
-            .any(|task| task.isolation.is_some())
-    {
+    let tasks = super::invocation_tasks(&invocation);
+    let uniform_mode = tasks
+        .first()
+        .map(|first| first.isolation)
+        .filter(|mode| tasks.iter().all(|task| task.isolation == *mode));
+    let any_direct_cwd = tasks
+        .iter()
+        .any(|task| task.isolation == SubagentExecutionMode::Direct && task.cwd.is_some());
+    if !workflow_scoped && uniform_mode.is_some() && !any_direct_cwd {
         let (content, failed) = Box::pin(execute_subagent_work(
             invocation,
             definitions,
@@ -129,14 +97,13 @@ pub(super) async fn dispatch_subagent_work(
 
     let grants = Mutex::new(session_allowed_tools.clone());
     let selected = resume.and_then(|plan| plan.selection(run.as_ref()));
+    let selected_index = selected.as_ref().map(|(index, _)| *index);
     let returns_one_result =
         selected.is_some() || matches!(invocation, SubagentInvocation::Single(_));
     let results = execute_selected_subagent_invocation(&invocation, selected, |index, task| {
         let completed = resume.and_then(|plan| plan.completed_step(index));
-        let definition = definitions
-            .get(&task.agent)
-            .expect("validated agent definition")
-            .clone();
+        let definition =
+            resolve_task_definition(&definitions, &task).expect("validated agent definition");
         let explicit_isolation = task.isolation;
         let step = run.as_ref().map(|run| run.step(index));
         let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
@@ -209,7 +176,13 @@ pub(super) async fn dispatch_subagent_work(
             result: result.result.map(|output| output.content),
         })
         .collect();
-    let (content, failed) = format_subagent_results(results, &definitions, &config);
+    let (content, failed) = format_subagent_results_for_invocation(
+        results,
+        &invocation,
+        selected_index,
+        &definitions,
+        &config,
+    );
     Ok((content, failed, None))
 }
 
@@ -217,7 +190,7 @@ pub(super) async fn dispatch_subagent_work(
 async fn execute_scoped_task(
     mut task: SubagentTask,
     definition: SubagentDefinition,
-    explicit_isolation: Option<SubagentExecutionMode>,
+    requested_isolation: SubagentExecutionMode,
     root: &Path,
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
@@ -254,13 +227,9 @@ async fn execute_scoped_task(
         let parent = parent.canonicalize().context("resolve session workspace")?;
         let mut permissions = child_session_permissions(permission, command_executor.as_ref());
         let mode = resolve_scoped_execution_mode(
-            &directory,
-            &definition,
-            explicit_isolation,
-            permission.workflow.is_some(),
+            requested_isolation,
             step_resume.and_then(|saved| saved.worktree_container.as_deref()),
-        )
-        .await?;
+        );
         let scope = workflow_step_scope(
             &directory,
             &definition,
@@ -271,22 +240,32 @@ async fn execute_scoped_task(
         if let Some(step) = &step {
             step.set_directory(&scope.path);
         }
-        authorize(
-            &scope.approval,
-            &parent,
-            &mut permissions,
-            interaction.as_ref(),
-            session_allowed_tools,
-            cancellation,
-            None,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "authorize subagent directory {}",
-                scope.approval_path.display()
+        // An explicit `direct` subagent running in the session's own root
+        // directory already passed the parent `agent` authorization and still
+        // authorizes every child tool call individually, so only prompt for
+        // `workflow_directory` on external/sub-directory `cwd`, `worktree`
+        // isolation, or workflow-scoped steps.
+        if permission.workflow.is_some()
+            || mode != SubagentExecutionMode::Direct
+            || scope.path != parent
+        {
+            authorize(
+                &scope.approval,
+                &parent,
+                &mut permissions,
+                interaction.as_ref(),
+                session_allowed_tools,
+                cancellation,
+                None,
             )
-        })?;
+            .await
+            .with_context(|| {
+                format!(
+                    "authorize subagent directory {}",
+                    scope.approval_path.display()
+                )
+            })?;
+        }
         if cancellation.is_cancelled() || permission.approval_lifetime.is_cancelled() {
             bail!("subagent step was cancelled before workspace setup");
         }
@@ -444,44 +423,14 @@ async fn execute_scoped_task(
     result
 }
 
-async fn resolve_scoped_execution_mode(
-    directory: &Path,
-    definition: &SubagentDefinition,
-    explicit_isolation: Option<SubagentExecutionMode>,
-    in_workflow: bool,
+fn resolve_scoped_execution_mode(
+    requested_isolation: SubagentExecutionMode,
     retained_worktree: Option<&Path>,
-) -> Result<SubagentExecutionMode> {
-    if let Some(mode) = explicit_isolation {
-        return Ok(mode);
-    }
+) -> SubagentExecutionMode {
     if retained_worktree.is_some() {
-        return Ok(SubagentExecutionMode::Worktree);
-    }
-    match definition.isolation {
-        SubagentIsolation::None => Ok(SubagentExecutionMode::Direct),
-        SubagentIsolation::Worktree if !in_workflow => Ok(SubagentExecutionMode::Worktree),
-        SubagentIsolation::Worktree => {
-            // Defer protected or missing paths to `workflow_step_scope` without
-            // probing git against them.
-            if is_protected_path(directory) {
-                return Ok(SubagentExecutionMode::Direct);
-            }
-            let Ok(canonical) = directory.canonicalize() else {
-                return Ok(SubagentExecutionMode::Direct);
-            };
-            if is_protected_path(&canonical) || !canonical.is_dir() {
-                return Ok(SubagentExecutionMode::Direct);
-            }
-            let supports_worktree =
-                tokio::task::spawn_blocking(move || supports_worktree_isolation(&canonical))
-                    .await
-                    .context("probe Git repository for workflow step isolation")?;
-            Ok(if supports_worktree {
-                SubagentExecutionMode::Worktree
-            } else {
-                SubagentExecutionMode::Direct
-            })
-        }
+        SubagentExecutionMode::Worktree
+    } else {
+        requested_isolation
     }
 }
 
@@ -514,17 +463,7 @@ fn workflow_step_scope(
     if !path.is_dir() {
         bail!("target {} is not a directory", path.display());
     }
-    let read_only = matches!(
-        executor.confinement(),
-        CommandConfinement::Sandbox(SandboxMode::ReadOnly)
-    ) || definition.isolation == SubagentIsolation::None
-        || definition_permission_mode(definition, permission_mode_for(permissions))?
-            == PermissionMode::ReadOnly
-        || (!definition.tools.is_empty()
-            && definition
-                .tools
-                .iter()
-                .all(|name| classify_tool(name, &Value::Null) == ToolCapability::ReadOnly));
+    let read_only = subagent_is_read_only(definition, permissions, executor)?;
     let sandbox_mode = if read_only {
         SandboxMode::ReadOnly
     } else {

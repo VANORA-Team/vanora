@@ -29,6 +29,8 @@ fn test_config(root: &Path) -> SubagentConfig {
         origin: None,
         team: Default::default(),
         lifecycle: Default::default(),
+        mcp: None,
+        computer_use: None,
     }
 }
 
@@ -125,9 +127,9 @@ fn result_headers_and_run_records_match_resolved_models() -> Result<()> {
     );
 
     let parsed = parse_subagent_invocation(&json!({"tasks": [
-        {"agent": "worker", "task": "one"},
-        {"agent": "reviewer", "task": "two"},
-        {"agent": "planner", "task": "three"}
+        {"agent": "worker", "isolation": "direct", "task": "one"},
+        {"agent": "reviewer", "isolation": "direct", "task": "two"},
+        {"agent": "planner", "isolation": "direct", "task": "three"}
     ]}))?;
     let start = subagent_start(
         &parsed.invocation,
@@ -162,5 +164,61 @@ fn same_provider_qualified_parent_selector_is_not_reported_as_fallback() -> Resu
     assert_eq!(identity.model_id, "parent-model");
     assert_eq!(source, "definition");
     assert_eq!(fallback, None);
+    Ok(())
+}
+
+#[test]
+fn shared_role_parallel_tasks_keep_distinct_per_task_models() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = test_config(directory.path());
+    let definitions = crate::runtime::subagents::discover_agents(
+        &config.agent_user_dir,
+        &config.agent_project_dir,
+        AgentScope::User,
+    )?
+    .into_iter()
+    .map(|definition| (definition.id.clone(), definition))
+    .collect::<BTreeMap<_, _>>();
+    let parsed = parse_subagent_invocation(&json!({
+        "tasks": [
+            {"agent": "general", "task": "first", "isolation": "direct", "model": "openai/gpt-4.1-mini"},
+            {"agent": "general", "task": "second", "isolation": "direct"}
+        ]
+    }))?;
+    let tasks = invocation_tasks(&parsed.invocation);
+    let start = subagent_start(&parsed.invocation, &tasks, &definitions, &config);
+    assert_eq!(start.tasks[0].agent, "general");
+    assert_eq!(start.tasks[0].model.as_deref(), Some("openai/gpt-4.1-mini"));
+    assert_eq!(start.tasks[0].model_source.as_deref(), Some("definition"));
+    assert_eq!(start.tasks[1].agent, "general");
+    assert_eq!(start.tasks[1].model.as_deref(), Some("parent-model"));
+    assert_eq!(start.tasks[1].model_source.as_deref(), Some("parent"));
+
+    let results = tasks
+        .iter()
+        .map(
+            |task| crate::runtime::subagent_runtime::SubagentExecutionResult {
+                agent: task.agent.clone(),
+                cwd: None,
+                result: Ok("done".to_owned()),
+            },
+        )
+        .collect();
+    let (output, is_error) = format_subagent_results_for_invocation(
+        results,
+        &parsed.invocation,
+        None,
+        &definitions,
+        &config,
+    );
+    assert!(!is_error);
+    assert!(
+        output.contains("1. general [model: openai/gpt-4.1-mini (definition)]"),
+        "{output}"
+    );
+    assert!(
+        output.contains("2. general [model: parent-model (parent)]"),
+        "{output}"
+    );
     Ok(())
 }

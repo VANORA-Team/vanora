@@ -578,6 +578,9 @@ fn plugin_subagent_input(mut request: Value) -> plugins::PluginResult<(Value, Op
                 .unwrap_or_else(|| Value::from("explorer"));
             object.entry("agent").or_insert(role);
             object.entry("agentScope").or_insert(Value::from("both"));
+            object
+                .entry("isolation")
+                .or_insert_with(|| Value::from("direct"));
             object.insert("task".into(), prompt);
         }
         object.entry("background").or_insert(Value::Bool(false));
@@ -700,13 +703,16 @@ impl AgentSession {
             .into_iter()
             .map(|(_, path)| path)
             .collect();
-        let subagent_catalog = match crate::runtime::subagents::discover_agents_with_extras(
+        let subagent_catalog = match crate::runtime::subagents::discover_agent_catalog_with_origins(
             &subagent_config.agent_user_dir,
             &subagent_config.agent_project_dir,
             AgentScope::Both,
             &subagent_config.plugin_subagent_paths,
         ) {
-            Ok(definitions) => available_subagents_prompt(&definitions),
+            Ok((definitions, origins, _)) => {
+                let definitions = definitions.into_values().collect::<Vec<_>>();
+                available_subagents_prompt_with_origins(&definitions, &origins)
+            }
             Err(error) => {
                 log::warn!("vanora: could not list subagents for the system prompt: {error:#}");
                 String::new()
@@ -770,6 +776,7 @@ impl AgentSession {
             queue.clone(),
             Some(computer_use.clone()),
         );
+        subagent_config.computer_use = Some(computer_use.clone());
         let multi_user = Arc::new(crate::runtime::multi_user::MultiUserContext::new());
         let redactor = Arc::new(crate::runtime::privacy::SecretRedactor::with_host_env_secrets());
         if let Some(api_key) = config.api_key_override.as_ref() {
@@ -932,13 +939,16 @@ impl AgentSession {
             .into_iter()
             .map(|(_, path)| path)
             .collect();
-        if let Ok(definitions) = crate::runtime::subagents::discover_agents_with_extras(
-            &self.subagent_config.agent_user_dir,
-            &self.subagent_config.agent_project_dir,
-            AgentScope::Both,
-            &self.subagent_config.plugin_subagent_paths,
-        ) {
-            self.subagent_catalog = available_subagents_prompt(&definitions);
+        if let Ok((definitions, origins, _)) =
+            crate::runtime::subagents::discover_agent_catalog_with_origins(
+                &self.subagent_config.agent_user_dir,
+                &self.subagent_config.agent_project_dir,
+                AgentScope::Both,
+                &self.subagent_config.plugin_subagent_paths,
+            )
+        {
+            let definitions = definitions.into_values().collect::<Vec<_>>();
+            self.subagent_catalog = available_subagents_prompt_with_origins(&definitions, &origins);
         }
         self.plugins = plugins;
         self.plugins_started = false;
@@ -2891,13 +2901,16 @@ impl AgentSession {
             .into_iter()
             .map(|(_, path)| path)
             .collect();
-        let subagent_catalog = match crate::runtime::subagents::discover_agents_with_extras(
+        let subagent_catalog = match crate::runtime::subagents::discover_agent_catalog_with_origins(
             &self.subagent_config.agent_user_dir,
             &self.subagent_config.agent_project_dir,
             AgentScope::Both,
             &self.subagent_config.plugin_subagent_paths,
         ) {
-            Ok(definitions) => available_subagents_prompt(&definitions),
+            Ok((definitions, origins, _)) => {
+                let definitions = definitions.into_values().collect::<Vec<_>>();
+                available_subagents_prompt_with_origins(&definitions, &origins)
+            }
             Err(error) => {
                 log::warn!("vanora: could not list subagents for the system prompt: {error:#}");
                 String::new()

@@ -146,6 +146,9 @@ impl ToolWorkspace {
         let mut workspace = Self::local_with_trust(root, trusted && self.workspace_trusted)?;
         workspace.path_locks = Arc::clone(&self.path_locks);
         workspace.read_state = self.read_state.clone();
+        if trusted && self.workspace_trusted {
+            workspace.lsp = self.lsp.clone();
+        }
         Ok(workspace)
     }
 

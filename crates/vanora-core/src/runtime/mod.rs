@@ -342,7 +342,8 @@ pub use subagent_workspace::REDIRECTING_GIT_VARIABLES;
 pub use subagents::{
     AgentScope, BUILTIN_AGENT_IDS, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation,
     SubagentModelSource, SubagentModels, SubagentRoleModel, available_subagents_prompt,
-    discover_agents, strip_subagent_catalog, validate_definition_isolation,
+    available_subagents_prompt_with_origins, discover_agents, strip_subagent_catalog,
+    validate_definition_isolation,
 };
 pub(crate) use team::{
     JoinedTeam, MAX_OPEN_MEMBERS, TeamMemberCreator, TeamMemberRequest, forget, memberships,

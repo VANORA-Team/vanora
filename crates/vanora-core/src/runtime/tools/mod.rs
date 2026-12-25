@@ -446,8 +446,13 @@ where
         return error_result(message);
     }
 
+    let request_permissions_allowed = call.name == REQUEST_PERMISSIONS
+        && permissions.resources.enabled
+        && permissions.sandbox_authority.is_some()
+        && allowed_tools.is_none_or(|tools| tools.contains("bash"));
     if let Some(allowed_tools) = allowed_tools
         && !allowed_tools.contains(&call.name)
+        && !request_permissions_allowed
     {
         return error_result(format!(
             "tool error: subagent definition does not allow tool {:?}",
@@ -468,7 +473,7 @@ where
         || (call.name == host_coordination::TOOL_NAME
             && interaction.is_some_and(InteractionClient::host_coordination_available))
         || (call.name == REQUEST_PERMISSIONS
-            && allowed_tools.is_none()
+            && (allowed_tools.is_none() || request_permissions_allowed)
             && permissions.resources.enabled)
         || (call.name == SESSION_SEARCH_TOOL_NAME && session_search.is_some())
         || definitions()
@@ -670,6 +675,7 @@ where
                     if let Some(yield_time) = call.input.get("yield_time_ms") {
                         input["yield_time_ms"] = yield_time.clone();
                     }
+                    let workflow_subagent_config = subagent_config_with_mcp(subagent_config, mcp);
                     return Box::pin(crate::runtime::workflow::start(
                         workflows,
                         &call.id,
@@ -683,7 +689,7 @@ where
                         session_allowed_tools,
                         mcp,
                         emit_event,
-                        subagent_config,
+                        workflow_subagent_config.as_ref(),
                         background_subagents,
                         cancellation,
                         allowed_tools,
@@ -713,6 +719,7 @@ where
                     .await;
                 }
                 "resume" => {
+                    let workflow_subagent_config = subagent_config_with_mcp(subagent_config, mcp);
                     return Box::pin(crate::runtime::workflow::resume(
                         workflows,
                         &call.id,
@@ -726,7 +733,7 @@ where
                         session_allowed_tools,
                         mcp,
                         emit_event,
-                        subagent_config,
+                        workflow_subagent_config.as_ref(),
                         background_subagents,
                         cancellation,
                         allowed_tools,
@@ -783,6 +790,7 @@ where
             };
         }
         "agent" => {
+            let agent_subagent_config = subagent_config_with_mcp(subagent_config, mcp);
             return match Box::pin(run_task_tool(
                 "dispatch",
                 &call.input,
@@ -792,7 +800,7 @@ where
                 ChildPermission::inherit_for_mode(permissions, multi_user_mode),
                 interaction,
                 session_allowed_tools,
-                subagent_config,
+                agent_subagent_config.as_ref(),
                 background_subagents,
                 queue,
                 cancellation,
@@ -2179,6 +2187,7 @@ pub(crate) type SubagentStartObserver = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) struct ChildPermission {
     axes: crate::runtime::permissions::PermissionAxes,
     rules: PermissionRules,
+    mcp_origins: crate::runtime::permissions::McpOrigins,
     requestable_sandbox: Option<Arc<crate::runtime::sandbox::resources::SandboxAuthority>>,
     approval_lifetime: CancellationToken,
     web_search: SearchSession,
@@ -2205,6 +2214,7 @@ impl ChildPermission {
         Self {
             axes: permissions.effective_axes(),
             rules: permissions.rules.clone(),
+            mcp_origins: permissions.mcp_origins.clone(),
             requestable_sandbox: permissions
                 .sandbox_authority
                 .clone()
@@ -2220,6 +2230,19 @@ impl ChildPermission {
             workflow: None,
             on_task_started: None,
         }
+    }
+}
+
+fn subagent_config_with_mcp<'a>(
+    config: &'a SubagentConfig,
+    mcp: &McpClientManager,
+) -> std::borrow::Cow<'a, SubagentConfig> {
+    if config.mcp.is_none() && (!mcp.definitions().is_empty() || mcp.has_live_connections()) {
+        let mut cloned = config.clone();
+        cloned.mcp = Some(mcp.clone());
+        std::borrow::Cow::Owned(cloned)
+    } else {
+        std::borrow::Cow::Borrowed(config)
     }
 }
 
@@ -2364,6 +2387,7 @@ fn child_session_permissions(
         command_executor.confinement().is_sandboxed(),
     );
     child.sandbox_refusal = command_executor.sandbox_refusal().map(str::to_owned);
+    child.mcp_origins = permission.mcp_origins.clone();
     child.approval_lifetime = permission.approval_lifetime.clone();
     child.web_search = permission.web_search.child();
     child.action_review = permission.action_review.clone();
@@ -2536,7 +2560,7 @@ async fn run_subagents(
     // The selector applies to one launch and is not part of the saved invocation shape.
     fields.remove("model");
     let mut resume_saved_models: Option<Vec<(Option<String>, Option<String>)>> = None;
-    let (parsed, resume_request) = if invocation_input.get("resume").is_some() {
+    let (mut parsed, resume_request) = if invocation_input.get("resume").is_some() {
         if model_override.is_some() {
             bail!("a resumed subagent keeps its saved model");
         }
@@ -2573,7 +2597,7 @@ async fn run_subagents(
     } else {
         (parse_subagent_invocation(&invocation_input)?, None)
     };
-    let (mut definitions, project_agent_names) = discover_agent_catalog_with_extras(
+    let (definitions, project_agent_names) = discover_agent_catalog_with_extras(
         &config.agent_user_dir,
         &config.agent_project_dir,
         parsed.agent_scope,
@@ -2598,12 +2622,44 @@ async fn run_subagents(
             !grant.starts_with(PROJECT_SUBAGENT_GRANT_PREFIX) || valid_grants.contains(grant)
         });
     }
-    let tasks = invocation_tasks(&parsed.invocation);
     let target = resume_request
         .as_ref()
         .map(|(reference, _, _)| subagent_target(reference))
         .transpose()?;
     let selected = target.and_then(|(_, child)| child);
+    // Apply one-shot launch or resumed saved models to each task rather than mutating
+    // the shared role map, so sibling tasks sharing a role (such as `general`) can
+    // target distinct models without clobbering each other.
+    {
+        let mut all_tasks = invocation_tasks_mut(&mut parsed.invocation);
+        let executable_mut: &mut [&mut SubagentTask] = if let Some(index) = selected {
+            let task = all_tasks
+                .get_mut(index)
+                .context("saved dispatch has no matching subagent")?;
+            std::slice::from_mut(task)
+        } else {
+            all_tasks.as_mut_slice()
+        };
+        if let Some(model) = &model_override {
+            for task in executable_mut.iter_mut() {
+                if task.model.is_none() {
+                    task.model = Some(model.clone());
+                }
+            }
+        }
+        if let Some(saved_models) = &resume_saved_models {
+            // A resumed run keeps the model recorded for each saved task, including
+            // a one-shot launch override that is not part of the saved invocation.
+            for (position, task) in executable_mut.iter_mut().enumerate() {
+                let index = selected.unwrap_or(position);
+                let Some((Some(model), _source)) = saved_models.get(index) else {
+                    continue;
+                };
+                task.model = Some(model.clone());
+            }
+        }
+    }
+    let tasks = invocation_tasks(&parsed.invocation);
     let executable = if let Some(index) = selected {
         std::slice::from_ref(
             tasks
@@ -2613,31 +2669,24 @@ async fn run_subagents(
     } else {
         &tasks
     };
-    if let Some(model) = &model_override {
-        for task in executable {
-            if let Some(definition) = definitions.get_mut(&task.agent) {
-                // A launch may select one model for the whole invocation. Replacing
-                // the definition selector keeps provider and catalog validation in
-                // `SubagentConfig`, so only configured providers and models resolve.
-                definition.model = Some(model.clone());
-            }
-        }
-    }
-    if let Some(saved_models) = &resume_saved_models {
-        // A resumed run keeps the model recorded for each saved task, including
-        // a one-shot launch override that is not part of the saved invocation.
-        for (position, task) in executable.iter().enumerate() {
-            let index = selected.unwrap_or(position);
-            let Some((Some(model), _source)) = saved_models.get(index) else {
-                continue;
-            };
-            if let Some(definition) = definitions.get_mut(&task.agent) {
-                definition.model = Some(model.clone());
-            }
-        }
-    }
     for task in executable {
         if !definitions.contains_key(&task.agent) {
+            if parsed.agent_scope == crate::runtime::AgentScope::User
+                && !config.agent_project_dir.as_os_str().is_empty()
+                && let Ok((project_definitions, _)) = discover_agent_catalog_with_extras(
+                    &config.agent_user_dir,
+                    &config.agent_project_dir,
+                    crate::runtime::AgentScope::Project,
+                    &config.plugin_subagent_paths,
+                )
+                && project_definitions.contains_key(&task.agent)
+            {
+                bail!(
+                    "subagent {:?} was not found in the selected {:?} agent scope (it is defined in the project scope; pass `agentScope: \"both\"` or `\"project\"`)",
+                    task.agent,
+                    parsed.agent_scope
+                );
+            }
             bail!(
                 "subagent {:?} was not found in the selected {:?} agent scope",
                 task.agent,
@@ -2646,10 +2695,9 @@ async fn run_subagents(
         }
     }
     for task in executable {
-        let definition = definitions
-            .get(&task.agent)
-            .expect("task definitions were validated");
-        let resolved = config.resolve_subagent_model(definition);
+        let definition =
+            resolve_task_definition(&definitions, task).expect("task definitions were validated");
+        let resolved = config.resolve_subagent_model(&definition);
         config.validate_subagent_model(&resolved).with_context(|| {
             format!(
                 "subagent {:?} model {:?} ({}) is unavailable",
@@ -2661,8 +2709,34 @@ async fn run_subagents(
     }
 
     for task in executable {
-        if let Some(definition) = definitions.get(&task.agent) {
-            crate::runtime::subagents::validate_definition_for_dispatch(definition)?;
+        if let Some(definition) = resolve_task_definition(&definitions, task) {
+            crate::runtime::subagents::validate_definition_for_dispatch(&definition)?;
+            if let Some(required_isolation) = definition.isolation {
+                let expected = match required_isolation {
+                    crate::runtime::SubagentIsolation::None => {
+                        crate::runtime::SubagentExecutionMode::Direct
+                    }
+                    crate::runtime::SubagentIsolation::Worktree => {
+                        crate::runtime::SubagentExecutionMode::Worktree
+                    }
+                };
+                if task.isolation != expected {
+                    let expected_label = match expected {
+                        crate::runtime::SubagentExecutionMode::Direct => "direct",
+                        crate::runtime::SubagentExecutionMode::Worktree => "worktree",
+                    };
+                    let actual_label = match task.isolation {
+                        crate::runtime::SubagentExecutionMode::Direct => "direct",
+                        crate::runtime::SubagentExecutionMode::Worktree => "worktree",
+                    };
+                    bail!(
+                        "subagent {:?} requires isolation {:?}, but task requested {:?}",
+                        task.agent,
+                        expected_label,
+                        actual_label
+                    );
+                }
+            }
         }
     }
     let requested_project_agents = executable
@@ -2728,11 +2802,16 @@ async fn run_subagents(
         } else {
             permission.workflow.is_none() && manager.completion_wait().is_some()
         };
+        let child_permissions = child_session_permissions(&permission, command_executor.as_ref());
         let exclusive = recovering
             && executable.iter().any(|task| {
-                task.isolation
-                    == Some(crate::runtime::subagent_request::SubagentExecutionMode::Direct)
-                    && definitions[&task.agent].isolation != crate::runtime::SubagentIsolation::None
+                task.isolation == crate::runtime::subagent_request::SubagentExecutionMode::Direct
+                    && !subagent_is_read_only(
+                        &definitions[&task.agent],
+                        &child_permissions,
+                        command_executor.as_ref(),
+                    )
+                    .unwrap_or(false)
             });
         let invocation = parsed.invocation;
         let config_for_job = config.clone();
@@ -3515,9 +3594,7 @@ async fn execute_subagent_work(
 ) -> Result<(String, bool)> {
     let background_subagents = background_subagents.cloned();
     let unisolated = invocation_tasks(&invocation).iter().all(|task| {
-        definitions.get(&task.agent).is_none_or(|definition| {
-            definition.isolation == crate::runtime::SubagentIsolation::None
-        })
+        task.isolation == crate::runtime::subagent_request::SubagentExecutionMode::Direct
     }) && resume.is_none_or(|plan| {
         plan.shared_worktree_container.is_none()
             && run
@@ -3545,6 +3622,7 @@ async fn execute_subagent_work(
         .await;
     }
     let selected = resume.and_then(|plan| plan.selection(run.as_ref()));
+    let selected_index = selected.as_ref().map(|(index, _)| *index);
     let step = |index: usize| run.as_ref().map(|run| run.step(index));
     let managed_root = config
         .worktree_directory()
@@ -3558,15 +3636,16 @@ async fn execute_subagent_work(
         SubagentInvocation::Parallel(tasks) => {
             // Every parallel child creates its own branch/worktree. A failed
             // setup is a task error; it never falls back to the parent tree.
+            let invocation = SubagentInvocation::Parallel(tasks);
             let results = execute_selected_subagent_invocation(
-                &SubagentInvocation::Parallel(tasks),
+                &invocation,
                 selected,
                 |index, task| {
                     let completed = resume.and_then(|plan| plan.completed_step(index));
                     let step = step(index);
                     let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
                     let prompt_override = resume.and_then(|plan| plan.prompt_override(index));
-                    let definition = definitions.get(&task.agent).cloned();
+                    let definition = resolve_task_definition(&definitions, &task);
                     let root = root.clone();
                     let workspace = workspace.clone();
                     let command_executor = Arc::clone(&command_executor);
@@ -3668,7 +3747,13 @@ async fn execute_subagent_work(
                 },
             )
             .await?;
-            let (output, any_error) = format_subagent_results(results, &definitions, &config);
+            let (output, any_error) = format_subagent_results_for_invocation(
+                results,
+                &invocation,
+                selected_index,
+                &definitions,
+                &config,
+            );
             Ok((output, any_error))
         }
         invocation @ (SubagentInvocation::Single(_) | SubagentInvocation::Chain(_)) => {
@@ -3702,7 +3787,7 @@ async fn execute_subagent_work(
                     let step = step(index);
                     let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
                     let prompt_override = resume.and_then(|plan| plan.prompt_override(index));
-                    let definition = definitions.get(&task.agent).cloned();
+                    let definition = resolve_task_definition(&definitions, &task);
                     let isolated = isolated.clone();
                     let config = config.clone();
                     let interaction = interaction.clone();
@@ -3743,8 +3828,13 @@ async fn execute_subagent_work(
                     }
                 })
                 .await?;
-            let (mut output, mut any_error) =
-                format_subagent_results(results, &definitions, &config);
+            let (mut output, mut any_error) = format_subagent_results_for_invocation(
+                results,
+                &invocation,
+                selected_index,
+                &definitions,
+                &config,
+            );
             let completed = !any_error && others_completed;
             let delivered =
                 deliver_isolated_work(isolated, &permission, &config, completed, |state| {
@@ -3783,16 +3873,18 @@ async fn execute_unisolated_work(
     run: Option<RunHandle>,
     resume: Option<&SubagentResumePlan>,
 ) -> Result<(String, bool)> {
-    // The parent goes on with its own access while these children only read.
+    // Keep each direct child's file-access flags isolated from the parent
+    // while sharing mutation locks, language servers, and skills in place.
     let workspace = workspace.with_own_access();
     let background_subagents = background_subagents.cloned();
     let selected = resume.and_then(|plan| plan.selection(run.as_ref()));
+    let selected_index = selected.as_ref().map(|(index, _)| *index);
     let results = execute_selected_subagent_invocation(&invocation, selected, |index, task| {
         let completed = resume.and_then(|plan| plan.completed_step(index));
         let step = run.as_ref().map(|run| run.step(index));
         let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
         let prompt_override = resume.and_then(|plan| plan.prompt_override(index));
-        let definition = definitions.get(&task.agent).cloned();
+        let definition = resolve_task_definition(&definitions, &task);
         let root = root.clone();
         let workspace = workspace.clone();
         let command_executor = Arc::clone(&command_executor);
@@ -3815,13 +3907,17 @@ async fn execute_unisolated_work(
                 .or(inbox);
             let definition = definition
                 .ok_or_else(|| anyhow::anyhow!("subagent {:?} was not found", task.agent))?;
+            let child_permissions =
+                child_session_permissions(&permission, command_executor.as_ref());
+            let read_only =
+                subagent_is_read_only(&definition, &child_permissions, command_executor.as_ref())?;
             run_one_subagent(
                 task,
                 definition,
                 &root,
                 &workspace,
                 &command_executor,
-                SubagentLocation::ReadOnly,
+                SubagentLocation::Direct(read_only),
                 &config,
                 &permission,
                 interaction.as_ref(),
@@ -3836,7 +3932,13 @@ async fn execute_unisolated_work(
         }
     })
     .await?;
-    Ok(format_subagent_results(results, &definitions, &config))
+    Ok(format_subagent_results_for_invocation(
+        results,
+        &invocation,
+        selected_index,
+        &definitions,
+        &config,
+    ))
 }
 
 /// Deliver the work of an isolated child. Its checkout stays only for a later
@@ -3959,8 +4061,48 @@ fn subagent_model_display(
     }
 }
 
+pub(super) fn resolve_task_definition(
+    definitions: &BTreeMap<String, SubagentDefinition>,
+    task: &SubagentTask,
+) -> Option<SubagentDefinition> {
+    let mut definition = definitions.get(&task.agent)?.clone();
+    if let Some(model) = &task.model {
+        definition.model = Some(model.clone());
+    }
+    Some(definition)
+}
+
+#[cfg(test)]
 fn format_subagent_results(
     results: Vec<crate::runtime::subagent_runtime::SubagentExecutionResult<String>>,
+    definitions: &BTreeMap<String, SubagentDefinition>,
+    config: &SubagentConfig,
+) -> (String, bool) {
+    format_subagent_results_with_models(results, &[], definitions, config)
+}
+
+pub(super) fn format_subagent_results_for_invocation(
+    results: Vec<crate::runtime::subagent_runtime::SubagentExecutionResult<String>>,
+    invocation: &SubagentInvocation,
+    selected: Option<usize>,
+    definitions: &BTreeMap<String, SubagentDefinition>,
+    config: &SubagentConfig,
+) -> (String, bool) {
+    let tasks = invocation_tasks(invocation);
+    let task_models: Vec<Option<&str>> = if let Some(index) = selected {
+        tasks
+            .get(index)
+            .map(|task| vec![task.model.as_deref()])
+            .unwrap_or_default()
+    } else {
+        tasks.iter().map(|task| task.model.as_deref()).collect()
+    };
+    format_subagent_results_with_models(results, &task_models, definitions, config)
+}
+
+fn format_subagent_results_with_models(
+    results: Vec<crate::runtime::subagent_runtime::SubagentExecutionResult<String>>,
+    task_models: &[Option<&str>],
     definitions: &BTreeMap<String, SubagentDefinition>,
     config: &SubagentConfig,
 ) -> (String, bool) {
@@ -3968,8 +4110,12 @@ fn format_subagent_results(
     let mut output = format!("Subagent results ({} task(s)):\n", results.len());
     for (index, result) in results.into_iter().enumerate() {
         output.push_str(&format!("\n{}. {}", index + 1, result.agent));
-        if let Some(definition) = definitions.get(&result.agent) {
-            let (model, source) = subagent_model_display(config, definition);
+        if let Some(base_definition) = definitions.get(&result.agent) {
+            let mut definition = base_definition.clone();
+            if let Some(model) = task_models.get(index).copied().flatten() {
+                definition.model = Some(model.to_owned());
+            }
+            let (model, source) = subagent_model_display(config, &definition);
             output.push_str(&format!(" [model: {model} ({source})]"));
         }
         if let Some(cwd) = result.cwd {
@@ -4046,19 +4192,15 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
             .filter(|tool| !definition.disallowed_tools.contains(tool))
             .map(String::as_str)
             .collect::<Vec<_>>();
-        let read_only = definition.isolation == crate::runtime::SubagentIsolation::None
-            || matches!(
-                definition.permission_mode.as_deref(),
-                Some("read-only" | "plan")
-            )
-            || (!effective_tools.is_empty()
-                && effective_tools
-                    .iter()
-                    .all(|name| classify_tool(name, &Value::Null) == ToolCapability::ReadOnly));
+        let read_only = matches!(
+            definition.permission_mode.as_deref(),
+            Some("read-only" | "plan")
+        ) || definition_has_only_read_only_tools(&definition);
         let access = if read_only { "read-only" } else { "writable" };
-        let default_isolation = match definition.isolation {
-            crate::runtime::SubagentIsolation::None => "direct",
-            crate::runtime::SubagentIsolation::Worktree => "worktree",
+        let isolation_summary = match definition.isolation {
+            None => "required per call (direct | worktree)",
+            Some(crate::runtime::SubagentIsolation::None) => "direct (required per call)",
+            Some(crate::runtime::SubagentIsolation::Worktree) => "worktree (required per call)",
         };
         let tools_summary = if definition.tools.is_empty() {
             if definition.disallowed_tools.is_empty() {
@@ -4077,7 +4219,7 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
             definition.id, definition.description
         ));
         output.push_str(&format!(
-            "\n  access: {access}, default isolation: {default_isolation}, tools: {tools_summary}"
+            "\n  access: {access}, isolation: {isolation_summary}, tools: {tools_summary}"
         ));
         output.push_str(&format!("\n  availability: {availability}"));
         if let Some(reason) = reason {
@@ -4103,8 +4245,8 @@ fn subagent_start(
     );
     start.origin.clone_from(&config.origin);
     for (spec, task) in start.tasks.iter_mut().zip(tasks.iter()) {
-        if let Some(definition) = definitions.get(&task.agent) {
-            let (model, source) = subagent_model_display(config, definition);
+        if let Some(definition) = resolve_task_definition(definitions, task) {
+            let (model, source) = subagent_model_display(config, &definition);
             spec.model = Some(model);
             spec.model_source = Some(source);
         }
@@ -4117,6 +4259,15 @@ fn invocation_tasks(invocation: &SubagentInvocation) -> Vec<&SubagentTask> {
         SubagentInvocation::Single(task) => vec![task],
         SubagentInvocation::Parallel(tasks) | SubagentInvocation::Chain(tasks) => {
             tasks.iter().collect()
+        }
+    }
+}
+
+fn invocation_tasks_mut(invocation: &mut SubagentInvocation) -> Vec<&mut SubagentTask> {
+    match invocation {
+        SubagentInvocation::Single(task) => vec![task],
+        SubagentInvocation::Parallel(tasks) | SubagentInvocation::Chain(tasks) => {
+            tasks.iter_mut().collect()
         }
     }
 }
@@ -4299,9 +4450,32 @@ fn definition_thinking_level(definition: &SubagentDefinition) -> Result<Option<T
     Ok(Some(level))
 }
 
+pub(super) fn definition_has_only_read_only_tools(definition: &SubagentDefinition) -> bool {
+    !definition.tools.is_empty()
+        && definition
+            .tools
+            .iter()
+            .filter(|tool| !definition.disallowed_tools.contains(tool))
+            .all(|name| classify_tool(name, &Value::Null) == ToolCapability::ReadOnly)
+}
+
+pub(super) fn subagent_is_read_only(
+    definition: &SubagentDefinition,
+    permissions: &SessionPermissions,
+    executor: &dyn ToolCommandExecutor,
+) -> Result<bool> {
+    Ok(matches!(
+        executor.confinement(),
+        crate::runtime::tool_command::CommandConfinement::Sandbox(
+            crate::runtime::permissions::SandboxMode::ReadOnly
+        )
+    ) || definition_permission_mode(definition, permission_mode_for(permissions))?
+        == PermissionMode::ReadOnly
+        || definition_has_only_read_only_tools(definition))
+}
+
 #[derive(Clone, Copy)]
 enum SubagentLocation<'a> {
-    ReadOnly,
     Direct(bool),
     Worktree(&'a Path),
 }
@@ -4520,12 +4694,29 @@ async fn drive_child_agent(
             }
         })
     };
+    let mut child_mcp = child_config
+        .mcp
+        .clone()
+        .unwrap_or_else(|| McpClientManager::empty(child_root.to_path_buf()));
     let allowed_tools = if definition.tools.is_empty() {
-        definitions()
+        let edit_pref = crate::runtime::agent::EditToolPreference::for_model(
+            provider.history_identity().2,
+            provider
+                .model_record()
+                .and_then(|record| record.compat.as_ref()),
+        );
+        let mut tools = definitions()
             .into_iter()
-            .filter(|tool| !PARENT_ONLY_TOOL_NAMES.contains(&tool.name.as_str()))
-            .map(|tool| tool.name.to_owned())
-            .collect::<HashSet<_>>()
+            .filter(|tool| {
+                !PARENT_ONLY_TOOL_NAMES.contains(&tool.name.as_str())
+                    && (tool.name != APPLY_PATCH_TOOL_NAME
+                        || edit_pref == crate::runtime::agent::EditToolPreference::ApplyPatch)
+            })
+            .map(|tool| tool.name)
+            .collect::<HashSet<_>>();
+        tools.insert(crate::runtime::computer_use::TOOL_NAME.to_owned());
+        tools.extend(child_mcp.definitions().iter().map(|tool| tool.name.clone()));
+        tools
     } else {
         definition.tools.iter().cloned().collect::<HashSet<_>>()
     };
@@ -4548,7 +4739,7 @@ async fn drive_child_agent(
             worktree_root.display(),
             child_root.display()
         ),
-        SubagentLocation::ReadOnly | SubagentLocation::Direct(true) => format!(
+        SubagentLocation::Direct(true) => format!(
             "Your task working directory is {}. This assignment is read-only.",
             child_root.display()
         ),
@@ -4557,10 +4748,17 @@ async fn drive_child_agent(
             child_root.display()
         ),
     };
-    let system_prompt = format!(
-        "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents.",
-        parent_system_prompt, definition.name, definition.description,
-    );
+    let system_prompt = if definition.tools.is_empty() && definition.disallowed_tools.is_empty() {
+        format!(
+            "{parent_system_prompt}\n\nYou are subagent {:?}. {}\nUse your available tools directly to carry out the assignment thoroughly and report concrete outcomes and evidence. Child agents cannot start subagents.",
+            definition.name, definition.description,
+        )
+    } else {
+        format!(
+            "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents.",
+            parent_system_prompt, definition.name, definition.description,
+        )
+    };
     let system_prompt = if definition.instructions.is_empty() {
         system_prompt
     } else {
@@ -4587,22 +4785,21 @@ async fn drive_child_agent(
     {
         child_permissions.sandbox_authority = Some(child);
     }
-    // A `read-only` definition and the read-only lane, which runs in the parent
-    // working tree instead of an isolated copy, narrow the sandbox instead of
-    // granting the parent's writes.
+    // A `read-only` definition or read-only direct assignment narrows the
+    // sandbox instead of granting the parent's writes.
     let child_permission_mode =
         definition_permission_mode(&definition, permission_mode_for(&child_permissions))?;
-    if permission.read_only_subagents_only && child_permission_mode != PermissionMode::ReadOnly {
+    if permission.read_only_subagents_only
+        && child_permission_mode != PermissionMode::ReadOnly
+        && !definition_has_only_read_only_tools(&definition)
+    {
         bail!(
             "multi-user advisory mode only permits read-only subagents (such as explorer), not {:?}",
             definition.name
         );
     }
     if child_permission_mode == PermissionMode::ReadOnly
-        || matches!(
-            location,
-            SubagentLocation::ReadOnly | SubagentLocation::Direct(true)
-        )
+        || matches!(location, SubagentLocation::Direct(true))
     {
         child_permissions.set_axes(crate::runtime::permissions::PermissionAxes {
             sandbox_mode: crate::runtime::permissions::SandboxMode::ReadOnly,
@@ -4716,7 +4913,6 @@ async fn drive_child_agent(
     let mut child_todos = TodoState::default();
     let mut session_allowed_tools = HashSet::new();
     let mut child_mid_convo = crate::runtime::agent::MidConvoState::default();
-    let mut child_mcp = McpClientManager::empty(child_root.to_path_buf());
     let persist_step = step.cloned();
     // A resumed child keeps the refusals of its earlier run, so it is told if
     // the session's permissions have changed since.
@@ -5194,6 +5390,7 @@ mod plugin_worker_model_tests {
         let (content, failed) = super::run_subagents(
             &json!({
                 "agent": "worker",
+                "isolation": "direct",
                 "task": "say hi",
                 "background": false,
                 "model": "worker-model"
@@ -5220,6 +5417,7 @@ mod plugin_worker_model_tests {
         let (content, failed) = super::run_subagents(
             &json!({
                 "agent": "worker",
+                "isolation": "direct",
                 "task": "say hi",
                 "background": false,
                 "model": "missing-model"

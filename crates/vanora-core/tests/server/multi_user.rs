@@ -568,7 +568,7 @@ async fn targeted_ask_and_owner_only_permission_enforce_author_permissions() {
             Some("call_ask_bob") => sse_tool_call(
                 "call_delegate_explorer",
                 "agent",
-                json!({"agent":"explorer", "task":"Read notes.txt and summarize it."}),
+                json!({"agent":"explorer", "isolation":"direct", "task":"Read notes.txt and summarize it."}),
             ),
             Some("call_delegate_explorer") => sse_text("I asked the explorer to read notes.txt."),
             Some("call_read_notes") => sse_text("notes.txt says hello world."),
@@ -828,7 +828,7 @@ async fn a_guest_who_steers_the_owners_run_limits_the_workers_it_starts() {
                 _ => sse_tool_call(
                     "call_delegate_explorer",
                     "agent",
-                    json!({"agent":"explorer", "task":"Read notes.txt and summarize it."}),
+                    json!({"agent":"explorer", "isolation":"direct", "task":"Read notes.txt and summarize it."}),
                 ),
             },
         }
@@ -950,6 +950,7 @@ async fn multi_user_privacy_denies_secret_files_and_redacts_host_secrets() {
                 "agent",
                 json!({
                     "agent": "explorer",
+                    "isolation": "direct",
                     "task": "Try reading .env and notes.txt."
                 }),
             ),

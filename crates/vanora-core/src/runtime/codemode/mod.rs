@@ -144,6 +144,8 @@ mod tests {
                 origin: None,
                 team: Default::default(),
                 lifecycle: Default::default(),
+                mcp: None,
+                computer_use: None,
             };
             Self {
                 _directory: directory,

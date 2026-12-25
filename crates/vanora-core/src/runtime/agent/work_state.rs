@@ -1047,7 +1047,7 @@ mod tests {
         // Background subagent task_get short-circuits on 2nd consecutive no-progress poll.
         let manager = BackgroundSubagentManager::new();
         let invocation = crate::runtime::subagent_request::parse_subagent_invocation(
-            &json!({"agent": "worker", "task": "work"}),
+            &json!({"agent": "worker", "isolation": "direct", "task": "work"}),
         )
         .unwrap()
         .invocation;

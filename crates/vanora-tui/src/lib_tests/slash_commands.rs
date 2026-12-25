@@ -392,6 +392,7 @@ fn registered_argument_completion_works_for_subcommands_and_aliases() {
         ("/team st", "/team stop"),
         ("/sidebar ", "/sidebar close"),
         ("/role-models expl", "/role-models explorer"),
+        ("/role-models gen", "/role-models general"),
         ("/role-models plan", "/role-models planner"),
         ("/role-models def", "/role-models def"),
     ] {

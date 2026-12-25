@@ -208,7 +208,10 @@ Object.freeze(tools);
 Object.freeze(ALL_TOOLS);
 async function agent(input) {
     __checkToolArity("agent", arguments);
-    const request = typeof input === "string" ? { agent: "default", task: input } : { ...input };
+    if (typeof input !== "object" || input === null || Array.isArray(input)) {
+        throw new TypeError("agent() expects an object with required `agent`, `task`, and `isolation` ('direct' or 'worktree')");
+    }
+    const request = { ...input };
     if (request.background === undefined) request.background = false;
     return tools.agent(request);
 }

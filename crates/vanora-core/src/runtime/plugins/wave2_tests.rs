@@ -1245,7 +1245,10 @@ Inspect plugin.json permissions and verify least-privilege sandboxing.
         "Audits WebAssembly capability manifests and WIT imports."
     );
     assert_eq!(auditor.tools, vec!["read", "grep"]);
-    assert_eq!(auditor.isolation, crate::runtime::SubagentIsolation::None);
+    assert_eq!(
+        auditor.isolation,
+        Some(crate::runtime::SubagentIsolation::None)
+    );
     assert!(auditor.instructions.contains("least-privilege sandboxing"));
 
     let transport = MockTransport::with_responses(vec![anthropic_sse_response(

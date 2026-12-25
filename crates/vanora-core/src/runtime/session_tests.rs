@@ -978,7 +978,7 @@ mod session_initialization_tests {
                     "unknown_nested",
                     "tool_call",
                     json!({"name":"agent","arguments":{
-                        "tasks":[{"agent":"explorer","task":"Inspect","activeForm":"Inspecting"}]
+                        "tasks":[{"agent":"explorer","isolation":"direct","task":"Inspect","activeForm":"Inspecting"}]
                     }}),
                 ),
                 call_tool(
@@ -5123,8 +5123,8 @@ mod session_initialization_tests {
                     "tool_call",
                     json!({"name":"agent", "arguments":{
                         "chain": [
-                            {"agent":"explorer", "task":"First review step"},
-                            {"agent":"explorer", "task":"Continue the review", "context":"fork"}
+                            {"agent":"explorer", "isolation":"direct", "task":"First review step"},
+                            {"agent":"explorer", "isolation":"direct", "task":"Continue the review", "context":"fork"}
                         ]
                     }}),
                 ),
@@ -5225,7 +5225,7 @@ mod session_initialization_tests {
                         return call_tool(
                             "delegate",
                             "tool_call",
-                            json!({"name": "agent", "arguments": {"agent": "worker", "task": "write the file"}}),
+                            json!({"name": "agent", "arguments": {"agent": "worker", "isolation": "worktree", "task": "write the file"}}),
                         );
                     }
                     Some("write") => return completion(json!({"content": "child report"})),

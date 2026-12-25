@@ -487,7 +487,7 @@ pub(crate) async fn run_prompt(
     let mut command_executor = Arc::clone(command_executor);
     let child_privacy = permissions.multi_user_privacy;
     let context = PromptRunContext {
-        computer_use: None,
+        computer_use: subagent_config.computer_use.as_ref(),
         browser: None,
         host_task_desktop_workspace: None,
         provider,
