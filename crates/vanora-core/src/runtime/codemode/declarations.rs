@@ -254,7 +254,7 @@ pub(super) fn tool_output_schema(name: &str) -> Value {
 }
 
 pub(crate) const CODEMODE_DESCRIPTION: &str = concat!(
-    "Run JavaScript in a QuickJS sandbox. Use top-level await and return. No Node, timers or direct network or filesystem access.\n",
+    "Run JavaScript in a QuickJS sandbox to batch, filter, or aggregate 3+ structured tool calls in one round-trip without spawning subagents. Use `agent` or `workflow` instead when work needs separate model reasoning. Top-level await and return; no Node, timers, or direct network or filesystem access.\n",
     "Look up signatures before first use with `await api(\"read\", \"github\", {query: \"release\"})`. ",
     "ALL_TOOLS lists callable tools and their input schemas. `await tools.name(args)` takes one argument object and returns the tool's text or declared result. Omit the argument when the schema accepts an empty object. Await all calls. Catch errors that a script can handle.\n",
     "Emit output with text(value), image(dataUrlOrBlock), console.log or return. Use store(key, value) and load(key) for JSON across calls, and models for classification and image generation. ",

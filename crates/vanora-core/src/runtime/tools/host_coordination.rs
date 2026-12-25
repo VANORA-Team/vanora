@@ -14,7 +14,7 @@ pub(crate) const TOOL_NAME: &str = "host_tasks";
 pub(crate) fn definition() -> ToolSpec {
     ToolSpec {
         name: TOOL_NAME.to_owned(),
-        description: "Lists configured Hosts and their capabilities. Select opens a directory picker and returns a session selection ID and bounded read-only evidence about source and destination. Equal fingerprints establish equality only within the probe scope. Delegate submits the task for user approval in the selected directory as-is. Dispatch does not copy or synchronize code and does not require matching repositories. Status reports progress for a submitted task."
+        description: "Discover, select, delegate, and check status for tasks on configured remote Hosts. `discover` lists configured Hosts and capabilities. `select` opens a directory picker and returns a session selection ID plus bounded read-only evidence (equal fingerprints establish equality only within the probe scope). `delegate` submits the task for user approval in the selected directory as-is without copying or synchronizing code or requiring matching repositories. `status` reports progress for a submitted task."
             .to_owned(),
         input_schema: json!({
             "type": "object",

@@ -202,10 +202,13 @@ rules cannot override a plan-mode refusal.
 ## Tool exposure
 
 Sessions default to `"toolExposure": "compact"`. Core tools such as `read`,
-`bash`, `ps`, `edit`, `write`, `grep` and `find` are available directly. Other
-capabilities are discovered on demand. `tool_search` includes short capability
-hints and connected MCP sources. LSP tools require a trusted local workspace
-with LSP enabled.
+`bash`, `write_stdin`, `ps`, `edit`, `write`, `grep`, and `find` are available
+directly; `goal` is promoted directly while a session goal is active and stays
+deferred otherwise. Other capabilities are discovered on demand. `tool_search`
+groups built-in deferred hints into five categories (`Planning & questions`,
+`Code intelligence & scripted batching`, `Parallel & staged delegation`,
+`Team & cross-session`, and `External, memory & UI`) and lists connected MCP
+sources. LSP tools require a trusted local workspace with LSP enabled.
 
 Search by exact name, by keywords, or by a list such as
 `select:agent,send_message,task_get`. Keyword search ranks names, descriptions,

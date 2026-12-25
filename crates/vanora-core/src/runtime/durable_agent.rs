@@ -387,6 +387,7 @@ impl Runtime {
             &self.tool_dir,
             &state.tool_runtime.permissions,
             state.provider.history_identity().2,
+            state.goal.current().is_some(),
         )?;
 
         let mut tool_specs = catalog.visible(&messages, &state.mcp, None);
@@ -612,6 +613,7 @@ impl Runtime {
                 &self.tool_dir,
                 &state.tool_runtime.permissions,
                 state.provider.history_identity().2,
+                state.goal.current().is_some(),
             )?;
             let visible = catalog.visible(&[], &state.mcp, None);
             let prepared: Result<()> = async {
@@ -892,6 +894,7 @@ fn model_catalog(
     root: &std::path::Path,
     permissions: &SessionPermissions,
     model: &str,
+    has_goal: bool,
 ) -> Result<agent::ModelToolCatalog> {
     let mut catalog = agent::ModelToolCatalog::new(
         mcp,
@@ -911,6 +914,7 @@ fn model_catalog(
     }
     // Durable conversations have neither a Team session ID nor a child run inbox.
     catalog.remove("send_message");
+    catalog.promote_goal_if_present(has_goal);
     catalog.apply_sandbox_tools(permissions, access_review(permissions));
     Ok(catalog.for_turn(root, permissions, false).into_owned())
 }
@@ -1021,11 +1025,8 @@ mod tests {
             Default::default(),
             false,
         );
-        let defaults = model_catalog(&mcp, root.path(), &permissions, "claude-sonnet-4")?.visible(
-            &[],
-            &mcp,
-            None,
-        );
+        let defaults = model_catalog(&mcp, root.path(), &permissions, "claude-sonnet-4", false)?
+            .visible(&[], &mcp, None);
         assert_eq!(
             defaults.specs.iter().any(|tool| tool.name == "web_search"),
             !tools::search_disabled_by_env()
@@ -1038,11 +1039,8 @@ mod tests {
                 .all(|tool| !tool.name.starts_with("team_") && tool.name != "send_message")
         );
         permissions.web_search.set_enabled(false);
-        let disabled = model_catalog(&mcp, root.path(), &permissions, "claude-sonnet-4")?.visible(
-            &[],
-            &mcp,
-            None,
-        );
+        let disabled = model_catalog(&mcp, root.path(), &permissions, "claude-sonnet-4", false)?
+            .visible(&[], &mcp, None);
         assert!(disabled.specs.iter().any(|tool| tool.name == "web_fetch"));
         assert!(disabled.specs.iter().any(|tool| tool.name == "codemode"));
         assert!(disabled.specs.iter().all(|tool| tool.name != "web_search"));
