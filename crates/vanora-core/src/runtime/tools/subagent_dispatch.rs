@@ -292,6 +292,11 @@ async fn execute_scoped_task(
         }
         let target_workspace =
             workspace.local_for_workflow_step(&scope.path, scope.path.starts_with(&parent))?;
+        let target_workspace = if workspace.has_read_tracking() {
+            target_workspace.with_read_tracking()
+        } else {
+            target_workspace
+        };
         if target_workspace.local_root().as_deref() != Some(scope.path.as_path()) {
             bail!("target directory changed after authorization");
         }
@@ -328,10 +333,15 @@ async fn execute_scoped_task(
         let result = async {
             let (cwd, child_workspace, executor, location) = match &isolated {
                 Some(isolated) => {
-                    let (cwd, workspace) = isolated.task_workspace(None).await?;
+                    let (cwd, child_workspace) = isolated.task_workspace(None).await?;
+                    let child_workspace = if workspace.has_read_tracking() {
+                        child_workspace.with_read_tracking()
+                    } else {
+                        child_workspace
+                    };
                     (
                         cwd,
-                        workspace,
+                        child_workspace,
                         Arc::clone(isolated.command_executor()),
                         SubagentLocation::Worktree(isolated.worktree_root()),
                     )

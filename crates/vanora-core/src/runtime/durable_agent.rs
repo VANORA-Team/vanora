@@ -353,6 +353,17 @@ impl Runtime {
             .await?;
         let mut state = conversation.lock().await;
         let messages = transcript_messages(&request.transcript)?;
+        if state.last_messages.len() > messages.len() {
+            state
+                .tool_runtime
+                .workspace
+                .reset_read_state(!messages.is_empty());
+        }
+        state
+            .tool_runtime
+            .workspace
+            .ensure_read_state_seeded(&messages)
+            .await;
         // MCP definitions are only known after the connection attempt, so the
         // tool loadout is computed afterwards, matching the interactive loop.
         let state = &mut *state;
@@ -566,6 +577,11 @@ impl Runtime {
         state
             .mcp
             .connect(&state.tool_runtime.permissions, None)
+            .await;
+        state
+            .tool_runtime
+            .workspace
+            .ensure_read_state_seeded(&state.last_messages)
             .await;
         let original = model::ToolCall {
             id: call.id,

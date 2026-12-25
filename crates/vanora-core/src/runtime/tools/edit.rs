@@ -6,9 +6,13 @@ use super::{
     string_arg,
     write::{editor_diff, write_file_with_guard},
 };
-use crate::runtime::{AgentEvent, CancellationToken, tool_fs::ToolWorkspace};
+use crate::runtime::{
+    AgentEvent, CancellationToken,
+    tool_fs::{EditReadStatus, ToolWorkspace},
+};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::ops::Range;
 use unicode_normalization::UnicodeNormalization;
 
@@ -53,6 +57,13 @@ pub(super) async fn edit_file(
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
+    let edit_status = if workspace.has_read_tracking() {
+        let current_sha256: [u8; 32] = Sha256::digest(raw_content.as_bytes()).into();
+        workspace.check_targeted_edit(&path, current_sha256)?
+    } else {
+        EditReadStatus::Untracked
+    };
+    let disk_note = disk_changed_suffix(edit_status);
     let (bom, edit_content) = raw_content
         .strip_prefix('\u{feff}')
         .map_or(("", raw_content.as_str()), |content| ("\u{feff}", content));
@@ -86,11 +97,11 @@ pub(super) async fn edit_file(
             if fuzzy_count > 1 {
                 if edits.len() == 1 {
                     bail!(
-                        "Found {fuzzy_count} occurrences of the text in {path_arg}. The text must be unique."
+                        "Found {fuzzy_count} occurrences of the text in {path_arg}. The text must be unique.{disk_note}"
                     );
                 }
                 bail!(
-                    "Found {fuzzy_count} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique."
+                    "Found {fuzzy_count} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique.{disk_note}"
                 );
             }
             (index, old_text.len())
@@ -103,22 +114,22 @@ pub(super) async fn edit_file(
             let Some(fuzzy_start) = fuzzy_match else {
                 if edits.len() == 1 {
                     bail!(
-                        "Could not find the exact text in {path_arg}. The old text must match exactly including all whitespace and newlines."
+                        "Could not find the exact text in {path_arg}. The old text must match exactly including all whitespace and newlines.{disk_note}"
                     );
                 }
                 bail!(
-                    "Could not find edits[{edit_index}] in {path_arg}. The oldText must match exactly including all whitespace and newlines."
+                    "Could not find edits[{edit_index}] in {path_arg}. The oldText must match exactly including all whitespace and newlines.{disk_note}"
                 );
             };
             let occurrences = count_overlapping_occurrences(&fuzzy.text, &fuzzy_old_text);
             if occurrences > 1 {
                 if edits.len() == 1 {
                     bail!(
-                        "Found {occurrences} occurrences of the text in {path_arg}. The text must be unique."
+                        "Found {occurrences} occurrences of the text in {path_arg}. The text must be unique.{disk_note}"
                     );
                 }
                 bail!(
-                    "Found {occurrences} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique."
+                    "Found {occurrences} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique.{disk_note}"
                 );
             }
             let fuzzy_end = fuzzy_start + fuzzy_old_text.len();
@@ -207,15 +218,23 @@ pub(super) async fn edit_file(
     {
         detail.extend(editor_diff.clone());
     }
+    let updated_bytes = updated_content.into_bytes();
+    // Hash before moving the buffer into the write worker to avoid cloning it.
+    let updated_sha256: Option<[u8; 32]> = workspace
+        .has_read_tracking()
+        .then(|| Sha256::digest(&updated_bytes).into());
     write_file_with_guard(
         workspace,
         &path,
-        updated_content.into_bytes(),
+        updated_bytes,
         write_guard,
         cancellation,
         false,
     )
     .await?;
+    if let Some(sha256) = updated_sha256 {
+        workspace.record_full_read(&path, sha256);
+    }
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
@@ -226,6 +245,14 @@ pub(super) async fn edit_file(
         ),
         details,
     })
+}
+
+fn disk_changed_suffix(status: EditReadStatus) -> &'static str {
+    if status == EditReadStatus::ExternalDiskChange {
+        " The file changed on disk since your last read; re-read it with `read` before retrying."
+    } else {
+        ""
+    }
 }
 
 /// Text used for edit matching, with normalized byte offsets mapped back to the
@@ -1311,6 +1338,73 @@ mod tests {
         };
         assert!(error.to_string().contains("must be unique"), "{error:#}");
         assert_eq!(std::fs::read_to_string(&file)?, "aaa\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_state_guards_unread_and_handles_external_disk_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("doc.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n")?;
+        let workspace = ToolWorkspace::local(dir.path())?.with_read_tracking();
+        let cancellation = CancellationToken::new();
+
+        // Unread file is blocked before matching oldText.
+        let err = match edit_file(
+            &json!({"path": "doc.txt", "oldText": "beta", "newText": "BETA"}),
+            "edit-unread",
+            &workspace,
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("unread edit should fail"),
+        };
+        assert!(err.to_string().contains("has not been read"), "{err:#}");
+
+        // Record initial read, then change a non-overlapping line externally.
+        let resolved = workspace.resolve_for_read("doc.txt").await?;
+        workspace.record_full_read(&resolved, Sha256::digest(b"alpha\nbeta\ngamma\n").into());
+        std::fs::write(&file, "ALPHA\nbeta\ngamma\n")?;
+
+        // Unique match applies silently with zero trailing warning and updates digest.
+        let output = edit_file(
+            &json!({"path": "doc.txt", "oldText": "beta", "newText": "BETA"}),
+            "edit-silent",
+            &workspace,
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await?;
+        assert_eq!(
+            output.content,
+            "Successfully replaced 1 block(s) in doc.txt."
+        );
+        let after = "ALPHA\nBETA\ngamma\n";
+        assert_eq!(std::fs::read_to_string(&file)?, after);
+        assert_eq!(
+            workspace.check_targeted_edit(&resolved, Sha256::digest(after.as_bytes()).into())?,
+            EditReadStatus::Fresh
+        );
+
+        // Overlapping external change enriches mismatch error with disk-change guidance.
+        std::fs::write(&file, "ALPHA\nCONFLICT\ngamma\n")?;
+        let err = match edit_file(
+            &json!({"path": "doc.txt", "oldText": "BETA", "newText": "BETA2"}),
+            "edit-conflict",
+            &workspace,
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("overlapping external edit should fail"),
+        };
+        assert!(err.to_string().contains("changed on disk"), "{err:#}");
+        assert!(err.to_string().contains("re-read"), "{err:#}");
         Ok(())
     }
 }

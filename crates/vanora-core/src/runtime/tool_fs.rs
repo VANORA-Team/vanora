@@ -8,6 +8,7 @@
 mod linux_task_files;
 mod local;
 mod paths;
+mod read_state;
 #[cfg(unix)]
 mod verified_io;
 mod workspace;
@@ -30,6 +31,7 @@ pub(crate) use paths::{
     PathNotFound, resolved_workspace_path, task_path_within_checkout,
     workspace_relative_absolute_path,
 };
+pub(crate) use read_state::{EditReadStatus, stream_existing_file_sha256};
 pub use workspace::ToolWorkspace;
 
 #[cfg(test)]

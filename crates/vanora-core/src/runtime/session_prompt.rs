@@ -608,6 +608,8 @@ impl AgentSession {
                 .clear_retry_error(persistence.id, EntryId::from_uuid(target))?;
             let (messages, exclusions, ..) = decode_persisted_session(&snapshot)?;
             self.messages = messages;
+            self.tool_workspace
+                .reset_read_state(!self.messages.is_empty());
             self.retry_excluded_messages = exclusions;
             self.invalidate_context_usage();
             persistence.remember_index(snapshot.entries.len(), snapshot.active_leaf);

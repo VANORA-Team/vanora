@@ -71,15 +71,20 @@ pub(super) async fn read_file(
     if let Some(mime_type) =
         crate::runtime::tool_image::detect_supported_image_mime_type(&sniffed_bytes)
     {
-        return read_image_file(
+        let (output, image_sha256) = read_image_file(
             reader,
             &sniffed_bytes,
             remaining,
             mime_type,
             model_image_resize,
             cancellation,
+            workspace.has_read_tracking(),
         )
-        .await;
+        .await?;
+        if let Some(sha256) = image_sha256 {
+            workspace.record_full_read(&path, sha256);
+        }
+        return Ok(output);
     }
     let editor_snapshot = workspace
         .editor_file_snapshot(&path, file_size_at_open, &sniffed_bytes, cancellation)
@@ -93,7 +98,10 @@ pub(super) async fn read_file(
             read_file_prefix(&mut reader, &mut remaining, path.as_str(), cancellation).await?;
     }
 
-    let (selection, total_file_lines) = if let Some(limit) = limit.filter(|limit| *limit < 0.0) {
+    let track_reads = workspace.has_read_tracking();
+    let (selection, total_file_lines, file_sha256) = if let Some(limit) =
+        limit.filter(|limit| *limit < 0.0)
+    {
         // Pi uses whole-file Array.slice semantics for negative limits. Count once, then reopen
         // and retain only the selected bounded prefix so large files stay streaming and cancellable.
         let mut count_selection = ReadSelection::new(0, u64::MAX);
@@ -163,25 +171,25 @@ pub(super) async fn read_file(
                 "File changed while applying a negative read limit. The range no longer describes a consistent snapshot."
             );
         }
-        (selection, total_file_lines)
+        (selection, total_file_lines, Some(second_digest))
     } else {
         let end_line = limit.map_or(u64::MAX, |limit| {
             pi_nonnegative_slice_end_index(start_line_raw + limit)
         });
         let mut selection = ReadSelection::new(start_line, end_line);
-        read_text_selection(
+        let digest = read_text_selection(
             &mut reader,
             &mut remaining,
             &sniffed_bytes,
             &mut selection,
             path.as_str(),
             cancellation,
-            false,
+            track_reads,
         )
         .await?;
         let total_file_lines = selection.total_file_lines();
         ensure_read_offset_in_bounds(offset, start_line_raw, total_file_lines)?;
-        (selection, total_file_lines)
+        (selection, total_file_lines, digest)
     };
 
     let truncation = selection.truncate();
@@ -204,6 +212,18 @@ pub(super) async fn read_file(
     }
 
     if truncation.truncated {
+        if let Some(sha256) = file_sha256 {
+            let read_start = start_line as usize;
+            let read_end = read_start.saturating_add(truncation.output_lines);
+            workspace.record_read_range(
+                &path,
+                sha256,
+                read_start,
+                read_end,
+                total_file_lines as usize,
+                false,
+            );
+        }
         let end_line_display = start_line_display + truncation.output_lines as f64 - 1.0;
         let next_offset = end_line_display + 1.0;
         let notice = if truncation.by_lines {
@@ -239,6 +259,19 @@ pub(super) async fn read_file(
             (start_line_raw + limit).min(total_file_lines as f64) - start_line_raw;
         let user_end_line = start_line_raw + user_limited_lines;
         if user_end_line < total_file_lines as f64 {
+            if let Some(sha256) = file_sha256 {
+                let read_start = start_line as usize;
+                let read_end = (user_end_line.max(start_line_raw).trunc() as usize)
+                    .min(total_file_lines as usize);
+                workspace.record_read_range(
+                    &path,
+                    sha256,
+                    read_start,
+                    read_end,
+                    total_file_lines as usize,
+                    false,
+                );
+            }
             let remaining = total_file_lines as f64 - user_end_line;
             let next_offset = user_end_line + 1.0;
             return Ok(ReadFileOutput::text(format!(
@@ -246,6 +279,25 @@ pub(super) async fn read_file(
                 truncation.content
             )));
         }
+    }
+
+    if let Some(sha256) = file_sha256 {
+        let is_negative_limit = limit.is_some_and(|limit| limit < 0.0);
+        let read_start = start_line as usize;
+        let read_end = if is_negative_limit {
+            read_start.saturating_add(truncation.output_lines)
+        } else {
+            total_file_lines as usize
+        };
+        let complete_file = !is_negative_limit && start_line == 0;
+        workspace.record_read_range(
+            &path,
+            sha256,
+            read_start,
+            read_end,
+            total_file_lines as usize,
+            complete_file,
+        );
     }
 
     Ok(ReadFileOutput::text(truncation.content))
@@ -403,7 +455,8 @@ async fn read_image_file(
     mime_type: &str,
     model_image_resize: Option<&crate::runtime::ModelImageResizeOptions>,
     cancellation: &CancellationToken,
-) -> Result<ReadFileOutput> {
+    track_digest: bool,
+) -> Result<(ReadFileOutput, Option<[u8; 32]>)> {
     let mut bytes = Vec::with_capacity(sniffed_bytes.len().min(MAX_READ_IMAGE_SOURCE_BYTES));
     bytes.extend_from_slice(sniffed_bytes);
     if bytes.len() > MAX_READ_IMAGE_SOURCE_BYTES
@@ -411,9 +464,12 @@ async fn read_image_file(
             (bytes.len() as u64).saturating_add(remaining) > MAX_READ_IMAGE_SOURCE_BYTES as u64
         })
     {
-        return Ok(omitted_image_output(
-            mime_type,
-            "[Image omitted: source exceeds the 32 MiB read limit.]",
+        return Ok((
+            omitted_image_output(
+                mime_type,
+                "[Image omitted: source exceeds the 32 MiB read limit.]",
+            ),
+            None,
         ));
     }
 
@@ -444,13 +500,17 @@ async fn read_image_file(
         }
         bytes.extend_from_slice(&buffer[..bytes_read]);
         if bytes.len() > MAX_READ_IMAGE_SOURCE_BYTES {
-            return Ok(omitted_image_output(
-                mime_type,
-                "[Image omitted: source exceeds the 32 MiB read limit.]",
+            return Ok((
+                omitted_image_output(
+                    mime_type,
+                    "[Image omitted: source exceeds the 32 MiB read limit.]",
+                ),
+                None,
             ));
         }
     }
 
+    let image_sha256: Option<[u8; 32]> = track_digest.then(|| Sha256::digest(&bytes).into());
     let mime_type = mime_type.to_owned();
     let worker_mime_type = mime_type.clone();
     let model_image_resize = model_image_resize.cloned();
@@ -470,20 +530,26 @@ async fn read_image_file(
                 text.push('\n');
                 text.push_str(&image.hints.join("\n"));
             }
-            Ok(ReadFileOutput {
-                content: text,
-                content_blocks: vec![PiInputContent::Image(
-                    crate::runtime::model::PiImageContent {
-                        data: image.data,
-                        mime_type: image.mime_type,
-                    },
-                )],
-                details: None,
-            })
+            Ok((
+                ReadFileOutput {
+                    content: text,
+                    content_blocks: vec![PiInputContent::Image(
+                        crate::runtime::model::PiImageContent {
+                            data: image.data,
+                            mime_type: image.mime_type,
+                        },
+                    )],
+                    details: None,
+                },
+                image_sha256,
+            ))
         }
-        Err(_) => Ok(omitted_image_output(
-            &mime_type,
-            "[Image omitted: could not be converted to a supported inline image format.]",
+        Err(_) => Ok((
+            omitted_image_output(
+                &mime_type,
+                "[Image omitted: could not be converted to a supported inline image format.]",
+            ),
+            None,
         )),
     }
 }
@@ -743,5 +809,66 @@ impl LossyUtf8Length {
             self.pending.clear();
         }
         self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn chunked_reads_promote_full_read_and_single_oversized_line_is_not_recorded()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("lines.txt");
+        let content = "line1\nline2\nline3\nline4";
+        std::fs::write(&file, content)?;
+        let digest: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+
+        let workspace = ToolWorkspace::local(dir.path())?.with_read_tracking();
+        let resolved = workspace.resolve_for_read("lines.txt").await?;
+        let cancellation = CancellationToken::new();
+
+        // First half only: partial read blocks full overwrite.
+        read_file(
+            &json!({"path": "lines.txt", "offset": 1, "limit": 2}),
+            &workspace,
+            None,
+            &cancellation,
+        )
+        .await?;
+        assert!(workspace.check_full_overwrite(&resolved, digest).is_err());
+
+        // Second half completes coverage of the whole file and promotes full_read.
+        read_file(
+            &json!({"path": "lines.txt", "offset": 3, "limit": 2}),
+            &workspace,
+            None,
+            &cancellation,
+        )
+        .await?;
+        workspace.check_full_overwrite(&resolved, digest)?;
+
+        // Single line exceeding MAX_READ_OUTPUT_BYTES must not be recorded as read.
+        let huge = dir.path().join("huge.txt");
+        let huge_content = "x".repeat(MAX_READ_OUTPUT_BYTES + 128);
+        std::fs::write(&huge, &huge_content)?;
+        let huge_digest: [u8; 32] = Sha256::digest(huge_content.as_bytes()).into();
+        let huge_resolved = workspace.resolve_for_read("huge.txt").await?;
+        let output = read_file(
+            &json!({"path": "huge.txt"}),
+            &workspace,
+            None,
+            &cancellation,
+        )
+        .await?;
+        assert!(output.content.contains("exceeds"), "{}", output.content);
+        assert!(
+            workspace
+                .check_targeted_edit(&huge_resolved, huge_digest)
+                .is_err()
+        );
+        Ok(())
     }
 }
