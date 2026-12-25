@@ -325,6 +325,11 @@ impl BackgroundInputSender {
         });
         true
     }
+
+    /// Spawn a task tied to the session's runtime without counting as background work.
+    pub(crate) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        drop(self.runtime.spawn(future));
+    }
 }
 
 struct BackgroundTaskGuard(BackgroundInputSender);

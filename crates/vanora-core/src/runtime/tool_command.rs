@@ -27,7 +27,7 @@ use tokio::{
 };
 
 use crate::runtime::{
-    CancellationToken,
+    BackgroundInput, CancellationToken,
     queue::BackgroundInputSender,
     subagent_workspace::REDIRECTING_GIT_VARIABLES,
     tool_fs::ToolPath,
@@ -71,6 +71,9 @@ const PROCESS_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const CURSOR_POSITION_QUERY: &[u8] = b"\x1b[6n";
 /// The answer Vanora gives as the terminal: the top left corner.
 const CURSOR_POSITION_REPLY: &[u8] = b"\x1b[1;1R";
+/// How long a watched background command may stay silent before the session is
+/// woken to check on it again.
+pub(crate) const BACKGROUND_CHECK_IN_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// How long a Windows pseudoconsole stays open after its command exits, so
 /// it can pass on the command's last output before it closes.
 #[cfg(windows)]
@@ -249,6 +252,18 @@ impl FailureNote {
 pub struct ToolCommandCompletion {
     pub(crate) target: BackgroundInputSender,
     pub(crate) failure_note: FailureNote,
+    /// When the caller expects the command to finish, used for the first
+    /// background check-in. Later check-ins are always ten minutes apart.
+    pub(crate) expected_wait: Option<Duration>,
+}
+
+fn check_in_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{} minutes", seconds / 60)
+    } else {
+        format!("{seconds} seconds")
+    }
 }
 
 impl ToolCommandCompletion {
@@ -262,9 +277,11 @@ impl ToolCommandCompletion {
         let Self {
             target,
             failure_note,
+            expected_wait,
         } = self;
         let watched_id = id.clone();
         let watched_tracker = tracker.clone();
+        let watchdog = target.clone();
         let watched = target.watch(async move {
             let (exit_code, timed_out) = exit.await;
             let (output, output_truncated) = tracker.retained_output(&id);
@@ -279,6 +296,33 @@ impl ToolCommandCompletion {
         });
         if watched {
             watched_tracker.mark_completion_watched(&watched_id);
+            let first_delay = expected_wait
+                .unwrap_or(BACKGROUND_CHECK_IN_INTERVAL)
+                .min(BACKGROUND_CHECK_IN_INTERVAL);
+            let sender = watchdog.clone();
+            watchdog.spawn(async move {
+                let mut elapsed = Duration::ZERO;
+                let mut delay = first_delay;
+                loop {
+                    tokio::time::sleep(delay).await;
+                    elapsed += delay;
+                    if !watched_tracker.is_completion_watched(&watched_id) {
+                        break;
+                    }
+                    let message = format!(
+                        "Background bash session {watched_id} is still running after {}. Use write_stdin to read its output, send input, or terminate it; it will be checked again in {} if it is still running.",
+                        check_in_duration(elapsed),
+                        check_in_duration(BACKGROUND_CHECK_IN_INTERVAL),
+                    );
+                    if sender
+                        .send(BackgroundInput::Notification(message))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    delay = BACKGROUND_CHECK_IN_INTERVAL;
+                }
+            });
         }
         watched
     }
@@ -2886,6 +2930,59 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn watched_process_check_ins_follow_expected_time_then_ten_minutes() -> Result<()> {
+        let queue = crate::runtime::queue::AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        let target = queue.background_sender().context("background input")?;
+        let tracker = BackgroundProcessTracker::default();
+        tracker.register("cmd-test-0", "sleep 1000", "/repo");
+        let completion = ToolCommandCompletion {
+            target,
+            failure_note: FailureNote::default(),
+            expected_wait: Some(Duration::from_secs(120)),
+        };
+        assert!(completion.watch(
+            "cmd-test-0".to_owned(),
+            tracker.clone(),
+            std::future::pending::<(Option<i32>, bool)>(),
+        ));
+        tokio::time::advance(Duration::from_secs(119)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), queue.next_background_input())
+                .await
+                .is_err()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let first = queue.next_background_input().await;
+        assert!(
+            matches!(first, BackgroundInput::Notification(ref text)
+                if text.contains("cmd-test-0") && text.contains("after 2 minutes")),
+            "{first:?}"
+        );
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), queue.next_background_input())
+                .await
+                .is_err()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let second = queue.next_background_input().await;
+        assert!(
+            matches!(second, BackgroundInput::Notification(ref text)
+                if text.contains("after 12 minutes")),
+            "{second:?}"
+        );
+        tracker.record_exit("cmd-test-0", Some(0), false);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), queue.next_background_input())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[cfg(any(unix, windows))]
     async fn wait_for_session_state(

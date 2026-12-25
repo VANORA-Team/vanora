@@ -1360,6 +1360,7 @@ async fn register_process_completion(
     executor: &dyn ToolCommandExecutor,
     queue: Option<&AgentQueueHandle>,
     failure_note: FailureNote,
+    expected_wait: Option<Duration>,
 ) {
     let Some(details) = result
         .details
@@ -1380,6 +1381,7 @@ async fn register_process_completion(
             ToolCommandCompletion {
                 target,
                 failure_note,
+                expected_wait,
             },
         )
         .await
@@ -1896,7 +1898,9 @@ impl AuthorizedCall {
         let failure_note = self.sandbox_note(executor);
         bash::explain_exit(&mut result, &failure_note);
         self.record_bash_session(&result, &failure_note);
-        register_process_completion(&mut result, executor, queue, failure_note).await;
+        let expected_wait = bash::bash_expected_wait(&self.call.input).ok().flatten();
+        register_process_completion(&mut result, executor, queue, failure_note, expected_wait)
+            .await;
         finalize_tool_result(result)
     }
 
@@ -1959,7 +1963,13 @@ fn session_permission_key(
         // These fields describe the requested approval but do not affect execution.
         args.remove("justification");
         args.remove("prefixRule");
-        for field in ["desktopSessionId", "timeout", "yieldMs", "tty"] {
+        for field in [
+            "desktopSessionId",
+            "timeout",
+            "yieldMs",
+            "expectedMs",
+            "tty",
+        ] {
             if args.get(field).is_some_and(Value::is_null) {
                 args.remove(field);
             }

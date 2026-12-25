@@ -64,6 +64,10 @@ const BASH_YIELD_MIN_MS: u64 = 250;
 
 const BASH_YIELD_POLL: Duration = Duration::from_millis(100);
 
+const BASH_EXPECTED_MIN_MS: u64 = 1_000;
+
+const BASH_EXPECTED_MAX_MS: u64 = 10 * 60 * 1_000;
+
 pub(crate) fn bash_desktop_session_id(input: &Value) -> Result<Option<&str>> {
     match input.get("desktopSessionId") {
         None | Some(Value::Null) => Ok(None),
@@ -96,6 +100,7 @@ pub(super) fn validate_arguments(input: &Value) -> Result<BashArguments<'_>> {
                 | "desktopSessionId"
                 | "timeout"
                 | "yieldMs"
+                | "expectedMs"
                 | "tty"
                 | "sandboxPermissions"
                 | "justification"
@@ -109,6 +114,7 @@ pub(super) fn validate_arguments(input: &Value) -> Result<BashArguments<'_>> {
         bail!("command must be a non-empty string without NUL bytes");
     }
     let desktop_session = bash_desktop_session_id(input)?;
+    let _expected_wait = bash_expected_wait(input)?;
     if let Some(prefix) = input.get("prefixRule").filter(|value| !value.is_null())
         && !prefix.as_array().is_some_and(|words| {
             (2..=8).contains(&words.len()) && words.iter().all(Value::is_string)
@@ -787,6 +793,27 @@ fn bash_yield(input: &Value) -> Result<Duration> {
     }
 }
 
+/// When the caller expects the command to finish, in milliseconds. A
+/// backgrounded command's first check-in uses this; it is capped at ten minutes.
+pub(super) fn bash_expected_wait(input: &Value) -> Result<Option<Duration>> {
+    match input.get("expectedMs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let milliseconds = value.as_u64().with_context(|| {
+                format!(
+                    "bash field `expectedMs` must be an integer from {BASH_EXPECTED_MIN_MS} to {BASH_EXPECTED_MAX_MS}"
+                )
+            })?;
+            if !(BASH_EXPECTED_MIN_MS..=BASH_EXPECTED_MAX_MS).contains(&milliseconds) {
+                bail!(
+                    "bash field `expectedMs` must be from {BASH_EXPECTED_MIN_MS} to {BASH_EXPECTED_MAX_MS}"
+                );
+            }
+            Ok(Some(Duration::from_millis(milliseconds)))
+        }
+    }
+}
+
 fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
     ToolResult {
         content,
@@ -1265,6 +1292,25 @@ impl LossyUtf8Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expected_wait_is_bounded_and_optional() {
+        assert_eq!(
+            bash_expected_wait(&json!({"command":"true"})).unwrap(),
+            None
+        );
+        assert_eq!(
+            bash_expected_wait(&json!({"command":"true","expectedMs":1000})).unwrap(),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            bash_expected_wait(&json!({"command":"true","expectedMs":600000})).unwrap(),
+            Some(Duration::from_secs(600))
+        );
+        assert!(bash_expected_wait(&json!({"command":"true","expectedMs":999})).is_err());
+        assert!(bash_expected_wait(&json!({"command":"true","expectedMs":600001})).is_err());
+        assert!(validate_arguments(&json!({"command":"true","expectedMs":120000})).is_ok());
+    }
 
     #[test]
     fn structured_output_keeps_the_head_and_a_char_aligned_tail() {

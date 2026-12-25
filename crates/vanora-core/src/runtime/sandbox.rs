@@ -2595,6 +2595,7 @@ mod tests {
         let completion = ToolCommandCompletion {
             target: queue.background_sender().context("background input")?,
             failure_note: Default::default(),
+            expected_wait: None,
         };
         assert!(
             executor

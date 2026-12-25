@@ -1458,7 +1458,14 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         &mut emit,
     )
     .await?;
-    register_process_completion(&mut start, &executor, Some(&queue), Default::default()).await;
+    register_process_completion(
+        &mut start,
+        &executor,
+        Some(&queue),
+        Default::default(),
+        None,
+    )
+    .await;
     assert!(start.content.contains(BACKGROUND_COMPLETION_GUIDANCE));
     let details = start.details.unwrap();
     assert_eq!(details["completionNotification"], true);
@@ -1639,6 +1646,7 @@ async fn steering_releases_stdin_reads_without_replaying_input() -> Result<()> {
                 ToolCommandCompletion {
                     target: queue.background_sender().unwrap(),
                     failure_note: Default::default(),
+                    expected_wait: None,
                 }
             )
             .await?
