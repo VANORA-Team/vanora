@@ -391,7 +391,7 @@ impl TurnEvents {
                 self.permission_interaction(
                     session_id,
                     id,
-                    "exit_plan_mode",
+                    "plan_approval",
                     plan,
                     &Value::Null,
                     options,
@@ -739,7 +739,7 @@ fn tool_call(cwd: &Path, id: &str, name: &str, input: &Value) -> Value {
         "bash" | "write_stdin" | "process" => "execute",
         "find" | "grep" | "web_search" | "lsp" => "search",
         "todo" | "goal" => "think",
-        "exit_plan_mode" => "switch_mode",
+        "plan_approval" => "switch_mode",
         _ => "other",
     };
     let mut declaration = json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": name, "kind": kind, "status": "pending"});

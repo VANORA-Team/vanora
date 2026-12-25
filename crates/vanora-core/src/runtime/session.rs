@@ -296,7 +296,7 @@ pub(crate) fn plan_system_prompt(base: &str, active: bool) -> String {
         return base.to_owned();
     }
     format!(
-        "{base}\n\n<plan_mode>\nPlan mode is active. Investigate and produce a complete implementation plan. Do not edit files, run side-effecting commands, or change external state. exit_plan_mode presents a completed plan for the user to approve, keep planning, or reject.\n</plan_mode>"
+        "{base}\n\n<plan_mode>\nPlan mode is active. Investigate and produce a complete implementation plan without editing files, running side-effecting commands, or changing external state. For normal questions or discussion, reply in plain text. When your plan is ready for user approval, wrap the final plan in `<proposed_plan>...</proposed_plan>` tags.\n</plan_mode>"
     )
 }
 
@@ -2579,9 +2579,10 @@ impl AgentSession {
 
     /// Apply a frontend-requested plan-mode mutation outside a model turn.
     ///
-    /// `/plan` toggles read-only planning. `/plan on` enters it and `/plan off`
-    /// leaves it. The `exit_plan_mode` tool is the only path that presents a
-    /// plan for approval, so this method never silently adopts a plan.
+    /// `/plan` toggles read-only planning; `/plan on` enters it and `/plan off`
+    /// leaves it. Submitting a `<proposed_plan>...</proposed_plan>` block in
+    /// plan mode is the path that presents a plan for approval, so this method
+    /// never silently adopts a plan.
     pub fn apply_plan_action(&mut self, input: &serde_json::Value) -> Result<PlanState> {
         let action = input
             .get("action")

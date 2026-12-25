@@ -440,7 +440,6 @@ fn list_tools_sync(workspace: PathBuf, plugins: Arc<PluginManager>) -> Result<Va
         "browser_use",
         "codemode",
         "create_preview",
-        "exit_plan_mode",
         "host_tasks",
         "image_generate",
         "lsp",

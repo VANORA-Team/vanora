@@ -41,6 +41,124 @@ const NEXT_GUIDANCE: &str = "Then start every step whose inputs are ready.";
 const PARALLEL_GUIDANCE: &str = " Steps that do not depend on each other can run at the same time, as one agent tasks batch or \
      another workflow, while you continue with something else.";
 
+const PROPOSED_PLAN_OPEN: &str = "<proposed_plan>";
+const PROPOSED_PLAN_CLOSE: &str = "</proposed_plan>";
+
+const STOP_GUIDANCE: &str = "The turn ended with these steps open. Continue with them now, or update the checklist if they are done \
+     or no longer needed. If you are waiting for the user's answer or approval, do not go ahead without it: \
+     end the turn again.";
+
+/// An unsettled subagent worktree delivery awaiting `agent_workspaces`.
+type UnsettledDelivery = (String, SubagentDeliveryState, String, Option<String>);
+
+/// Return the trimmed body of the last non-empty, closed
+/// `<proposed_plan>...</proposed_plan>` block outside fenced code blocks and
+/// inline code spans.
+pub(crate) fn extract_proposed_plan(text: &str) -> Option<String> {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut open_start: Option<usize> = None;
+    let mut last_plan: Option<String> = None;
+    let mut line_offset = 0;
+
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        let bytes = content.as_bytes();
+
+        if let Some((fence_byte, fence_len)) = fence {
+            if is_closing_fence(bytes, fence_byte, fence_len) {
+                fence = None;
+            }
+            line_offset += line.len();
+            continue;
+        }
+        if let Some(opening) = opening_fence(bytes) {
+            fence = Some(opening);
+            line_offset += line.len();
+            continue;
+        }
+
+        let mut pos = 0;
+        while pos < bytes.len() {
+            if bytes[pos] == b'`' {
+                let run_len = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
+                if let Some(end) = find_closing_backticks(bytes, pos + run_len, run_len) {
+                    pos = end;
+                    continue;
+                }
+                pos += run_len;
+                continue;
+            }
+            if open_start.is_none() && content[pos..].starts_with(PROPOSED_PLAN_OPEN) {
+                open_start = Some(line_offset + pos + PROPOSED_PLAN_OPEN.len());
+                pos += PROPOSED_PLAN_OPEN.len();
+                continue;
+            }
+            if let Some(start) = open_start
+                && content[pos..].starts_with(PROPOSED_PLAN_CLOSE)
+            {
+                let candidate = text[start..line_offset + pos].trim();
+                if !candidate.is_empty() {
+                    last_plan = Some(candidate.to_owned());
+                }
+                open_start = None;
+                pos += PROPOSED_PLAN_CLOSE.len();
+                continue;
+            }
+            pos += content[pos..].chars().next().map_or(1, char::len_utf8);
+        }
+
+        line_offset += line.len();
+    }
+
+    last_plan
+}
+
+fn skip_fence_indent(bytes: &[u8]) -> &[u8] {
+    let spaces = bytes.iter().take(3).take_while(|&&b| b == b' ').count();
+    &bytes[spaces..]
+}
+
+fn opening_fence(bytes: &[u8]) -> Option<(u8, usize)> {
+    let rest = skip_fence_indent(bytes);
+    let &first = rest.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = rest.iter().take_while(|&&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    // CommonMark forbids backticks in the info string of a backtick fence.
+    if first == b'`' && rest[len..].contains(&b'`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn is_closing_fence(bytes: &[u8], fence_byte: u8, min_len: usize) -> bool {
+    let rest = skip_fence_indent(bytes);
+    let len = rest.iter().take_while(|&&b| b == fence_byte).count();
+    len >= min_len && rest[len..].iter().all(|b| b.is_ascii_whitespace())
+}
+
+fn find_closing_backticks(bytes: &[u8], start: usize, run_len: usize) -> Option<usize> {
+    let mut pos = start;
+    while pos < bytes.len() {
+        if bytes[pos] == b'`' {
+            let len = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
+            if len == run_len {
+                return Some(pos + len);
+            }
+            pos += len;
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum PollTarget {
     Workflow(String),
     Task(String),
@@ -720,6 +838,43 @@ mod tests {
         assert!(on_hold.stop_reminder(&[turn()]).is_none());
         let notice = on_hold.notice(&[turn()], true).expect("work ended");
         assert!(!text(&notice).contains(NEXT_GUIDANCE), "{notice:?}");
+    }
+
+    #[test]
+    fn extract_proposed_plan_respects_code_and_returns_last_non_empty_block() {
+        assert_eq!(extract_proposed_plan("Just a plain reply."), None);
+        assert_eq!(
+            extract_proposed_plan("<proposed_plan>  \n </proposed_plan>"),
+            None
+        );
+        assert_eq!(extract_proposed_plan("<proposed_plan>unclosed"), None);
+        assert_eq!(
+            extract_proposed_plan(
+                "```md\n<proposed_plan>ignored fence</proposed_plan>\n```\n\
+                 ~~~\n<proposed_plan>ignored tilde</proposed_plan>\n~~~\n\
+                 `<proposed_plan>ignored inline</proposed_plan>`\n\
+                 `` `<proposed_plan>ignored double</proposed_plan>` ``"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_proposed_plan(
+                "````\n```\n<proposed_plan>inside longer fence</proposed_plan>\n```\n````"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_proposed_plan(
+                "<proposed_plan>\nFirst plan\n</proposed_plan>\n\
+                 <proposed_plan>\nSecond plan\n```xml\n</proposed_plan>\n```\nEnd\n</proposed_plan>\n\
+                 <proposed_plan>   </proposed_plan>"
+            ),
+            Some("Second plan\n```xml\n</proposed_plan>\n```\nEnd".to_owned())
+        );
+        assert_eq!(
+            extract_proposed_plan("Unclosed ` tick then <proposed_plan>café</proposed_plan>"),
+            Some("café".to_owned())
+        );
     }
 
     #[test]

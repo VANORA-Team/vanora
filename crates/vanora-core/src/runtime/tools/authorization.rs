@@ -321,16 +321,6 @@ fn check_authorization(
             scoped = Some((args.command.to_owned(), resources));
         }
     }
-    if call.name == "exit_plan_mode" {
-        let permission_call = PermissionCall::new(&call.name, &call.input);
-        if let Some(rule) = permissions.rules.deny_match(&permission_call) {
-            bail!("denied by permission rule {rule}");
-        }
-        if !permissions.plan.is_active() {
-            bail!("exit_plan_mode is only available while plan mode is active");
-        }
-        return Ok((Boundary::InsideSandbox, None));
-    }
     if call.name == REQUEST_PERMISSIONS {
         let permission_call = PermissionCall::new(&call.name, &call.input);
         let decision = decide(

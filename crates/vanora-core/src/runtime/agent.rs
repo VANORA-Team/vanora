@@ -32,7 +32,9 @@ pub(crate) use system_prompt::{
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
 pub(crate) use tool_catalog::{EditToolPreference, ModelToolCatalog, RequestTools};
-pub(crate) use work_state::{PollGuard, WorkState, watched_running_processes};
+pub(crate) use work_state::{
+    PollGuard, WorkState, extract_proposed_plan, watched_running_processes,
+};
 
 use context::{
     CompactionGoalEvents, LiveContextUsage, OverflowRecoveryOutcome, compact_and_retry_overflow,
@@ -869,9 +871,9 @@ async fn run_prompt_body(
     {
         catalog.add_optional(crate::runtime::html_preview::tool_spec());
     }
-    let has_subagent_tool = !permissions.plan.is_active()
-        && (catalog.direct.iter().any(|tool| tool.name == "agent")
-            || catalog.deferred.iter().any(|tool| tool.name == "agent"));
+    let catalog_has_subagent_tool = catalog.direct.iter().any(|tool| tool.name == "agent")
+        || catalog.deferred.iter().any(|tool| tool.name == "agent");
+    let has_subagent_tool = !permissions.plan.is_active() && catalog_has_subagent_tool;
     if let Some(super_agent_tools) =
         crate::runtime::multi_user::super_agent_turn_allowlist(multi_user_mode, has_subagent_tool)
     {
@@ -898,6 +900,7 @@ async fn run_prompt_body(
         if !tells_work_state || permissions.plan.is_active() {
             return None;
         }
+        let delegates = !permissions.plan.is_active() && catalog_has_subagent_tool;
         WorkState::read(
             todos,
             goal,
@@ -905,7 +908,7 @@ async fn run_prompt_body(
             workflows,
             Some(executor),
             session_id,
-            has_subagent_tool,
+            delegates,
         )
         .notice(messages, ended)
     };
@@ -961,6 +964,7 @@ async fn run_prompt_body(
     let mut working_on_goal_alone = automatic_goal;
     const GOAL_CONTINUATION_STOPPED: &str = "Automatic goal continuation stopped";
     loop {
+        let _has_subagent_tool = !permissions.plan.is_active() && catalog_has_subagent_tool;
         if let Some(control) = live_goals {
             control.apply_pending(goal, todos, persist_goal, sink, None)?;
             if let Some(update) = control.take_objective_update(goal) {
@@ -2727,6 +2731,94 @@ async fn run_prompt_body(
                 if cancellation.is_cancelled() {
                     sink(AgentEvent::AgentCancelled)?;
                     return Ok(RunPromptOutcome::Cancelled);
+                }
+            }
+            if permissions.plan.is_active()
+                && session_permissions.is_some()
+                && queued_for_turn.is_empty()
+                && !matches!(
+                    stop_reason.as_deref(),
+                    Some("length" | "aborted" | "error" | "toolUse" | "deferred")
+                )
+                && let Some(plan) = extract_proposed_plan(&answer)
+            {
+                let previous_plan = permissions.plan.clone();
+                permissions.plan.set_plan(plan.clone());
+                if let Err(error) = persist_plan(&permissions.plan) {
+                    permissions.plan = previous_plan;
+                    return Err(error.context("could not persist plan state"));
+                }
+                if let Some(interaction) = interaction {
+                    let request =
+                        interaction.request(crate::runtime::InteractionKind::PlanApproval { plan });
+                    let response = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            sink(AgentEvent::AgentCancelled)?;
+                            return Ok(RunPromptOutcome::Cancelled);
+                        }
+                        response = request => response,
+                    };
+                    match response {
+                        Ok(crate::runtime::InteractionResponse::Plan(
+                            crate::runtime::PlanDecision::Execute,
+                        )) => {
+                            let previous = permissions.clone();
+                            permissions.leave_plan_on_host();
+                            if let Err(error) = persist_plan(&permissions.plan) {
+                                *permissions = previous;
+                                return Err(error.context("could not persist plan state"));
+                            }
+                            permissions.revoke_session_grants(session_allowed_tools);
+                            if let Some(settings) = session_permissions.as_mut() {
+                                settings.refresh(
+                                    permissions,
+                                    session_allowed_tools,
+                                    tool_dir,
+                                    tool_workspace,
+                                    command_executor,
+                                    true,
+                                );
+                            }
+                            append_message(
+                                messages,
+                                Message::Notification {
+                                    text: "Plan approved. Plan mode is off. Carry out the approved plan."
+                                        .to_owned(),
+                                    timestamp: unix_timestamp_ms(),
+                                    display: false,
+                                },
+                                persist,
+                            )?;
+                            poll_guard.reset();
+                            turn = turn.saturating_add(1);
+                            continue;
+                        }
+                        Ok(crate::runtime::InteractionResponse::Plan(
+                            crate::runtime::PlanDecision::Deny,
+                        )) => {
+                            let previous = permissions.plan.clone();
+                            permissions.plan.clear_plan();
+                            if let Err(error) = persist_plan(&permissions.plan) {
+                                permissions.plan = previous;
+                                return Err(error.context("could not persist plan state"));
+                            }
+                        }
+                        Ok(crate::runtime::InteractionResponse::Plan(
+                            crate::runtime::PlanDecision::KeepPlanning,
+                        )) => {}
+                        Ok(_) => {
+                            sink(AgentEvent::Warning {
+                                message: "Plan approval received a response of the wrong kind."
+                                    .to_owned(),
+                            })?;
+                        }
+                        Err(error) => {
+                            sink(AgentEvent::Warning {
+                                message: format!("Plan approval failed: {error:#}"),
+                            })?;
+                        }
+                    }
                 }
             }
             return Ok(match stop_reason.as_deref() {

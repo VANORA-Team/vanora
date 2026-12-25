@@ -211,7 +211,7 @@ impl ModelToolCatalog {
                 "tool_call" => bridge = Some(tool),
                 crate::runtime::html_preview::TOOL_NAME => {}
                 // Keep the prefix stable. Dispatch checks the shell session and plan state.
-                "write_stdin" | "exit_plan_mode" | "goal" | "ps" => catalog.direct.push(tool),
+                "write_stdin" | "goal" | "ps" => catalog.direct.push(tool),
                 // A model that was not trained on the patch format keeps the
                 // exact-text tools only; the tool stays out of the catalog
                 // entirely rather than being hidden at serialization time.
@@ -748,7 +748,11 @@ mod tests {
         let initial = catalog.visible(&[], &mcp, None);
         let mut messages = vec![result("bash", "running")];
         let active = catalog.visible(&messages, &mcp, None);
-        for name in ["write_stdin", "exit_plan_mode", "goal", "ps"] {
+        assert!(
+            !active.specs.iter().any(|tool| tool.name == "exit_plan_mode"),
+            "exit_plan_mode must be removed from the catalog"
+        );
+        for name in ["write_stdin", "goal", "ps"] {
             assert!(active.specs.iter().any(|tool| tool.name == name), "{name}");
         }
         messages.push(result("write_stdin", "exited"));

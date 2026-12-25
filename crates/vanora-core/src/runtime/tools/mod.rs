@@ -58,7 +58,7 @@ use crate::runtime::subagents::discover_agent_catalog;
 use crate::runtime::{
     AgentEvent, AgentQueueHandle, AgentScope, BackgroundInput, CancellationToken, GoalState,
     InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
-    PlanDecision, PromptBehavior, SubagentConfig, TodoState,
+    PromptBehavior, SubagentConfig, TodoState,
     action_review::{ActionReview, Origin, PendingRead},
     agent::RunPromptOutcome,
     html_preview::{self, PreviewPublisher},
@@ -641,74 +641,6 @@ where
                 Ok(result) => result,
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
-        }
-        "exit_plan_mode" => {
-            let plan = match string_arg(&call.input, "plan") {
-                Ok(plan) => plan,
-                Err(error) => return error_result(format!("tool error: {error:#}")),
-            };
-            permissions.plan.set_plan(plan.to_owned());
-            if let Err(error) = persist_plan(&permissions.plan) {
-                return error_result(format!(
-                    "tool error: could not persist plan state: {error:#}"
-                ));
-            }
-            let Some(interaction) = interaction else {
-                return error_result(
-                    "tool error: plan approval requires an interaction frontend".to_owned(),
-                );
-            };
-            let request = interaction.request(InteractionKind::PlanApproval {
-                plan: plan.to_owned(),
-            });
-            let response = tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => {
-                    return error_result("tool error: Operation aborted".to_owned());
-                }
-                response = request => response,
-            };
-            let decision = match response {
-                Ok(InteractionResponse::Plan(decision)) => decision,
-                Ok(_) => {
-                    return error_result(
-                        "tool error: plan approval received a response of the wrong kind"
-                            .to_owned(),
-                    );
-                }
-                Err(error) => {
-                    return error_result(format!("tool error: plan approval failed: {error:#}"));
-                }
-            };
-            match decision {
-                PlanDecision::Execute => {
-                    let previous = permissions.clone();
-                    permissions.leave_plan_on_host();
-                    if let Err(error) = persist_plan(&permissions.plan) {
-                        *permissions = previous;
-                        return error_result(format!(
-                            "tool error: could not persist plan state: {error:#}"
-                        ));
-                    }
-                    permissions.revoke_session_grants(session_allowed_tools);
-                    return finalize_tool_result(ToolResult::text(
-                        "Plan approved. Plan mode is off.".to_owned(),
-                        false,
-                    ));
-                }
-                PlanDecision::KeepPlanning => {
-                    return finalize_tool_result(ToolResult::text(
-                        "Plan kept. Plan mode remains active.".to_owned(),
-                        false,
-                    ));
-                }
-                PlanDecision::Deny => {
-                    return error_result(
-                        "tool error: the user rejected the plan; keep planning and revise it"
-                            .to_owned(),
-                    );
-                }
-            }
         }
         crate::runtime::agent::persistent::CLOCK_TOOL if codex_clock => {
             Ok(crate::runtime::agent::persistent::read_clock())

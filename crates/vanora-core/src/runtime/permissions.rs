@@ -434,11 +434,9 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | "list_mcp_resources"
         | "list_mcp_resource_templates"
         | "read_mcp_resource" => ToolCapability::ReadOnly,
-        "goal"
-        | "todo"
-        | "exit_plan_mode"
-        | "request_permissions"
-        | crate::runtime::html_preview::TOOL_NAME => ToolCapability::State,
+        "goal" | "todo" | "request_permissions" | crate::runtime::html_preview::TOOL_NAME => {
+            ToolCapability::State
+        }
         "workflow_directory" if input_action(input) == Some("read") => ToolCapability::ReadOnly,
         "write" | "edit" | "image_generate" | "workflow_directory" => ToolCapability::FileWrite,
         name if writes_listed_files(name) => ToolCapability::FileWrite,
@@ -1402,6 +1400,11 @@ impl PlanState {
         if self.active {
             self.plan = Some(plan.into());
         }
+    }
+
+    /// Clear the stored plan text without leaving plan mode.
+    pub fn clear_plan(&mut self) {
+        self.plan = None;
     }
 
     /// Leave plan mode and restore the latest configured sandbox mode.
@@ -2956,7 +2959,6 @@ mod tests {
             ("read", json!({"path": "src/main.rs"})),
             ("grep", json!({"pattern": "x", "path": "."})),
             ("todo", json!({"action": "list"})),
-            ("exit_plan_mode", json!({})),
         ] {
             assert!(
                 decide_for(name, &input, &ctx).is_allowed(),

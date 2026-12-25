@@ -567,13 +567,6 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
-            name: "exit_plan_mode".to_owned(),
-            description: "Leave plan mode by presenting the complete implementation plan for approval. Only available while plan mode is active. The user can approve and run, approve with automatic workspace edits, keep planning, or reject the plan.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"plan":{"type":"string","minLength":1,"description":"The complete plan to execute, including the steps and files involved."}},"required":["plan"],"additionalProperties":false}),
-            constrained_sampling: None,
-            execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
-        },
-        ToolSpec {
             name: "image_generate".to_owned(),
             description: "Generate one image from text using a configured image provider and save it to a new PNG file. Use only when the user requests image generation. The prompt is sent to the provider and may incur charges. Keep secrets out of prompts. Returns the path and actual dimensions. Use read to inspect the result.".to_owned(),
             input_schema: json!({
