@@ -775,6 +775,9 @@ impl VanoraSettings {
         if let Some(enabled) = read_enabled(path, &fields, "retry") {
             self.session_defaults.auto_retry_enabled = enabled;
         }
+        if let Some(enabled) = read_enabled(path, &fields, "ultracode") {
+            self.session_defaults.ultracode_enabled = enabled;
+        }
         if let Some(retry) = fields.get("retry").and_then(Value::as_object) {
             if let Some(max_retries) = read_setting(
                 path,

@@ -658,6 +658,7 @@ pub(crate) enum SettingsRow {
     AutoCompaction,
     CompactionThreshold,
     AutoRetry,
+    Ultracode,
     TaskCompletionNotifications,
     SteeringMode,
     FollowUpMode,
@@ -708,6 +709,7 @@ impl SettingsRow {
             Self::AutoCompaction => "Auto-compact",
             Self::CompactionThreshold => "Auto-compact threshold",
             Self::AutoRetry => "Auto-retry",
+            Self::Ultracode => "Ultracode",
             Self::TaskCompletionNotifications => "Task completion notifications",
             Self::SteeringMode => "Steering batch size",
             Self::FollowUpMode => "Follow-up batch size",
@@ -766,6 +768,7 @@ impl SettingsRow {
             Self::AutoCompaction => "Automatically compact context when it gets too large",
             Self::CompactionThreshold => "Context usage that triggers automatic compaction",
             Self::AutoRetry => "Automatically retry transient provider errors",
+            Self::Ultracode => "Aggressively orchestrate parallel subagents for this session",
             Self::TaskCompletionNotifications => {
                 "Notify when a task settles: always, in the background, or never"
             }

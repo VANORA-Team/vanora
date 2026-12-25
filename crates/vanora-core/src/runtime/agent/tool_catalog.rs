@@ -456,6 +456,62 @@ impl ModelToolCatalog {
         }
     }
 
+    /// Promote core subagent and workflow orchestration tools into the direct
+    /// catalog while Ultracode mode is active so delegation needs no extra
+    /// `tool_search` turn, or return them to `deferred` when turned off in
+    /// compact mode.
+    pub(crate) fn promote_ultracode_if_present(&mut self, active: bool) {
+        const ULTRACODE_PROMOTED_TOOLS: &[&str] = &[
+            "agent",
+            "workflow",
+            "task_list",
+            "task_get",
+            "task_stop",
+            "send_message",
+            "list_agents",
+            "agent_workspaces",
+            "todo",
+        ];
+        if active {
+            for &name in ULTRACODE_PROMOTED_TOOLS {
+                if self.direct.iter().any(|tool| tool.name == name) {
+                    self.deferred.retain(|tool| tool.name != name);
+                    continue;
+                }
+                let Some(index) = self.deferred.iter().position(|tool| tool.name == name) else {
+                    continue;
+                };
+                let tool = self.deferred.remove(index);
+                let insert_at = self
+                    .direct
+                    .iter()
+                    .position(|existing| {
+                        matches!(
+                            existing.name.as_str(),
+                            "tool_search" | "tool_call" | "request_permissions"
+                        )
+                    })
+                    .unwrap_or(self.direct.len());
+                self.direct.insert(insert_at, tool);
+            }
+        } else {
+            if !self.compact {
+                return;
+            }
+            for &name in ULTRACODE_PROMOTED_TOOLS {
+                if self.deferred.iter().any(|tool| tool.name == name) {
+                    self.direct.retain(|tool| tool.name != name);
+                    continue;
+                }
+                let Some(index) = self.direct.iter().position(|tool| tool.name == name) else {
+                    continue;
+                };
+                let tool = self.direct.remove(index);
+                self.deferred.push(tool);
+            }
+        }
+    }
+
     pub(crate) fn deferred_codemode_prompt(
         &self,
         mcp: &McpClientManager,
@@ -948,6 +1004,74 @@ mod tests {
         full.promote_goal_if_present(false);
         assert_eq!(count_goal(&full.direct), 1);
         assert_eq!(count_goal(&full.deferred), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn promote_ultracode_if_present_toggles_direct_and_deferred() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let mut catalog = ModelToolCatalog::new(
+            &mcp,
+            None,
+            None,
+            CodeModeMode::On,
+            false,
+            true,
+            EditToolPreference::Replacements,
+        )?;
+        let expected = [
+            "agent",
+            "workflow",
+            "task_list",
+            "task_get",
+            "task_stop",
+            "send_message",
+            "list_agents",
+            "agent_workspaces",
+            "todo",
+        ];
+        for name in expected {
+            assert!(!catalog.direct.iter().any(|t| t.name == name), "{name}");
+            assert!(catalog.deferred.iter().any(|t| t.name == name), "{name}");
+        }
+
+        catalog.promote_ultracode_if_present(true);
+        let search_pos = catalog
+            .direct
+            .iter()
+            .position(|t| t.name == "tool_search")
+            .unwrap();
+        let search_desc = catalog
+            .visible(&[], &mcp, None)
+            .specs
+            .into_iter()
+            .find(|t| t.name == "tool_search")
+            .map(|t| t.description)
+            .unwrap_or_default();
+        for name in expected {
+            let pos = catalog
+                .direct
+                .iter()
+                .position(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} must be promoted to direct"));
+            assert!(pos < search_pos, "{name} must appear before tool_search");
+            assert!(!catalog.deferred.iter().any(|t| t.name == name), "{name}");
+            assert!(!search_desc.contains(&format!("\n- {name} — ")), "{name}");
+        }
+
+        // Idempotent when called repeatedly.
+        catalog.promote_ultracode_if_present(true);
+        assert_eq!(
+            catalog.direct.iter().filter(|t| t.name == "agent").count(),
+            1
+        );
+
+        // Turning off returns promoted tools to deferred in compact mode.
+        catalog.promote_ultracode_if_present(false);
+        for name in expected {
+            assert!(!catalog.direct.iter().any(|t| t.name == name), "{name}");
+            assert!(catalog.deferred.iter().any(|t| t.name == name), "{name}");
+        }
         Ok(())
     }
 

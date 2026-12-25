@@ -215,6 +215,7 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::CycleThinkingLevel { .. }
             | RpcCommand::SetAutoCompaction { .. }
             | RpcCommand::SetAutoRetry { .. }
+            | RpcCommand::SetUltracode { .. }
             | RpcCommand::SetImageAutoResize { .. }
             | RpcCommand::SetSubagentRoleModel { .. }
             | RpcCommand::SetTransport { .. }

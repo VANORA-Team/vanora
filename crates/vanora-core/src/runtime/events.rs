@@ -207,6 +207,8 @@ pub enum AgentEvent {
         auto_compaction_enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_retry_enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ultracode_enabled: Option<bool>,
     },
     CompactionStart {
         reason: CompactionReason,

@@ -71,6 +71,8 @@ pub struct SessionDefaults {
     pub follow_up_mode: QueueMode,
     pub auto_compaction_enabled: bool,
     pub auto_retry_enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ultracode_enabled: bool,
     #[serde(default)]
     pub codemode_mode: CodeModeMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +123,7 @@ impl Default for SessionDefaults {
             follow_up_mode: QueueMode::OneAtATime,
             auto_compaction_enabled: true,
             auto_retry_enabled: true,
+            ultracode_enabled: false,
             codemode_mode: CodeModeMode::On,
             codemode_inline_budget: None,
             retry_max_retries: DEFAULT_RETRY_MAX_RETRIES,

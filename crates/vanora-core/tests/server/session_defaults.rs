@@ -32,10 +32,12 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
         codemode_inline_budget: None,
         ..SessionDefaults::default()
     };
-    let updated = SessionDefaults {
+    let mut updated = SessionDefaults {
         auto_retry_enabled: true,
+        ultracode_enabled: true,
         ..initial
     };
+    updated.steering_mode = initial.steering_mode;
     let restarted = SessionDefaults {
         steering_mode: QueueMode::OneAtATime,
         follow_up_mode: QueueMode::OneAtATime,
@@ -81,6 +83,12 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
     socket
         .request(RpcCommand::SetAutoRetry {
             id: Some("enable-retry".into()),
+            enabled: true,
+        })
+        .await;
+    socket
+        .request(RpcCommand::SetUltracode {
+            id: Some("enable-ultracode".into()),
             enabled: true,
         })
         .await;
@@ -163,6 +171,7 @@ fn assert_state(state: &RpcSessionState, expected: SessionDefaults) {
         expected.auto_compaction_enabled
     );
     assert_eq!(state.auto_retry_enabled, expected.auto_retry_enabled);
+    assert_eq!(state.ultracode_enabled, expected.ultracode_enabled);
     // An attached queue reports an empty queue as empty texts, never as
     // missing texts.
     assert_eq!(state.pending_steering, Some(Vec::new()));

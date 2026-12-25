@@ -998,6 +998,15 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     // loaded.
     .requires_host_access(),
     Command::new(
+        "ultracode",
+        "Toggle or change Ultracode aggressive multi-agent orchestration mode",
+        "[on|off|status]",
+        Session(agent_setting),
+    )
+    .arguments(Values(&["on", "off", "status"]))
+    .view_only()
+    .requires_settled_session(),
+    Command::new(
         "workspace-trust",
         "Manage local workspaces or show the trust of the current remote workspace",
         "[status|trust|restrict]",

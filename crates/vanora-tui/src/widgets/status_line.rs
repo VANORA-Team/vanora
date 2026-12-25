@@ -364,6 +364,7 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
     } else {
         ""
     };
+    let ultra = if app.ultracode_enabled { " Ultra" } else { "" };
     // A model or thinking level chosen while the agent works, which takes over when the run ends.
     let next = {
         let mut parts = Vec::new();
@@ -387,6 +388,7 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
         + display_width(&provider)
         + display_width(&level)
         + display_width(speed)
+        + display_width(ultra)
         + display_width(&routed)
         + display_width(&next);
     let name = truncate_right(&model, max_width.saturating_sub(fixed).max(4));
@@ -404,6 +406,14 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
     }
     if !speed.is_empty() {
         spans.push(text::span(surface.patch(theme::fg("warning")), speed));
+    }
+    if !ultra.is_empty() {
+        spans.push(text::span(
+            surface
+                .patch(theme::fg("accent"))
+                .add_modifier(Modifier::BOLD),
+            ultra,
+        ));
     }
     if !routed.is_empty() {
         spans.push(text::span(surface.patch(theme::fg("muted")), routed));

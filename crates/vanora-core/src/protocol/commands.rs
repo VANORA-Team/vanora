@@ -43,6 +43,7 @@ rpc_command_names! {
     GetAvailableThinkingLevels => COMMAND_GET_AVAILABLE_THINKING_LEVELS,
     SetAutoCompaction => COMMAND_SET_AUTO_COMPACTION,
     SetAutoRetry => COMMAND_SET_AUTO_RETRY,
+    SetUltracode => COMMAND_SET_ULTRACODE,
     SetImageAutoResize => COMMAND_SET_IMAGE_AUTO_RESIZE,
     SetSubagentRoleModel => COMMAND_SET_SUBAGENT_ROLE_MODEL,
     SetTransport => COMMAND_SET_TRANSPORT,

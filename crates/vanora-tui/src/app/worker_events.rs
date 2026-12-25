@@ -1050,11 +1050,13 @@ impl App {
             UiEvent::AgentSettingsInfo {
                 auto_compaction_enabled,
                 auto_retry_enabled,
+                ultracode_enabled,
                 refresh_sync_id,
             } => {
                 self.apply_agent_settings_info(
                     auto_compaction_enabled,
                     auto_retry_enabled,
+                    ultracode_enabled,
                     refresh_sync_id,
                 );
             }
@@ -1112,6 +1114,10 @@ impl App {
                             )
                         );
                     }
+                } else if sync_id == 0
+                    && let Some(enabled) = enabled
+                {
+                    self.update_agent_setting(setting, enabled);
                 }
             }
             UiEvent::RemoteScopedModelsLoaded {

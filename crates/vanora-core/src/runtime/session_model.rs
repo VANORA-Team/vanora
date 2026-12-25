@@ -360,6 +360,7 @@ pub(crate) struct PendingSwitchState {
     pub(crate) cycle_thinking: bool,
     pub(crate) auto_compaction: Option<bool>,
     pub(crate) auto_retry: Option<bool>,
+    pub(crate) ultracode: Option<bool>,
 }
 
 /// Session-local overrides for resolving models while a turn owns the agent.
@@ -550,6 +551,14 @@ impl PendingSwitchHandle {
             .auto_retry = Some(enabled);
     }
 
+    /// Remember an Ultracode mode toggle for the next turn.
+    pub fn request_ultracode(&self, enabled: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ultracode = Some(enabled);
+    }
+
     pub(crate) fn has_pending(&self) -> bool {
         let state = self
             .state
@@ -561,6 +570,7 @@ impl PendingSwitchHandle {
             || state.cycle_thinking
             || state.auto_compaction.is_some()
             || state.auto_retry.is_some()
+            || state.ultracode.is_some()
     }
 
     pub(crate) fn take(&self) -> PendingSwitchState {

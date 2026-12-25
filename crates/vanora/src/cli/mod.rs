@@ -159,6 +159,10 @@ struct RuntimeArgs {
     #[arg(long)]
     auto_review: bool,
 
+    /// Enable Ultracode mode for aggressive multi-subagent orchestration.
+    #[arg(long)]
+    ultracode: bool,
+
     /// Provider credential. Falls back to the provider-specific environment variable.
     #[arg(long)]
     api_key: Option<String>,
@@ -934,7 +938,11 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         config.thinking_selection = ThinkingSelection::Unspecified;
     }
     refresh_model_catalog_for_run_config(&config).await;
-    let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
+    let mut session_defaults =
+        settings.session_defaults_for_model(config.provider.id(), &config.model);
+    if args.runtime.ultracode {
+        session_defaults.ultracode_enabled = true;
+    }
 
     let mut plugin_manager = PluginManager::empty();
     if !args.runtime.no_plugins {
@@ -1025,6 +1033,9 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     agent.set_workspace_resource_options(switch_context.workspace_resources.clone());
     if let Some(name) = args.name.as_deref() {
         agent.set_session_name(name)?;
+    }
+    if args.runtime.ultracode {
+        agent.set_ultracode_enabled(true)?;
     }
     if rpc_mode {
         // The RPC client answers the conversation's approvals and questions.

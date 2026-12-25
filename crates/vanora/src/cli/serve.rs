@@ -420,7 +420,11 @@ async fn prepare(
         Some(plugin_manager.as_ref()),
         workspace_trusted,
     );
-    let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
+    let mut session_defaults =
+        settings.session_defaults_for_model(config.provider.id(), &config.model);
+    if args.runtime.ultracode {
+        session_defaults.ultracode_enabled = true;
+    }
     let mut resource_options = workspace_resource_options(&args.runtime, user_config_dir.clone());
     resource_options.host_plugins = Some(Arc::clone(&plugin_manager));
     let mut sessions = crate::server::SessionManager::with_prompt_resources_at(

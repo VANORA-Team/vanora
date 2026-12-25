@@ -82,6 +82,7 @@ pub struct AgentSession {
     pub(crate) scoped_models: Vec<ScopedModel>,
     pub(crate) auto_compaction_enabled: bool,
     pub(crate) auto_retry_enabled: bool,
+    pub(crate) ultracode_enabled: bool,
     /// Runtime-toggleable model image resizing; shared so a setting update can
     /// take effect without rebuilding the session.
     pub(crate) auto_resize_images: ImageAutoResizeHandle,
@@ -300,8 +301,35 @@ pub(crate) fn plan_system_prompt(base: &str, active: bool) -> String {
     )
 }
 
+pub(crate) fn ultracode_system_prompt(base: &str, active: bool, plan_active: bool) -> String {
+    if !active {
+        return base.to_owned();
+    }
+    if plan_active {
+        return format!(
+            "{base}\n\n<ultracode_mode>\nUltracode mode is active alongside Plan mode. Act as a high-fan-out research orchestrator while remaining strictly read-only:\n\
+             - Aggressively fan out parallel read-only subagents (`agent` with `tasks` batches and required `isolation: \"direct\"`, or `workflow` pipelines for multi-stage discovery) across subsystems, call paths, tests, and constraints instead of reading many files sequentially in this main context.\n\
+             - Every subagent task requires `agent` (a peer read-only role such as `explorer`, `planner`, or a matching read-only custom role), `task`, and `isolation` (`\"direct\"` under Plan mode); `model` is optional. Write self-contained briefs naming exact paths, symbols, and questions to answer.\n\
+             - Synthesize the subagents' findings yourself into a concrete, evidence-grounded `<proposed_plan>` without editing files or running side-effecting commands.\n\
+             </ultracode_mode>"
+        );
+    }
+    format!(
+        "{base}\n\n<ultracode_mode>\nUltracode mode is active. Operate primarily as an aggressive, high-fan-out multi-agent orchestrator:\n\
+         - Protect this main context window for decomposition, synthesis, coordination, and final judgment. Choose the right orchestration mechanism:\n\
+           * Direct dispatch (`agent` single / `tasks` / `chain`): for immediate background tasks, flat parallel fan-out, or fixed sequential chains owned by this session.\n\
+           * Procedural pipelines (`workflow`): when dependent stages need JS control flow (`parallel`, `pipeline`, conditionals, retry/review loops, structured `schema` handoffs) without round-tripping through this context between stages.\n\
+           * Peer sessions (`team_session_create`, `team_task_*`): when large, long-running, or cross-repository streams benefit from independent top-level teammate sessions with their own contexts, tools, and subagents coordinated via the shared Team board.\n\
+         - All configured subagent roles are same-level peers; every task requires both `agent` and `isolation` (`\"direct\"` or `\"worktree\"`), with optional `model`. Match `agent` to delegation intent without skewing toward one side: pick `general` (the all-capable superset inheriting full parent tools) for autonomous end-to-end objectives, builds/packaging, runtime or external-tool operations, or multi-stage closures; pick a built-in specialist (`explorer`, `planner`, `reviewer`, `worker`) for a single focused stage benefiting from tool/read-only guardrails, domain SOP, or a role-configured model; pick a user/project custom role when the assignment specifically matches its preset workflow or capabilities. Explicitly choose `isolation: \"direct\"` for in-place reads, builds, packaging, non-Git workspaces, or disjoint `owns` edits, and `isolation: \"worktree\"` (integrating afterward via `agent_workspaces`) when concurrent tasks might make conflicting edits in the same Git repository.\n\
+         - Synthesize findings directly—fresh subagents do not see this parent conversation, so never delegate lazily (e.g. \"based on earlier findings...\"). Give every subagent a self-contained brief with exact file paths, symbols, interface contracts, non-overlapping `owns` paths, and concrete verification criteria.\n\
+         - Steer running subagents with `send_message`, integrate worktree branches with `agent_workspaces`, and dispatch independent verification subagent(s) to run regression tests, builds, or checks before finishing.\n\
+         - Use direct tools mainly for quick anchors, resolving integration conflicts, tiny one-spot glue edits, or answering trivial questions where spawning a subagent adds no value.\n\
+         </ultracode_mode>"
+    )
+}
+
 /// Composes the prompt a turn actually sends: the session prompt, plan mode,
-/// and the permissions in force right now.
+/// ultracode mode, and the permissions in force right now.
 ///
 /// The permissions block is rebuilt every turn so it can distinguish sandboxed,
 /// unconfined, and refused shell commands as the executor changes.
@@ -310,7 +338,18 @@ pub(crate) fn active_system_prompt(
     permissions: &crate::runtime::permissions::SessionPermissions,
     review: AccessReview,
 ) -> String {
-    let with_plan = plan_system_prompt(base, permissions.plan.is_active());
+    active_system_prompt_with_ultracode(base, permissions, review, false)
+}
+
+pub(crate) fn active_system_prompt_with_ultracode(
+    base: &str,
+    permissions: &crate::runtime::permissions::SessionPermissions,
+    review: AccessReview,
+    ultracode: bool,
+) -> String {
+    let plan_active = permissions.plan.is_active();
+    let with_plan = plan_system_prompt(base, plan_active);
+    let with_ultracode = ultracode_system_prompt(&with_plan, ultracode, plan_active);
     let boundary = session_boundary(permissions);
     // The renderer keys confinement off `sandbox_active`, so a session whose
     // sandbox exists but is bypassed must report it as inactive here rather
@@ -321,7 +360,7 @@ pub(crate) fn active_system_prompt(
         .with_sandbox_active(sandbox_active)
         .with_reviewer(review.escalation);
     format!(
-        "{with_plan}\n\n<permissions instructions>\n{}\n</permissions instructions>",
+        "{with_ultracode}\n\n<permissions instructions>\n{}\n</permissions instructions>",
         crate::runtime::permissions::render_permissions_instructions(&context).trim_end()
     )
 }
@@ -905,6 +944,7 @@ impl AgentSession {
             scoped_models: config.scoped_models,
             auto_compaction_enabled: defaults.auto_compaction_enabled,
             auto_retry_enabled: defaults.auto_retry_enabled,
+            ultracode_enabled: defaults.ultracode_enabled,
             auto_resize_images: ImageAutoResizeHandle::new(
                 config.auto_resize_images,
                 config
@@ -1113,6 +1153,7 @@ impl AgentSession {
             catalog.disable_web_search();
         }
         catalog.promote_goal_if_present(self.goal.current().is_some());
+        catalog.promote_ultracode_if_present(self.ultracode_enabled);
         Ok(catalog
             .for_turn(
                 &self.tool_dir,
@@ -1574,6 +1615,11 @@ impl AgentSession {
         self.auto_retry_enabled
     }
 
+    /// Whether Ultracode aggressive multi-agent orchestration mode is enabled for this session.
+    pub fn ultracode_enabled(&self) -> bool {
+        self.ultracode_enabled
+    }
+
     /// Whether images are resized to the active model's configured limits.
     pub fn auto_resize_images(&self) -> bool {
         self.auto_resize_images.enabled()
@@ -1628,6 +1674,7 @@ impl AgentSession {
         let settings = AgentSettings {
             auto_compaction_enabled: enabled,
             auto_retry_enabled: self.auto_retry_enabled,
+            ultracode_enabled: self.ultracode_enabled,
         };
         self.persist_agent_settings(settings)?;
         self.auto_compaction_enabled = enabled;
@@ -1645,9 +1692,28 @@ impl AgentSession {
         let settings = AgentSettings {
             auto_compaction_enabled: self.auto_compaction_enabled,
             auto_retry_enabled: enabled,
+            ultracode_enabled: self.ultracode_enabled,
         };
         self.persist_agent_settings(settings)?;
         self.auto_retry_enabled = enabled;
+        Ok(())
+    }
+
+    /// Enable or disable Ultracode multi-agent orchestration mode for this session.
+    pub fn set_ultracode_enabled(&mut self, enabled: bool) -> Result<()> {
+        if self.queue.snapshot().running {
+            anyhow::bail!("cannot set ultracode mode while the session is running");
+        }
+        if self.ultracode_enabled == enabled {
+            return Ok(());
+        }
+        let settings = AgentSettings {
+            auto_compaction_enabled: self.auto_compaction_enabled,
+            auto_retry_enabled: self.auto_retry_enabled,
+            ultracode_enabled: enabled,
+        };
+        self.persist_agent_settings(settings)?;
+        self.ultracode_enabled = enabled;
         Ok(())
     }
 
@@ -1878,8 +1944,18 @@ impl AgentSession {
             with_skills
         };
         let mut tools = self.model_tool_specs()?;
-        let base = agent::model_system_prompt(&base, &mut tools, &self.provider);
-        let mut system_prompt = active_system_prompt(&base, &self.permission, self.access_review());
+        let base = agent::model_system_prompt_for_mode(
+            &base,
+            &mut tools,
+            &self.provider,
+            self.ultracode_enabled,
+        );
+        let mut system_prompt = active_system_prompt_with_ultracode(
+            &base,
+            &self.permission,
+            self.access_review(),
+            self.ultracode_enabled,
+        );
         // The order follows the agent loop, whose cached prompt this reuses.
         if let Some(goal_context) = self.goal.request_context() {
             system_prompt.push_str("\n\n");

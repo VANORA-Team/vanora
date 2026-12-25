@@ -195,6 +195,7 @@ fn applied_switch_records(event: &AgentEvent) -> Option<Vec<serde_json::Value>> 
         AgentEvent::SessionSettingsChanged {
             auto_compaction_enabled,
             auto_retry_enabled,
+            ultracode_enabled,
         } => {
             let mut records = Vec::new();
             if let Some(enabled) = auto_compaction_enabled {
@@ -208,6 +209,13 @@ fn applied_switch_records(event: &AgentEvent) -> Option<Vec<serde_json::Value>> 
                 records.push(json!({
                     "type": "session_settings_changed",
                     "setting": "autoRetryEnabled",
+                    "value": enabled,
+                }));
+            }
+            if let Some(enabled) = ultracode_enabled {
+                records.push(json!({
+                    "type": "session_settings_changed",
+                    "setting": "ultracodeEnabled",
                     "value": enabled,
                 }));
             }
@@ -1493,6 +1501,18 @@ async fn handle_idle_command(
                 Err(error) => Ok(Some(failure(id, "set_auto_retry", format!("{error:#}")))),
             }
         }
+        RpcCommand::SetUltracode { id, enabled } => {
+            let changed = agent.ultracode_enabled() != enabled;
+            match agent.set_ultracode_enabled(enabled) {
+                Ok(()) => {
+                    if changed {
+                        events.publish_setting(SessionSettingChange::UltracodeEnabled(enabled));
+                    }
+                    Ok(Some(success(id, "set_ultracode", None)))
+                }
+                Err(error) => Ok(Some(failure(id, "set_ultracode", format!("{error:#}")))),
+            }
+        }
         RpcCommand::SetScopedModels {
             id,
             models,
@@ -1761,6 +1781,7 @@ async fn handle_idle_command(
                 thinking_level: rpc_thinking_level(agent.thinking_selection()),
                 auto_compaction_enabled: agent.auto_compaction_enabled(),
                 auto_retry_enabled: agent.auto_retry_enabled(),
+                ultracode_enabled: agent.ultracode_enabled(),
                 auto_resize_images: Some(agent.auto_resize_images()),
                 goal: serde_json::to_value(agent.goal_state())
                     .map_err(|error| format!("serialize session state: {error}"))?,
@@ -2648,6 +2669,22 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                     Some(json!({
                         "pending": true,
                         "setting": "autoRetryEnabled",
+                        "value": enabled,
+                    })),
+                ),
+            );
+        }
+        RpcCommand::SetUltracode { id, enabled } => {
+            pending_switch.request_ultracode(enabled);
+            events.publish_setting(SessionSettingChange::UltracodeEnabled(enabled));
+            send_response(
+                response,
+                RpcResponse::success(
+                    id,
+                    "set_ultracode",
+                    Some(json!({
+                        "pending": true,
+                        "setting": "ultracodeEnabled",
                         "value": enabled,
                     })),
                 ),

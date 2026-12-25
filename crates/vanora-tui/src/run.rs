@@ -2379,11 +2379,14 @@ async fn run_with_args(
                                             });
                                     }
                                 }
-                                SettingsRow::AutoCompaction | SettingsRow::AutoRetry => {
-                                    let setting = if row == SettingsRow::AutoCompaction {
-                                        AutoAgentSetting::Compaction
-                                    } else {
-                                        AutoAgentSetting::Retry
+                                SettingsRow::AutoCompaction
+                                | SettingsRow::AutoRetry
+                                | SettingsRow::Ultracode => {
+                                    let setting = match row {
+                                        SettingsRow::AutoCompaction => AutoAgentSetting::Compaction,
+                                        SettingsRow::AutoRetry => AutoAgentSetting::Retry,
+                                        SettingsRow::Ultracode => AutoAgentSetting::Ultracode,
+                                        _ => unreachable!(),
                                     };
                                     let enabled = match setting {
                                         AutoAgentSetting::Compaction => {
@@ -2392,12 +2395,16 @@ async fn run_with_args(
                                         AutoAgentSetting::Retry => {
                                             !tabs[active_tab].app.auto_retry_enabled
                                         }
+                                        AutoAgentSetting::Ultracode => {
+                                            !tabs[active_tab].app.ultracode_enabled
+                                        }
                                     };
                                     let command = format!(
                                         "/{} {}",
                                         match setting {
                                             AutoAgentSetting::Compaction => "auto-compact",
                                             AutoAgentSetting::Retry => "auto-retry",
+                                            AutoAgentSetting::Ultracode => "ultracode",
                                         },
                                         if enabled { "on" } else { "off" }
                                     );

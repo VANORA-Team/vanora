@@ -44,6 +44,8 @@ pub struct PiSessionState {
     // Vanora's additions, which existing clients read.
     pub is_busy: bool,
     pub auto_retry_enabled: bool,
+    #[serde(default)]
+    pub ultracode_enabled: bool,
     pub auto_resize_images: bool,
     pub goal: Value,
     pub todos: Value,

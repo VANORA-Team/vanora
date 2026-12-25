@@ -117,6 +117,8 @@ pub const COMMAND_GET_AVAILABLE_THINKING_LEVELS: &str = "get_available_thinking_
 pub const COMMAND_SET_AUTO_COMPACTION: &str = "set_auto_compaction";
 /// Enable or disable automatic retries after transient provider failures.
 pub const COMMAND_SET_AUTO_RETRY: &str = "set_auto_retry";
+/// Enable or disable Ultracode multi-agent orchestration mode.
+pub const COMMAND_SET_ULTRACODE: &str = "set_ultracode";
 /// Set model request image resizing for the active Core session.
 pub const COMMAND_SET_IMAGE_AUTO_RESIZE: &str = "set_image_auto_resize";
 /// Apply a saved subagent role model to the active Core session.
@@ -399,6 +401,11 @@ pub enum RpcCommand {
         enabled: bool,
     },
     SetAutoRetry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        enabled: bool,
+    },
+    SetUltracode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         enabled: bool,
@@ -807,6 +814,7 @@ impl RpcCommand {
             | Self::GetAvailableThinkingLevels { id }
             | Self::SetAutoCompaction { id, .. }
             | Self::SetAutoRetry { id, .. }
+            | Self::SetUltracode { id, .. }
             | Self::SetImageAutoResize { id, .. }
             | Self::SetSubagentRoleModel { id, .. }
             | Self::SetTransport { id, .. }
@@ -1099,6 +1107,9 @@ pub struct RpcSessionState {
     /// Whether automatic transient-error retries are enabled for this session.
     #[serde(default = "default_true")]
     pub auto_retry_enabled: bool,
+    /// Whether Ultracode multi-agent orchestration mode is enabled for this session.
+    #[serde(default)]
+    pub ultracode_enabled: bool,
     /// Whether model request images are resized. Absent on older Cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_resize_images: Option<bool>,
@@ -2486,6 +2497,7 @@ pub enum SessionSettingChange {
     FollowUpMode(RpcQueueMode),
     AutoCompactionEnabled(bool),
     AutoRetryEnabled(bool),
+    UltracodeEnabled(bool),
 }
 
 /// A replayable change to shared session settings or queued work.
@@ -2519,6 +2531,9 @@ impl SessionStateChange {
                 }
                 SessionSettingChange::AutoRetryEnabled(enabled) => {
                     state.auto_retry_enabled = enabled;
+                }
+                SessionSettingChange::UltracodeEnabled(enabled) => {
+                    state.ultracode_enabled = enabled;
                 }
             },
             Self::ImageAutoResize { enabled } => {
@@ -2707,6 +2722,11 @@ mod tests {
                 "autoRetryEnabled",
                 json!(false),
             ),
+            (
+                SessionSettingChange::UltracodeEnabled(true),
+                "ultracodeEnabled",
+                json!(true),
+            ),
         ] {
             let change = SessionStateChange::Settings { change };
             let wire = json!({
@@ -2723,6 +2743,7 @@ mod tests {
         assert_eq!(state.follow_up_mode, Some(RpcQueueMode::OneAtATime));
         assert!(!state.auto_compaction_enabled);
         assert!(!state.auto_retry_enabled);
+        assert!(state.ultracode_enabled);
         assert_eq!(state.pending_message_count, Some(7));
     }
 

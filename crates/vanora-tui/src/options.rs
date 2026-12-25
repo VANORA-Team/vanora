@@ -92,6 +92,10 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) auto_review: bool,
 
+    /// Enable Ultracode mode for aggressive multi-subagent orchestration.
+    #[arg(long)]
+    pub(crate) ultracode: bool,
+
     /// Enable or disable independent action review for this invocation.
     #[arg(long, value_name = "MODE", value_parser = ["off", "observe", "suggest"])]
     pub(crate) action_review: Option<String>,

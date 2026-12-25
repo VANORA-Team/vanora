@@ -214,10 +214,17 @@ impl RemoteEventDecoder {
                     Some("autoCompactionEnabled") => Ok(AgentEvent::SessionSettingsChanged {
                         auto_compaction_enabled: Some(enabled),
                         auto_retry_enabled: None,
+                        ultracode_enabled: None,
                     }),
                     Some("autoRetryEnabled") => Ok(AgentEvent::SessionSettingsChanged {
                         auto_compaction_enabled: None,
                         auto_retry_enabled: Some(enabled),
+                        ultracode_enabled: None,
+                    }),
+                    Some("ultracodeEnabled") => Ok(AgentEvent::SessionSettingsChanged {
+                        auto_compaction_enabled: None,
+                        auto_retry_enabled: None,
+                        ultracode_enabled: Some(enabled),
                     }),
                     _ => bail!("unknown session setting"),
                 };

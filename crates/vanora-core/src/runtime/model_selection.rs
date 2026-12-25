@@ -862,6 +862,7 @@ pub(crate) async fn apply_pending_switches(
     scoped_models: &[ScopedModel],
     auto_compaction_enabled: &mut bool,
     auto_retry_enabled: &mut bool,
+    ultracode_enabled: &mut bool,
     pending: &PendingSwitchHandle,
     sink: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<()> {
@@ -895,6 +896,7 @@ pub(crate) async fn apply_pending_switches(
     }
     let previous_auto_compaction = *auto_compaction_enabled;
     let previous_auto_retry = *auto_retry_enabled;
+    let previous_ultracode = *ultracode_enabled;
     if let Some(request) = state.model {
         apply_model_switch(
             provider,
@@ -966,7 +968,11 @@ pub(crate) async fn apply_pending_switches(
     }
     let next_auto_compaction = state.auto_compaction.unwrap_or(*auto_compaction_enabled);
     let next_auto_retry = state.auto_retry.unwrap_or(*auto_retry_enabled);
-    if next_auto_compaction != *auto_compaction_enabled || next_auto_retry != *auto_retry_enabled {
+    let next_ultracode = state.ultracode.unwrap_or(*ultracode_enabled);
+    if next_auto_compaction != *auto_compaction_enabled
+        || next_auto_retry != *auto_retry_enabled
+        || next_ultracode != *ultracode_enabled
+    {
         append_session_entry(
             persistence,
             read_snapshot,
@@ -974,10 +980,12 @@ pub(crate) async fn apply_pending_switches(
             agent_settings_value(AgentSettings {
                 auto_compaction_enabled: next_auto_compaction,
                 auto_retry_enabled: next_auto_retry,
+                ultracode_enabled: next_ultracode,
             }),
         )?;
         *auto_compaction_enabled = next_auto_compaction;
         *auto_retry_enabled = next_auto_retry;
+        *ultracode_enabled = next_ultracode;
     }
 
     let current_model = {
@@ -1016,10 +1024,16 @@ pub(crate) async fn apply_pending_switches(
         (*auto_compaction_enabled != previous_auto_compaction).then_some(*auto_compaction_enabled);
     let auto_retry_enabled =
         (*auto_retry_enabled != previous_auto_retry).then_some(*auto_retry_enabled);
-    if auto_compaction_enabled.is_some() || auto_retry_enabled.is_some() {
+    let ultracode_enabled =
+        (*ultracode_enabled != previous_ultracode).then_some(*ultracode_enabled);
+    if auto_compaction_enabled.is_some()
+        || auto_retry_enabled.is_some()
+        || ultracode_enabled.is_some()
+    {
         sink(AgentEvent::SessionSettingsChanged {
             auto_compaction_enabled,
             auto_retry_enabled,
+            ultracode_enabled,
         })?;
     }
     Ok(())
@@ -1095,13 +1109,18 @@ pub(crate) fn thinking_level_name(level: ThinkingLevel) -> &'static str {
 pub(crate) struct AgentSettings {
     pub(crate) auto_compaction_enabled: bool,
     pub(crate) auto_retry_enabled: bool,
+    pub(crate) ultracode_enabled: bool,
 }
 
 pub(crate) fn agent_settings_value(settings: AgentSettings) -> Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "autoCompactionEnabled": settings.auto_compaction_enabled,
         "autoRetryEnabled": settings.auto_retry_enabled,
-    })
+    });
+    if settings.ultracode_enabled {
+        value["ultracodeEnabled"] = Value::Bool(true);
+    }
+    value
 }
 
 pub(crate) fn decode_agent_settings(data: &Value, entry_id: EntryId) -> Result<AgentSettings> {
@@ -1117,9 +1136,14 @@ pub(crate) fn decode_agent_settings(data: &Value, entry_id: EntryId) -> Result<A
         .with_context(|| {
             format!("agent-settings entry {entry_id} has no boolean autoRetryEnabled")
         })?;
+    let ultracode_enabled = data
+        .get("ultracodeEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(AgentSettings {
         auto_compaction_enabled,
         auto_retry_enabled,
+        ultracode_enabled,
     })
 }
 
@@ -1148,6 +1172,7 @@ pub(crate) fn decode_session_settings_from_parts(
         let changes = decode_agent_settings(&entry.data, entry.id)?;
         settings.auto_compaction_enabled = changes.auto_compaction_enabled;
         settings.auto_retry_enabled = changes.auto_retry_enabled;
+        settings.ultracode_enabled = changes.ultracode_enabled;
     }
     Ok(settings)
 }
