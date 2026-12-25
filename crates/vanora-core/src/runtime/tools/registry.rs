@@ -42,7 +42,7 @@ pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ),
     (
         "agent",
-        "delegate bounded assignments in this session, parallel investigations, parallel tasks batches, read-only planner, or isolated worktree implementations",
+        "delegate any task, parallel tasks batch, or chain to general-purpose or role subagents with explicit isolation (direct or worktree)",
     ),
     (
         "list_agents",
@@ -169,18 +169,20 @@ pub(crate) fn bash_description(shell: &crate::runtime::tool_shell::ToolShell) ->
 }
 
 pub(crate) fn definitions() -> Vec<ToolSpec> {
+    let max_subagent_tasks = crate::runtime::subagent_runtime::MAX_SUBAGENT_TASKS;
     let subagent_task = json!({
         "type":"object",
         "properties":{
-            "agent":{"type":"string","minLength":1,"description":"Configured role name, such as explorer, reviewer, worker or default."},
+            "agent":{"type":"string","minLength":1,"description":"Required role from the available subagent roles (`general`, `explorer`, `planner`, `reviewer`, `worker`, or a custom role). All roles are peers—match the role to the delegation intent: choose `general` (all-capable superset with full parent tools) for autonomous end-to-end objectives or multi-capability work; choose a built-in specialist (`explorer`, `planner`, `reviewer`, `worker`) for a single stage benefiting from its tool guardrail, SOP, or role model; choose a custom role when the assignment matches its preset workflow or capabilities."},
             "task":{"type":"string","minLength":1},
             "cwd":{"type":"string","minLength":1},
-            "isolation":{"type":"string","enum":["direct","worktree"]},
+            "isolation":{"type":"string","enum":["direct","worktree"],"description":"Required working-tree decision for this task: `direct` operates in place in cwd/workspace (for reads, non-conflicting edits, builds, packaging, tests, or non-Git folders); `worktree` creates an isolated Git worktree branch for concurrent conflicting edits."},
             "owns":{"type":"array","items":{"type":"string","minLength":1}},
             "context":{"type":"string","enum":["fresh","fork"],"description":"fresh starts with the assignment. fork also includes the available parent conversation."},
-            "schema":{"type":"object"}
+            "schema":{"type":"object"},
+            "model":{"type":"string","minLength":1,"description":"Optional configured model selector for this task. Overrides role and session defaults."}
         },
-        "required":["agent","task"],
+        "required":["agent","task","isolation"],
         "additionalProperties":false
     });
     vec![
@@ -522,23 +524,23 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "agent".to_owned(),
             description: concat!(
-                "Delegates bounded work to child agents and returns results to this session. Each child adds model usage; use codemode for deterministic call batching and workflow for staged JS control flow (loops, conditionals, retries, fan-out/fan-in). A configured role supplies instructions, tool access, and optional model settings. ",
-                "agent and task define one assignment. A tasks batch runs N independent assignments in parallel (shared run ID and inbox). A chain passes each result to the next assignment. Each child receives its own task text, including any shared interface requirements. cwd selects the directory and owns defines non-overlapping edit boundaries (overlapping writes can conflict). ",
-                "Call planner when planning input helps (comparing approaches, proposing dependencies, or role assignments), including available roles. ",
-                "Context can be fresh or forked. Explorer and planner read in place by default. Writable built-in roles default to isolated Git worktrees (isolation: worktree). Direct isolation edits in place. ",
-                "Worktree results return the branch and diff for the parent. Completed child worktrees are removed while changes wait on a branch until agent_workspaces integrates or discards them. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
-                "A launch returns a taskId immediately while children run in the background with automatic completion notification — continue independent work or end the turn instead of busy-polling task_get. send_message steers or follows up mid-flight (prefer over spawning a duplicate), task_stop cancels, and resume continues a saved run from its conversation and worktree.",
+                "Delegates session-owned work—investigation, coding, builds, packaging, testing, scripts, background processes, research, verification, or any arbitrary task—to child agents and returns results to this session. ",
+                "Choose the right coordination layer: use codemode to batch deterministic tool calls without LLM subagents; use agent for direct single-task, flat parallel `tasks`, or linear `chain` delegation integrated by this session; use workflow when multi-stage subagent pipelines need JS control flow (conditionals, loops, retries, structured `schema` handoffs) without round-tripping through this context; use team_* when work belongs to independent peer sessions (including across repositories) tracked on a shared task board. ",
+                "Every task requires `agent` (a peer role from the available subagent roles) and `isolation` (`\"direct\"` or `\"worktree\"`). All available roles are peers with no hierarchy: choose `general` (the all-capable superset inheriting full parent tools) for autonomous end-to-end objectives, builds/packaging, runtime or external-tool operations, or multi-stage closures; choose a built-in specialist (`explorer`, `planner`, `reviewer`, `worker`) for a focused single stage benefiting from tool/read-only guardrails, domain SOP, or a role-configured model; choose a user/project custom role when the assignment specifically matches its preset workflow or capabilities. Optional `model` overrides role and session defaults. ",
+                "There is no default isolation, so explicitly decide for each task: pass `\"direct\"` to work in place in `cwd`/workspace (including non-Git directories and keeping build/package outputs on disk, using `owns` for disjoint file boundaries), or pass `\"worktree\"` to isolate concurrent conflicting edits in a separate Git worktree branch (settled afterward via `agent_workspaces`). ",
+                "`task` defines one assignment, `tasks` runs N assignments in parallel (shared run ID and inbox), and `chain` passes each output to the next step. Context can be `fresh` or `fork`. Call `planner` when task breakdown helps. Project-defined roles require confirmation. Child agents cannot spawn subagents. ",
+                "A launch returns `taskId` immediately while children run in the background with automatic completion notification — continue independent work or end the turn instead of polling `task_get`. `send_message` steers or follows up mid-flight (prefer over spawning duplicates), `task_stop` cancels, and `resume` continues a saved run.",
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "agent":{"type":"string","minLength":1,"description":"Configured role name, such as explorer, planner, reviewer, worker or default."},
+                    "agent":{"type":"string","minLength":1,"description":"Required role from the available subagent roles (`general`, `explorer`, `planner`, `reviewer`, `worker`, or a custom role). All roles are peers—match the role to the delegation intent: choose `general` (all-capable superset with full parent tools) for autonomous end-to-end objectives or multi-capability work; choose a built-in specialist (`explorer`, `planner`, `reviewer`, `worker`) for a single stage benefiting from its tool guardrail, SOP, or role model; choose a custom role when the assignment matches its preset workflow or capabilities."},
                     "task":{"type":"string","minLength":1},
                     "resume":{"type":"string","minLength":1,"description":"Reference returned by task_get for a subagent to resume from its conversation and worktree. A completed subagent requires a new task. The dispatch ID resumes the dispatch as a whole."},
-                    "tasks":{"type":"array","description":"Concurrent assignments with one shared run ID and inbox.","minItems":1,"maxItems":8,"items":subagent_task},
-                    "chain":{"type":"array","description":"Ordered assignments. Each receives the previous output.","minItems":1,"maxItems":8,"items":subagent_task},
+                    "tasks":{"type":"array","description":"Concurrent assignments with one shared run ID and inbox.","minItems":1,"maxItems":max_subagent_tasks,"items":subagent_task},
+                    "chain":{"type":"array","description":"Ordered assignments. Each receives the previous output.","minItems":1,"maxItems":max_subagent_tasks,"items":subagent_task},
                     "cwd":{"type":"string","minLength":1},
-                    "isolation":{"type":"string","enum":["direct","worktree"]},
+                    "isolation":{"type":"string","enum":["direct","worktree"],"description":"Required working-tree decision for this task: `direct` operates in place in cwd/workspace (for reads, non-conflicting edits, builds, packaging, tests, or non-Git folders); `worktree` creates an isolated Git worktree branch for concurrent conflicting edits."},
                     "owns":{"type":"array","items":{"type":"string","minLength":1}},
                     "context":{"type":"string","enum":["fresh","fork"],"description":"fresh starts with the assignment. fork also includes the available parent conversation."},
                     "schema":{"type":"object"},
@@ -546,7 +548,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "model":{"type":"string","minLength":1,"description":"Optional configured model selector for a new launch. A resumed run keeps its saved model."}
                 },
                 "oneOf":[
-                    {"required":["agent","task"],"not":{"anyOf":[{"required":["resume"]},{"required":["tasks"]},{"required":["chain"]}]}},
+                    {"required":["agent","task","isolation"],"not":{"anyOf":[{"required":["resume"]},{"required":["tasks"]},{"required":["chain"]}]}},
                     {"required":["tasks"],"not":{"anyOf":[{"required":["resume"]},{"required":["agent"]},{"required":["task"]},{"required":["chain"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
                     {"required":["chain"],"not":{"anyOf":[{"required":["resume"]},{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
                     {"required":["resume"],"not":{"anyOf":[{"required":["agent"]},{"required":["tasks"]},{"required":["chain"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]},{"required":["model"]}]}}
@@ -699,11 +701,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             name: "workflow".to_owned(),
             description: concat!(
                 "Runs custom multi-step JavaScript orchestration (await, Promise.all, loops, conditionals, retries, fan-out/fan-in) to automate dependent implementation stages, parallel branches, and shared verification. Use agent for single or flat parallel task batches, and codemode for batching deterministic tool calls without subagent reasoning. ",
-                "Use `await agent({agent: 'reviewer', task: 'Review the report'})` to wait for a child under its role permissions (`await agent('Review the report')` uses the default role). Set `background: true` in the object to receive a launch receipt. ",
+                "Use `await agent({task: 'Build and verify package', isolation: 'direct'})` for a full-capability general-purpose subagent, or add `agent: 'reviewer'` for role-scoped permissions. Set `background: true` to receive a launch receipt. ",
                 "Call the planner role when planning or partitioning helps. Supply a schema for any structured data the script consumes. ",
                 "`await parallel(steps.map(step => agent(step)))` runs promises concurrently and returns results in input order (`{status: 'failed', error}` on failure). `await pipeline(items, item => agent(item))` waits for each mapped step before starting the next. ",
                 "`phase('Review')` labels progress and `args` holds supplied input. Use `text(ALL_TOOLS)` to see callable tools and their input schemas. Pass one object to a tool, as in `await tools.read({path: 'report.md'})`, or omit the argument when an empty object is valid. ",
-                "Git worktree steps isolate concurrent edits with explicit `owns` boundaries. Explorer and planner read in place by default. Writable built-in roles use worktrees in Git repositories with a commit, falling back to direct elsewhere. Explicit isolation: 'worktree' requires Git. ",
+                "`isolation` (`'direct'` or `'worktree'`) is required on every `agent({...})` step: choose `'direct'` for in-place reads, builds, packaging, tests, non-Git directories, or disjoint edits, and `'worktree'` (requires a Git repository with a commit) with `owns` boundaries when isolating concurrent conflicting edits onto branches. ",
                 "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot, and changed_paths under _worktree. Delivered worktrees are removed when the workflow completes; branches keep changes until agent_workspaces settles them. ",
                 "Re-entrant: a session can start any number of workflows, sequentially or concurrently. Start another workflow whenever later stages need orchestration. ",
                 "Start returns a run_id and runs with automatic completion notification — continue independent work or end the turn instead of loop-polling status/result. Queued runs are waiting for a worker. status reports progress, result collects output, cancel requests cancellation, and resume continues saved progress.",
@@ -825,6 +827,8 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
             bail!("child agents cannot invoke orchestration tool {name:?}");
         }
         if name != crate::runtime::computer_use::TOOL_NAME
+            && !is_mcp_resource_tool(name)
+            && !name.starts_with("mcp__")
             && !definitions.iter().any(|tool| tool.name == name.as_str())
         {
             bail!("subagent definition names an unsupported tool {name:?}");
@@ -904,6 +908,8 @@ pub(crate) fn definitions_for_with_plugins(
             bail!("child agents cannot invoke the parent-only tool {name:?}");
         }
         if name != crate::runtime::computer_use::TOOL_NAME
+            && !is_mcp_resource_tool(name)
+            && !name.starts_with("mcp__")
             && !definitions.iter().any(|tool| tool.name == *name)
         {
             bail!("subagent definition names an unsupported tool {name:?}");

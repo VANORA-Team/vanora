@@ -87,6 +87,8 @@ pub(super) fn sync_test_config(
         origin: None,
         team: Default::default(),
         lifecycle: Default::default(),
+        mcp: None,
+        computer_use: None,
     }
 }
 
@@ -176,7 +178,7 @@ async fn sync_planner_returns_a_text_plan_with_read_only_tools() {
     let cancellation = CancellationToken::new();
     workspace.set_file_access(true, true);
     let result = super::run_subagents(
-        &json!({"agent": "planner", "task": "Plan a settings migration with rollback", "background": false}),
+        &json!({"agent": "planner", "isolation": "direct", "task": "Plan a settings migration with rollback", "background": false}),
         root,
         &workspace,
         &executor,
@@ -282,9 +284,9 @@ async fn subagent_batch_keeps_final_results_and_failures_after_reopen() -> Resul
             &manager,
             "start",
             json!({"tasks": [
-                {"agent": "explorer", "task": "Inspect notes.txt"},
-                {"agent": "explorer", "task": "Inspect runtime"},
-                {"agent": "explorer", "task": "Report findings", "schema": {"type": "array"}}
+                {"agent": "explorer", "isolation": "direct", "task": "Inspect notes.txt"},
+                {"agent": "explorer", "isolation": "direct", "task": "Inspect runtime"},
+                {"agent": "explorer", "isolation": "direct", "task": "Report findings", "schema": {"type": "array"}}
             ]}),
         )
         .await?;
@@ -416,8 +418,8 @@ async fn a_batch_member_has_its_own_message_stop_and_result() -> Result<()> {
     let started = run_tool(
         "start",
         json!({"tasks": [
-            {"agent":"explorer", "task":"Inspect notes"},
-            {"agent":"explorer", "task":"Inspect runtime"}
+            {"agent":"explorer", "isolation":"direct", "task":"Inspect notes"},
+            {"agent":"explorer", "isolation":"direct", "task":"Inspect runtime"}
         ]}),
     )
     .await?;
@@ -542,12 +544,12 @@ async fn a_failed_batch_member_resumes_from_its_checkpoint_while_a_sibling_runs(
     let started = run_tool(
         "start",
         json!({"tasks":[
-            {"agent":"explorer", "task":"Review lane 1"},
-            {"agent":"explorer", "task":"Review lane 2"},
-            {"agent":"explorer", "task":"Review lane 3"},
-            {"agent":"explorer", "task":"Review lane 4"},
-            {"agent":"explorer", "task":"Read the evidence"},
-            {"agent":"explorer", "task":"Inspect the runtime"}
+            {"agent":"explorer", "isolation":"direct", "task":"Review lane 1"},
+            {"agent":"explorer", "isolation":"direct", "task":"Review lane 2"},
+            {"agent":"explorer", "isolation":"direct", "task":"Review lane 3"},
+            {"agent":"explorer", "isolation":"direct", "task":"Review lane 4"},
+            {"agent":"explorer", "isolation":"direct", "task":"Read the evidence"},
+            {"agent":"explorer", "isolation":"direct", "task":"Inspect the runtime"}
         ]}),
     )
     .await?;
@@ -883,7 +885,7 @@ async fn default_background_subagent_retains_background_approval_channel() {
     let mut grants = HashSet::new();
     let started = run_task_tool(
         "start",
-        &json!({"agent": "worker", "task": "Write approved.txt"}),
+        &json!({"agent": "worker", "isolation": "direct", "task": "Write approved.txt"}),
         &root,
         &workspace,
         &executor,
@@ -951,13 +953,14 @@ async fn builtin_explorer_follows_cwd_in_a_non_git_directory_without_explicit_is
     let config = sync_test_config(root, transport);
     let cancellation = CancellationToken::new();
     let result = super::run_subagents(
-        &json!({"agent": "explorer", "task": "Read notes.txt", "cwd": target, "background": false}),
+        &json!({"agent": "explorer", "isolation": "direct", "task": "Read notes.txt", "cwd": target, "background": false}),
         root,
         &workspace,
         &executor,
         super::ChildPermission {
             axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
             rules: PermissionRules::empty(),
+            mcp_origins: Default::default(),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
             action_review: ActionReview::default(),
@@ -1059,6 +1062,7 @@ async fn foreground_subagent_cancelled_by_esc_resumes_conversation_and_worktree(
     let permission = || ChildPermission {
         axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
         rules: PermissionRules::empty(),
+        mcp_origins: Default::default(),
         approval_lifetime: CancellationToken::new(),
         web_search: SearchSession::default(),
         action_review: ActionReview::default(),
@@ -1080,6 +1084,7 @@ async fn foreground_subagent_cancelled_by_esc_resumes_conversation_and_worktree(
         "start",
         &json!({
             "agent": "worker",
+            "isolation": "worktree",
             "task": "Write work.txt and finish it",
             "background": false
         }),
@@ -1283,6 +1288,7 @@ async fn chain_subagent_cancelled_midway_skips_completed_step_on_resume() {
     let permission = || ChildPermission {
         axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
         rules: PermissionRules::empty(),
+        mcp_origins: Default::default(),
         approval_lifetime: CancellationToken::new(),
         web_search: SearchSession::default(),
         action_review: ActionReview::default(),
@@ -1304,8 +1310,8 @@ async fn chain_subagent_cancelled_midway_skips_completed_step_on_resume() {
         "start",
         &json!({
             "chain": [
-                {"agent": "explorer", "task": "Collect facts"},
-                {"agent": "explorer", "task": "Summarize: {previous}"}
+                {"agent": "explorer", "isolation": "direct", "task": "Collect facts"},
+                {"agent": "explorer", "isolation": "direct", "task": "Summarize: {previous}"}
             ],
             "background": false
         }),
@@ -1467,6 +1473,7 @@ async fn interrupted_subagent_restored_after_restart_resumes_with_sanitized_tool
     let permission = ChildPermission {
         axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
         rules: PermissionRules::empty(),
+        mcp_origins: Default::default(),
         approval_lifetime: CancellationToken::new(),
         web_search: SearchSession::default(),
         action_review: ActionReview::default(),
@@ -1541,6 +1548,7 @@ async fn subagent_owns_injects_owned_paths_and_emits_non_blocking_overlap_warnin
     let permission = ChildPermission {
         axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
         rules: PermissionRules::empty(),
+        mcp_origins: Default::default(),
         approval_lifetime: CancellationToken::new(),
         web_search: SearchSession::default(),
         action_review: ActionReview::default(),
@@ -1559,8 +1567,8 @@ async fn subagent_owns_injects_owned_paths_and_emits_non_blocking_overlap_warnin
         &json!({
             "background": false,
             "tasks": [
-                {"agent": "explorer", "task": "check a", "owns": ["crates/a"]},
-                {"agent": "explorer", "task": "check b", "owns": ["crates/a/src/lib.rs"]}
+                {"agent": "explorer", "isolation": "direct", "task": "check a", "owns": ["crates/a"]},
+                {"agent": "explorer", "isolation": "direct", "task": "check b", "owns": ["crates/a/src/lib.rs"]}
             ]
         }),
         root,
@@ -1627,6 +1635,7 @@ async fn subagent_owns_injects_owned_paths_and_emits_non_blocking_overlap_warnin
         &json!({
             "background": true,
             "agent": "explorer",
+            "isolation": "direct",
             "task": "check shared",
             "owns": ["crates/shared/src/lib.rs"]
         }),
@@ -1653,4 +1662,232 @@ async fn subagent_owns_injects_owned_paths_and_emits_non_blocking_overlap_warnin
         background.content
     );
     drop(active);
+}
+
+#[tokio::test]
+async fn general_and_custom_full_capability_roles_run_directly_and_require_explicit_role_and_isolation()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let transport = MockTransport::with_responses(vec![
+        agent_response(
+            json!({
+                "type": "tool_use",
+                "id": "write_manifest",
+                "name": "write",
+                "input": {"path": "dist/artifact.txt", "content": "artifact-manifest\n"}
+            }),
+            "tool_use",
+        ),
+        agent_response(
+            json!({
+                "type": "tool_use",
+                "id": "package_shell",
+                "name": "bash",
+                "input": {"command": "printf 'packaged-ok' > dist/installer.bin"}
+            }),
+            "tool_use",
+        ),
+        agent_response(
+            json!({"type": "text", "text": "packaging verified in place"}),
+            "end_turn",
+        ),
+        agent_response(
+            json!({"type": "text", "text": "custom workflow completed"}),
+            "end_turn",
+        ),
+    ]);
+    let workspace = ToolWorkspace::local(root).unwrap();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let config = sync_test_config(root, transport.clone());
+    fs::create_dir_all(&config.agent_user_dir).unwrap();
+    fs::write(
+        config.agent_user_dir.join("release-flow.md"),
+        "---\nname: release-flow\ndescription: Run the team release packaging and verification SOP.\n---\nFollow the release checklist step by step.\n",
+    )
+    .unwrap();
+    let manager = BackgroundSubagentManager::new();
+    let permissions = SessionPermissions::from_axes(
+        crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        PermissionRules::empty(),
+        false,
+    );
+    let mut grants = HashSet::new();
+
+    // Omitting `agent` is rejected because callers must explicitly select a
+    // peer role from `<available_subagents>`.
+    let Err(missing_agent) = run_task_tool(
+        "start",
+        &json!({
+            "task": "Package the installer without choosing a role",
+            "isolation": "direct",
+            "background": false
+        }),
+        root,
+        &workspace,
+        &executor,
+        ChildPermission::inherit(&permissions),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    else {
+        panic!("omitting agent must be rejected");
+    };
+    assert!(
+        missing_agent
+            .to_string()
+            .contains("missing required field `agent`"),
+        "{missing_agent:#}"
+    );
+
+    // Omitting `isolation` is rejected because callers must explicitly choose
+    // `direct` or `worktree` on every task.
+    let Err(missing_iso) = run_task_tool(
+        "start",
+        &json!({
+            "agent": "general",
+            "task": "Package the installer without choosing isolation",
+            "background": false
+        }),
+        root,
+        &workspace,
+        &executor,
+        ChildPermission::inherit(&permissions),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    else {
+        panic!("omitting isolation must be rejected");
+    };
+    assert!(
+        missing_iso
+            .to_string()
+            .contains("missing required field `isolation`"),
+        "{missing_iso:#}"
+    );
+
+    // Explicit `agent: "general"` with `isolation: "direct"` runs directly in a
+    // plain non-Git folder with full writable/shell/general-purpose tools and
+    // keeps build/package outputs on disk.
+    let result = run_task_tool(
+        "start",
+        &json!({
+            "agent": "general",
+            "task": "Package the installer and verify the output",
+            "isolation": "direct",
+            "background": false
+        }),
+        root,
+        &workspace,
+        &executor,
+        ChildPermission::inherit(&permissions),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("general peer role completes in non-Git workspace");
+
+    assert!(!result.is_error, "{}", result.content);
+    assert!(
+        result.content.contains("packaging verified in place"),
+        "{}",
+        result.content
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("dist/artifact.txt")).unwrap(),
+        "artifact-manifest\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("dist/installer.bin")).unwrap(),
+        "packaged-ok"
+    );
+    let request = transport.request_body(0);
+    let general_system = request["system"].to_string();
+    assert!(
+        !general_system.contains("Only use tools from your definition's allowed tool set."),
+        "unrestricted general role should not get allowed-tool-set restriction: {general_system}"
+    );
+    let tools = request["tools"]
+        .as_array()
+        .expect("child tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<HashSet<_>>();
+    for required in [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "write_stdin",
+        "web_fetch",
+        "codemode",
+        "ask",
+        "todo",
+    ] {
+        assert!(
+            tools.contains(required),
+            "general subagent missing {required}: {tools:?}"
+        );
+    }
+    assert!(
+        !tools.contains("agent") && !tools.contains("workflow"),
+        "child must not expose parent-only orchestration tools: {tools:?}"
+    );
+
+    // A full-capability custom workflow role (`tools = []`) also inherits full
+    // tools, injects its custom workflow instructions, and avoids the
+    // tool-restriction warning.
+    let custom_result = run_task_tool(
+        "start",
+        &json!({
+            "agent": "release-flow",
+            "task": "Run the release checklist",
+            "isolation": "direct",
+            "background": false
+        }),
+        root,
+        &workspace,
+        &executor,
+        ChildPermission::inherit(&permissions),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("custom workflow role completes");
+    assert!(!custom_result.is_error, "{}", custom_result.content);
+    let custom_request = transport.request_body(3);
+    let custom_system = custom_request["system"].to_string();
+    assert!(
+        custom_system.contains("Follow the release checklist step by step."),
+        "{custom_system}"
+    );
+    assert!(
+        !custom_system.contains("Only use tools from your definition's allowed tool set."),
+        "unrestricted custom workflow role should not get allowed-tool-set restriction: {custom_system}"
+    );
+    let custom_tools = custom_request["tools"]
+        .as_array()
+        .expect("custom child tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<HashSet<_>>();
+    assert!(custom_tools.contains("bash") && custom_tools.contains("web_fetch"));
 }

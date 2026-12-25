@@ -952,19 +952,6 @@ fn git_directory(repo_root: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git_dir.trim()))
 }
 
-/// Whether `directory` lies inside a Git repository with at least one commit,
-/// which is the precondition for creating an isolated subagent worktree.
-pub(crate) fn supports_worktree_isolation(directory: &Path) -> bool {
-    let Ok(directory) = canonical_path(directory) else {
-        return false;
-    };
-    let Ok(repo_root) = repository_root(&directory) else {
-        return false;
-    };
-    directory.starts_with(&repo_root)
-        && git_text(&repo_root, ["rev-parse", "--verify", "HEAD^{commit}"]).is_ok()
-}
-
 fn create_worktree_snapshot(parent_root: &Path, managed_root: &Path) -> Result<PreparedWorktree> {
     let parent_root = canonical_path(parent_root)
         .with_context(|| format!("resolve parent tool directory {}", parent_root.display()))?;

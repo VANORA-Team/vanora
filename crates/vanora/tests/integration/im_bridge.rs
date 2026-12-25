@@ -2131,7 +2131,7 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
                     Some("call_ask_bob") => sse_tool_body(
                         "call_delegate_explorer",
                         "agent",
-                        json!({"agent":"explorer", "task":"Read notes.txt and report its content."}),
+                        json!({"agent":"explorer", "isolation":"direct", "task":"Read notes.txt and report its content."}),
                     ),
                     Some("call_delegate_explorer") => sse_text_body("The explorer will check the notes."),
                     Some("call_read_notes") => sse_text_body("notes.txt contains deploy-ready."),

@@ -588,6 +588,11 @@ pub(crate) struct SubagentConfig {
     /// join; a configuration built without a session belongs to no team.
     pub team: crate::runtime::team::TeamMembership,
     pub lifecycle: SubagentLifecycle,
+    /// Connected MCP servers inherited from the parent session so general-purpose
+    /// and MCP-enabled subagents can invoke MCP tools and resources.
+    pub mcp: Option<crate::runtime::mcp::McpClientManager>,
+    /// Desktop automation control handle inherited from the parent session.
+    pub computer_use: Option<crate::runtime::ComputerUseControl>,
 }
 
 impl SubagentConfig {
@@ -620,6 +625,8 @@ impl SubagentConfig {
             origin: None,
             team: crate::runtime::team::TeamMembership::default(),
             lifecycle: SubagentLifecycle::default(),
+            mcp: None,
+            computer_use: None,
         }
     }
 

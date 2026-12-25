@@ -1016,6 +1016,7 @@ impl AgentSession {
                 _ = cancellation.cancelled() => {},
                 _ = mcp.connect(permission, interaction.as_ref()) => {},
             }
+            subagent_config.mcp = Some(mcp.clone());
             for message in mcp.take_diagnostics() {
                 tracked_sink(AgentEvent::Warning { message })?;
             }

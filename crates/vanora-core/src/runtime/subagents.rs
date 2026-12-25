@@ -21,7 +21,7 @@ pub enum AgentScope {
 }
 
 /// Built-in role identifiers available without a definition file.
-pub const BUILTIN_AGENT_IDS: [&str; 5] = ["default", "worker", "explorer", "planner", "reviewer"];
+pub const BUILTIN_AGENT_IDS: [&str; 5] = ["general", "worker", "explorer", "planner", "reviewer"];
 
 /// Where a subagent's effective model came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,13 +146,11 @@ fn resolved_or_parent(
         }
     }
 }
-/// How a subagent's working tree is isolated.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+/// Optional working-tree isolation declared on a subagent definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum SubagentIsolation {
-    #[default]
-    Worktree,
-    /// Read-only definitions may use the parent working tree directly.
     None,
+    Worktree,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -167,7 +165,9 @@ pub struct SubagentDefinition {
     pub tools: Vec<String>,
     /// Optional provider model selector.
     pub model: Option<String>,
-    pub isolation: SubagentIsolation,
+    /// Optional isolation constraint declared by a custom definition. Built-in
+    /// roles leave this unset; callers always choose `direct` or `worktree` per task.
+    pub isolation: Option<SubagentIsolation>,
     /// Tool names removed from the resolved allowlist.
     pub disallowed_tools: Vec<String>,
     pub permission_mode: Option<String>,
@@ -183,18 +183,19 @@ const WORKSPACE_READ_TOOLS: [&str; 6] = ["read", "grep", "find", "ls", "lsp", "l
 fn builtin_agents() -> Vec<SubagentDefinition> {
     vec![
         SubagentDefinition {
-            id: "default".to_owned(),
-            name: "default".to_owned(),
+            id: "general".to_owned(),
+            name: "general".to_owned(),
             builtin: true,
-            description: "General-purpose work assigned by the parent, including investigation and implementation.".to_owned(),
+            description: "All-capable general-purpose subagent with the full parent toolset for end-to-end objectives, cross-stage work, builds, packaging, testing, runtime or external-tool operations, or any delegated task."
+                .to_owned(),
             tools: Vec::new(),
             model: None,
-            isolation: SubagentIsolation::Worktree,
+            isolation: None,
             disallowed_tools: Vec::new(),
             permission_mode: None,
             max_turns: None,
             effort: None,
-            instructions: "Complete the task assigned by the parent. For a bug fix, restore the violated condition at its source across the affected paths within the assignment. Report the changed behavior, verification evidence and any related path outside the assignment. Integration into the parent checkout belongs to the parent.".to_owned(),
+            instructions: String::new(),
         },
         SubagentDefinition {
             id: "worker".to_owned(),
@@ -216,7 +217,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             .map(str::to_owned)
             .collect(),
             model: None,
-            isolation: SubagentIsolation::Worktree,
+            isolation: None,
             disallowed_tools: Vec::new(),
             permission_mode: None,
             max_turns: None,
@@ -233,7 +234,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
                 .map(str::to_owned)
                 .collect(),
             model: None,
-            isolation: SubagentIsolation::None,
+            isolation: None,
             disallowed_tools: Vec::new(),
             permission_mode: None,
             max_turns: None,
@@ -250,7 +251,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
                 .map(str::to_owned)
                 .collect(),
             model: None,
-            isolation: SubagentIsolation::None,
+            isolation: None,
             disallowed_tools: Vec::new(),
             permission_mode: Some("read-only".to_owned()),
             max_turns: None,
@@ -273,7 +274,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
                 .map(str::to_owned)
                 .collect(),
             model: None,
-            isolation: SubagentIsolation::Worktree,
+            isolation: None,
             disallowed_tools: Vec::new(),
             permission_mode: None,
             max_turns: None,
@@ -561,13 +562,6 @@ pub fn build_subagent_catalog_with_resolved(
         let configured = models
             .roles
             .get(&id)
-            .or_else(|| {
-                if id == "default" {
-                    models.model.as_ref()
-                } else {
-                    None
-                }
-            })
             .map(|entry| entry.model.trim().to_owned())
             .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"));
         let selected = (!resolved.model.trim().is_empty()).then(|| resolved.model.clone());
@@ -627,7 +621,7 @@ pub fn build_subagent_catalog_with_resolved(
             origin_detail: None,
             availability,
             reason,
-            selectable: id != "default",
+            selectable: true,
             editable: !matches!(origin.as_str(), "project"),
             user_configured_model: configured,
             definition_model: definition.model.clone(),
@@ -638,10 +632,10 @@ pub fn build_subagent_catalog_with_resolved(
             fallback_reason,
             tools: definition.tools.clone(),
             permission_mode: definition.permission_mode.clone(),
-            isolation: match definition.isolation {
+            isolation: definition.isolation.map(|isolation| match isolation {
                 SubagentIsolation::Worktree => "worktree".to_owned(),
                 SubagentIsolation::None => "none".to_owned(),
-            },
+            }),
         });
     }
     let global_entry = models.model.as_ref().filter(|entry| {
@@ -759,48 +753,22 @@ pub(crate) fn discover_agent_catalog_with_extras(
     Ok((discovered.definitions, discovered.project_ids))
 }
 
-fn parse_isolation(value: Option<&str>, path: &Path) -> Result<SubagentIsolation> {
+fn parse_isolation(value: Option<&str>, path: &Path) -> Result<Option<SubagentIsolation>> {
     match value.map(str::trim) {
-        None | Some("") | Some("worktree") => Ok(SubagentIsolation::Worktree),
-        Some("none") => Ok(SubagentIsolation::None),
+        None | Some("") => Ok(None),
+        Some("none" | "direct") => Ok(Some(SubagentIsolation::None)),
+        Some("worktree") => Ok(Some(SubagentIsolation::Worktree)),
         Some(other) => bail!(
-            "invalid subagent isolation {other:?} in {}; expected `worktree` or `none`",
+            "invalid subagent isolation {other:?} in {}; expected `direct`, `none`, or `worktree`",
             path.display()
         ),
     }
 }
 
-/// `isolation: none` is only allowed for a non-empty, fully read-only tool set.
-pub fn validate_definition_isolation(definition: &SubagentDefinition) -> Result<()> {
-    if definition.isolation != SubagentIsolation::None {
-        return Ok(());
-    }
-    if definition.tools.is_empty() {
-        bail!(
-            "subagent {:?} uses isolation `none` but does not list tools; list only read-only tools",
-            definition.id
-        );
-    }
-    const READ_ONLY: &[&str] = &[
-        "read",
-        "grep",
-        "find",
-        "ls",
-        "lsp",
-        "lsp_diagnostics",
-        "web_fetch",
-        "web_search",
-    ];
-    if let Some(tool) = definition
-        .tools
-        .iter()
-        .find(|tool| !READ_ONLY.contains(&tool.as_str()))
-    {
-        bail!(
-            "subagent {:?} uses isolation `none` with non-read-only tool {tool:?}",
-            definition.id
-        );
-    }
+/// Validate definition isolation settings. Both direct in-place execution
+/// (`none` / `direct`) and `worktree` isolation are valid for any tool set;
+/// callers explicitly choose `isolation` per task.
+pub fn validate_definition_isolation(_definition: &SubagentDefinition) -> Result<()> {
     Ok(())
 }
 
@@ -1081,6 +1049,16 @@ pub const MAX_SUBAGENT_CATALOG_CHARS: usize = 4_000;
 /// Render the configured agents as a compact system-prompt block. The model
 /// chooses a subagent by matching these descriptions to the task.
 pub fn available_subagents_prompt(definitions: &[SubagentDefinition]) -> String {
+    available_subagents_prompt_with_origins(definitions, &BTreeMap::new())
+}
+
+/// Like [`available_subagents_prompt`], but includes objective invocation
+/// qualifiers when a role comes from the project scope or declares a required
+/// `isolation` mode. All roles remain flat peers in discovery order.
+pub fn available_subagents_prompt_with_origins(
+    definitions: &[SubagentDefinition],
+    origins: &BTreeMap<String, String>,
+) -> String {
     if definitions.is_empty() {
         return String::new();
     }
@@ -1089,7 +1067,24 @@ pub fn available_subagents_prompt(definitions: &[SubagentDefinition]) -> String 
     let mut truncated = false;
     for definition in definitions {
         let description = one_line(&definition.description, 240);
-        let line = format!("- {}: {}\n", definition.id, description);
+        let mut tags = Vec::new();
+        if origins
+            .get(&definition.id)
+            .is_some_and(|origin| origin == "project")
+        {
+            tags.push("project: agentScope=\"both\"");
+        }
+        match definition.isolation {
+            Some(SubagentIsolation::None) => tags.push("isolation=\"direct\""),
+            Some(SubagentIsolation::Worktree) => tags.push("isolation=\"worktree\""),
+            None => {}
+        }
+        let qualifier = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(", "))
+        };
+        let line = format!("- {}: {}{}\n", definition.id, description, qualifier);
         if output.len() + line.len() + closing.len() > MAX_SUBAGENT_CATALOG_CHARS {
             truncated = true;
             break;
@@ -1255,20 +1250,68 @@ mod tests {
         );
     }
     #[test]
-    fn isolation_none_requires_read_only_tools() {
-        let mut definition = builtin_agents().pop().expect("a built-in");
-        definition.isolation = SubagentIsolation::None;
-        assert!(validate_definition_isolation(&definition).is_ok());
-        definition.tools = vec![
-            "read".to_owned(),
-            "web_fetch".to_owned(),
-            "web_search".to_owned(),
-        ];
-        assert!(validate_definition_isolation(&definition).is_ok());
-        definition.tools.push("write".to_owned());
-        assert!(validate_definition_isolation(&definition).is_err());
-        definition.tools = Vec::new();
-        assert!(validate_definition_isolation(&definition).is_err());
+    fn definitions_have_no_default_isolation_and_allow_any_valid_toolset() -> Result<()> {
+        let builtins = builtin_agents();
+        for definition in &builtins {
+            assert_eq!(
+                definition.isolation, None,
+                "built-in {:?} must have no default isolation",
+                definition.id
+            );
+            validate_definition_isolation(definition)?;
+        }
+
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        fs::create_dir_all(&user)?;
+        fs::write(
+            user.join("omitted.toml"),
+            "name = \"omitted\"\ndescription = \"omitted isolation\"\ntools = [\"write\", \"bash\"]\n",
+        )?;
+        fs::write(
+            user.join("direct.toml"),
+            "name = \"direct\"\ndescription = \"direct isolation\"\nisolation = \"direct\"\n",
+        )?;
+        fs::write(
+            user.join("none.toml"),
+            "name = \"none\"\ndescription = \"none isolation\"\nisolation = \"none\"\n",
+        )?;
+        fs::write(
+            user.join("worktree.toml"),
+            "name = \"worktree\"\ndescription = \"opt-in worktree\"\nisolation = \"worktree\"\n",
+        )?;
+        fs::write(
+            user.join("markdown.md"),
+            "---\nname: markdown\ndescription: markdown without isolation\n---\nHandle any task.\n",
+        )?;
+
+        let discovered =
+            discover_agents(&user, directory.path().join("project"), AgentScope::User)?;
+        let by_id = discovered
+            .into_iter()
+            .map(|definition| (definition.id.clone(), definition))
+            .collect::<BTreeMap<_, _>>();
+        for id in ["omitted", "markdown"] {
+            assert_eq!(by_id[id].isolation, None, "{id}");
+            validate_definition_isolation(&by_id[id])?;
+        }
+        for id in ["direct", "none"] {
+            assert_eq!(by_id[id].isolation, Some(SubagentIsolation::None), "{id}");
+            validate_definition_isolation(&by_id[id])?;
+        }
+        assert_eq!(
+            by_id["worktree"].isolation,
+            Some(SubagentIsolation::Worktree)
+        );
+
+        fs::write(
+            user.join("bad-iso.toml"),
+            "name = \"bad-iso\"\ndescription = \"bad\"\nisolation = \"sandbox\"\n",
+        )?;
+        assert!(
+            discover_agents(&user, directory.path().join("project"), AgentScope::User).is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -1299,11 +1342,19 @@ mod tests {
         for definition in &builtins {
             validate_definition_isolation(definition).expect("valid built-in isolation");
         }
+        let general_agent = builtins
+            .iter()
+            .find(|definition| definition.id == "general")
+            .expect("general");
+        assert!(general_agent.tools.is_empty());
+        assert!(general_agent.instructions.is_empty());
+        assert!(builtins.iter().all(|definition| definition.id != "default"));
+
         let explorer = builtins
             .iter()
             .find(|definition| definition.id == "explorer")
             .expect("explorer");
-        assert_eq!(explorer.isolation, SubagentIsolation::None);
+        assert_eq!(explorer.isolation, None);
         assert!(explorer.tools.iter().any(|tool| tool == "lsp"));
         assert!(explorer.tools.iter().any(|tool| tool == "lsp_diagnostics"));
 
@@ -1324,6 +1375,34 @@ mod tests {
                 definition.id
             );
         }
+
+        let mut custom = builtins.clone();
+        custom.push(SubagentDefinition {
+            id: "release-packager".to_owned(),
+            name: "release-packager".to_owned(),
+            builtin: false,
+            description: "Build and verify release installers.".to_owned(),
+            tools: Vec::new(),
+            model: None,
+            isolation: Some(SubagentIsolation::None),
+            disallowed_tools: Vec::new(),
+            permission_mode: None,
+            max_turns: None,
+            effort: None,
+            instructions: "Package and verify.".to_owned(),
+        });
+        let origins = BTreeMap::from([("release-packager".to_owned(), "project".to_owned())]);
+        let with_origins = available_subagents_prompt_with_origins(&custom, &origins);
+        assert!(
+            with_origins.contains(
+                "- release-packager: Build and verify release installers. [project: agentScope=\"both\", isolation=\"direct\"]"
+            ),
+            "{with_origins}"
+        );
+        assert!(
+            with_origins.contains("- general: "),
+            "built-in roles carry no constraint brackets: {with_origins}"
+        );
     }
 
     #[test]
@@ -1427,7 +1506,7 @@ mod tests {
                 description: format!("first line\nsecond line {}", "x".repeat(400)),
                 tools: Vec::new(),
                 model: None,
-                isolation: SubagentIsolation::Worktree,
+                isolation: None,
                 disallowed_tools: Vec::new(),
                 permission_mode: None,
                 max_turns: None,
@@ -1491,21 +1570,22 @@ mod tests {
         assert!(planner.selectable);
         assert!(planner.editable);
         assert_eq!(planner.permission_mode.as_deref(), Some("read-only"));
-        assert_eq!(planner.isolation, "none");
+        assert_eq!(planner.isolation, None);
         assert_eq!(planner.source, "parent");
         assert_eq!(planner.effective_source, "parent");
         assert_eq_optional(&planner.fallback_reason, None);
-        let default = catalog
+        let general = catalog
             .roles
             .iter()
-            .find(|role| role.id == "default")
-            .expect("default");
-        assert!(!default.selectable);
-        assert!(default.editable);
+            .find(|role| role.id == "general")
+            .expect("general");
+        assert!(general.selectable);
+        assert!(general.editable);
         assert_eq_optional(
-            &default.resolved_model.as_ref().map(|m| m.model_id.as_str()),
+            &general.resolved_model.as_ref().map(|m| m.model_id.as_str()),
             Some("parent-model"),
         );
+        assert!(catalog.roles.iter().all(|role| role.id != "default"));
         Ok(())
     }
 
@@ -1761,13 +1841,13 @@ mod tests {
     }
 
     #[test]
-    fn catalog_marks_invalid_isolation_and_tool_limits_unavailable() -> Result<()> {
+    fn catalog_marks_invalid_tool_limits_unavailable_and_allows_direct_writers() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let user = directory.path().join("user");
         fs::create_dir_all(&user)?;
         fs::write(
-            user.join("bad-iso.toml"),
-            "name = \"bad-iso\"\ndescription = \"bad isolation\"\ntools = [\"write\"]\nisolation = \"none\"\n",
+            user.join("direct-writer.toml"),
+            "name = \"direct-writer\"\ndescription = \"direct writer\"\ntools = [\"write\"]\nisolation = \"none\"\n",
         )?;
         fs::write(
             user.join("bad-tool.toml"),
@@ -1794,8 +1874,8 @@ mod tests {
                 .find(|role| role.id == id)
                 .unwrap_or_else(|| panic!("missing role {id}"))
         };
-        assert_eq!(role("bad-iso").availability, "unavailable");
-        assert_eq!(role("bad-iso").reason.as_deref(), Some("invalid_isolation"));
+        assert_eq!(role("direct-writer").availability, "available");
+        assert_eq!(role("direct-writer").reason, None);
         assert_eq!(role("bad-tool").availability, "unavailable");
         assert_eq!(role("bad-tool").reason.as_deref(), Some("invalid_tools"));
         assert_eq!(role("bad-unknown").availability, "unavailable");
@@ -1820,9 +1900,9 @@ mod tests {
                     },
                 ),
                 (
-                    "default".to_owned(),
+                    "general".to_owned(),
                     SubagentRoleModel {
-                        model: "user/default".to_owned(),
+                        model: "user/general".to_owned(),
                         source: SubagentModelSource::User,
                     },
                 ),
@@ -1871,9 +1951,9 @@ mod tests {
             }
         );
         assert_eq!(
-            models.resolve("default", None, "parent/model"),
+            models.resolve("general", None, "parent/model"),
             ResolvedSubagentModel {
-                model: "user/default".to_owned(),
+                model: "user/general".to_owned(),
                 source: SubagentModelSource::User,
             }
         );

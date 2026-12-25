@@ -322,9 +322,11 @@ mod tests {
     #[tokio::test]
     async fn a_run_is_reported_as_stuck_unless_it_waits_for_the_user() {
         let manager = BackgroundSubagentManager::new();
-        let invocation = parse_subagent_invocation(&json!({"agent": "worker", "task": "work"}))
-            .unwrap()
-            .invocation;
+        let invocation = parse_subagent_invocation(
+            &json!({"agent": "worker", "isolation": "direct", "task": "work"}),
+        )
+        .unwrap()
+        .invocation;
         let start = BackgroundSubagentStart::from_invocation(&invocation, None);
         let registration = manager.begin_run(start, true).unwrap();
         let task_id = registration.run.task_id().to_owned();

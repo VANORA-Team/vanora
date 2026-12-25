@@ -168,8 +168,8 @@ async fn a_team_task_owner_can_share_subagent_outcomes() -> anyhow::Result<()> {
     let dispatch_result = team_call(
         "agent",
         json!({"tasks":[
-            {"agent":"explorer", "task":"Report runtime findings"},
-            {"agent":"explorer", "task":"Report TUI findings"}
+            {"agent":"explorer", "isolation":"direct", "task":"Report runtime findings"},
+            {"agent":"explorer", "isolation":"direct", "task":"Report TUI findings"}
         ]}),
         &mate,
         "mate",
@@ -409,7 +409,7 @@ fn maps_definition_permission_and_effort() {
         description: String::new(),
         tools: Vec::new(),
         model: None,
-        isolation: crate::runtime::subagents::SubagentIsolation::Worktree,
+        isolation: None,
         disallowed_tools: Vec::new(),
         permission_mode: None,
         max_turns: None,

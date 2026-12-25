@@ -36,19 +36,19 @@ use crate::runtime::{
 };
 
 /// Maximum number of tasks accepted for parallel or chained execution.
-pub const MAX_SUBAGENT_TASKS: usize = 8;
+pub const MAX_SUBAGENT_TASKS: usize = 16;
 
 /// Maximum number of concurrently polled parallel tasks.
-pub const MAX_PARALLEL_SUBAGENTS: usize = 4;
+pub const MAX_PARALLEL_SUBAGENTS: usize = 8;
 
 /// Maximum number of background invocation records retained by one session.
 pub const MAX_BACKGROUND_SUBAGENT_TASKS: usize = 64;
 
 /// Maximum number of background invocations running at once in one session.
-pub const MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS: usize = 8;
+pub const MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS: usize = 16;
 
 /// Maximum child agents running at once across every run in one session.
-pub const MAX_ACTIVE_SUBAGENT_THREADS: usize = 8;
+pub const MAX_ACTIVE_SUBAGENT_THREADS: usize = 32;
 
 /// Maximum number of characters retained for a persisted prompt.
 const MAX_PERSISTED_SUBAGENT_PROMPT_CHARS: usize = 4_000;
@@ -528,17 +528,31 @@ impl SubagentRunCheckpoint {
     }
 
     pub(crate) fn invocation(&self) -> SubagentInvocation {
+        let has_shared_worktree = self.shared_worktree_container.is_some();
         let mut tasks = self
             .tasks
             .iter()
-            .map(|spec| SubagentTask {
+            .enumerate()
+            .map(|(index, spec)| SubagentTask {
                 agent: spec.agent.clone(),
                 task: spec.prompt.clone(),
                 cwd: spec.cwd.clone(),
-                isolation: spec.isolation,
+                isolation: spec.isolation.unwrap_or_else(|| {
+                    if has_shared_worktree
+                        || self
+                            .steps
+                            .get(index)
+                            .is_some_and(|step| step.worktree_container.is_some())
+                    {
+                        crate::runtime::subagent_request::SubagentExecutionMode::Worktree
+                    } else {
+                        crate::runtime::subagent_request::SubagentExecutionMode::Direct
+                    }
+                }),
                 owns: spec.owns.clone(),
                 context: spec.context,
                 schema: spec.schema.clone(),
+                model: None,
             })
             .collect::<Vec<_>>();
         match self.kind {
@@ -633,7 +647,7 @@ impl BackgroundSubagentStart {
                     agent: task.agent,
                     prompt: task.task,
                     cwd: task.cwd,
-                    isolation: task.isolation,
+                    isolation: Some(task.isolation),
                     owns: task.owns,
                     context: task.context,
                     model: None,
@@ -5236,7 +5250,7 @@ mod background_persistence_tests {
     fn thread_cap_blocks_new_runs_and_releases_on_settle() {
         let manager = BackgroundSubagentManager::new();
         let mut runs = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..(MAX_ACTIVE_SUBAGENT_THREADS / 2) {
             runs.push(
                 manager
                     .begin_run(test_start(BackgroundSubagentKind::Parallel, None), false)
@@ -5247,7 +5261,7 @@ mod background_persistence_tests {
             manager
                 .begin_run(test_start(BackgroundSubagentKind::Parallel, None), false)
                 .is_err(),
-            "nine child agents exceed the eight-thread cap"
+            "child agents beyond MAX_ACTIVE_SUBAGENT_THREADS ({MAX_ACTIVE_SUBAGENT_THREADS}) exceed the thread cap"
         );
         runs[0]
             .run
@@ -5268,7 +5282,7 @@ mod background_persistence_tests {
 
         {
             let mut registrations = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..(MAX_ACTIVE_SUBAGENT_THREADS / 2) {
                 registrations.push(
                     workflow
                         .register(|| {
@@ -5845,10 +5859,11 @@ mod progress_tests {
             agent: agent.to_owned(),
             task: format!("{agent} task"),
             cwd: None,
-            isolation: None,
+            isolation: crate::runtime::subagent_request::SubagentExecutionMode::Direct,
             owns: Vec::new(),
             context: crate::runtime::SubagentContext::Fresh,
             schema: None,
+            model: None,
         };
         let parallel =
             SubagentInvocation::Parallel(["a", "b", "c", "d", "e", "f"].map(task).to_vec());
@@ -5881,10 +5896,11 @@ mod progress_tests {
             agent: "worker".to_owned(),
             task: "update core".to_owned(),
             cwd: None,
-            isolation: None,
+            isolation: crate::runtime::subagent_request::SubagentExecutionMode::Direct,
             owns: vec!["crates/vanora-core/src/team.rs".to_owned()],
             context: crate::runtime::SubagentContext::Fresh,
             schema: None,
+            model: None,
         });
         let start = BackgroundSubagentStart::from_invocation(&invocation, None);
         let persisted =

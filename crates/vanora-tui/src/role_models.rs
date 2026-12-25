@@ -106,10 +106,6 @@ impl RoleModelPicker {
     }
 }
 
-fn selectable_role(role: &str) -> bool {
-    role != "default"
-}
-
 fn role_item(id: &str, name: &str) -> PromptAutocompleteItem {
     PromptAutocompleteItem {
         value: id.to_owned(),
@@ -123,7 +119,6 @@ pub(crate) fn argument_suggestions(prefix: &str) -> Vec<PromptAutocompleteItem> 
         prefix,
         BUILTIN_AGENT_IDS
             .into_iter()
-            .filter(|role| selectable_role(role))
             .map(|role| role_item(role, role)),
     )
 }
@@ -181,12 +176,11 @@ fn open_picker(app: &mut App, source: &RoleSource, role: Option<&str>) -> Result
     } else {
         (user_models.clone(), AgentScope::User)
     };
-    let mut definitions = vanora_core::runtime::discover_agents(
+    let definitions = vanora_core::runtime::discover_agents(
         user_config.join("agents"),
         source.directory.join(".vanora/agents"),
         scope,
     )?;
-    definitions.retain(|definition| selectable_role(&definition.id));
     let items = definitions
         .iter()
         .map(|definition| role_item(&definition.id, &definition.name))
@@ -324,8 +318,12 @@ mod tests {
         open_picker(&mut app, &resources, None)?;
         let picker = app.role_model_picker.as_ref().context("role picker")?;
         assert!(
+            picker.choices().filtered_position("general").is_some(),
+            "the general peer role must appear in /role-models"
+        );
+        assert!(
             picker.choices().filtered_position("default").is_none(),
-            "the fallback role must not appear in /role-models"
+            "the removed default role must not appear in /role-models"
         );
         press(&mut app, KeyCode::Enter);
         let picker = app.role_model_picker.as_ref().context("role picker")?;
@@ -369,6 +367,13 @@ mod tests {
                 .is_none()
         );
 
+        open_picker(&mut app, &resources, Some("general"))?;
+        assert_eq!(
+            app.role_model_picker
+                .as_ref()
+                .and_then(RoleModelPicker::role_for_model_list),
+            Some("general")
+        );
         open_picker(&mut app, &resources, Some("worker"))?;
         assert_eq!(
             app.role_model_picker

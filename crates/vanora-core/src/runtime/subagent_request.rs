@@ -6,10 +6,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::runtime::subagents::AgentScope;
+use crate::runtime::{subagent_runtime::MAX_SUBAGENT_TASKS, subagents::AgentScope};
 
-const MAX_SUBAGENT_TASKS: usize = 8;
-const OPTIONAL_TASK_FIELDS: &[&str] = &["cwd", "isolation", "owns", "context", "schema"];
+const OPTIONAL_TASK_FIELDS: &[&str] = &["cwd", "owns", "context", "schema", "model"];
 
 /// A request to run one or more named subagents.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +37,7 @@ pub enum SubagentContext {
     Fork,
 }
 
-/// Directory execution requested by the caller. An omitted mode uses the entry point's default.
+/// Directory execution explicitly chosen by the caller (`direct` or `worktree`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SubagentExecutionMode {
@@ -52,17 +51,19 @@ pub struct SubagentTask {
     pub agent: String,
     pub task: String,
     pub cwd: Option<PathBuf>,
-    pub isolation: Option<SubagentExecutionMode>,
+    pub isolation: SubagentExecutionMode,
     /// Repository-relative paths this lane expects to own. Advisory only.
     pub owns: Vec<String>,
     pub context: SubagentContext,
     /// Optional JSON schema for the final output.
     pub schema: Option<Value>,
+    /// Optional per-task model selector overriding role and session defaults.
+    pub model: Option<String>,
 }
 
 /// Parse a single, parallel, or chained subagent invocation.
 ///
-/// Accepted shapes are `{ "agent", "task", "cwd?" }`,
+/// Accepted shapes are `{ "task", "isolation", "agent?", "cwd?", "model?" }`,
 /// `{ "tasks": [...] }`, and `{ "chain": [...] }`. Invocation-level scope
 /// and confirmation options are retained in [`ParsedSubagentInvocation`].
 pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocation> {
@@ -79,6 +80,7 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
             "owns",
             "context",
             "schema",
+            "model",
             "tasks",
             "chain",
             "agentScope",
@@ -94,13 +96,16 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
         || object.contains_key("isolation")
         || object.contains_key("owns")
         || object.contains_key("context")
-        || object.contains_key("schema");
+        || object.contains_key("schema")
+        || object.contains_key("model");
     let parallel_present = object.contains_key("tasks");
     let chain_present = object.contains_key("chain");
     let mode_count = single_present as usize + parallel_present as usize + chain_present as usize;
 
     if mode_count == 0 {
-        bail!("subagent invocation must specify `agent` and `task`, `tasks`, or `chain`");
+        bail!(
+            "subagent invocation must specify `agent`, `task`, and `isolation`, `tasks`, or `chain`"
+        );
     }
     if mode_count > 1 {
         bail!("subagent invocation must use exactly one mode: single, `tasks`, or `chain`");
@@ -153,7 +158,8 @@ fn parse_task_list(value: &Value, field: &str) -> Result<Vec<SubagentTask>> {
                 .keys()
                 .filter(|key| {
                     let key = key.as_str();
-                    !matches!(key, "agent" | "task") && !OPTIONAL_TASK_FIELDS.contains(&key)
+                    !matches!(key, "agent" | "task" | "isolation")
+                        && !OPTIONAL_TASK_FIELDS.contains(&key)
                 })
                 .map(|key| format!("`{path}.{}`", key.escape_debug())),
         );
@@ -161,7 +167,7 @@ fn parse_task_list(value: &Value, field: &str) -> Result<Vec<SubagentTask>> {
     }
     if !unknown.is_empty() {
         bail!(
-            "Unknown subagent task fields {}. No tasks were started. Each invocation validates its full `{field}` array. Each item requires `agent` and `task`. \
+            "Unknown subagent task fields {}. No tasks were started. Each invocation validates its full `{field}` array. Each item requires `agent`, `task`, and `isolation` (`direct` or `worktree`). \
              The only optional item fields are `{}`.",
             unknown.join(", "),
             OPTIONAL_TASK_FIELDS.join("`, `"),
@@ -184,10 +190,12 @@ fn parse_task(object: &Map<String, Value>, context: &str) -> Result<SubagentTask
         Some(_) => bail!("{context}.cwd must be a string"),
     };
     let isolation = match object.get("isolation") {
-        None => None,
+        None => bail!(
+            "{context} is missing required field `isolation` (must explicitly specify `direct` or `worktree`)"
+        ),
         Some(value) => match value.as_str() {
-            Some("direct") => Some(SubagentExecutionMode::Direct),
-            Some("worktree") => Some(SubagentExecutionMode::Worktree),
+            Some("direct") => SubagentExecutionMode::Direct,
+            Some("worktree") => SubagentExecutionMode::Worktree,
             _ => bail!("{context}.isolation must be `direct` or `worktree`"),
         },
     };
@@ -220,6 +228,13 @@ fn parse_task(object: &Map<String, Value>, context: &str) -> Result<SubagentTask
         Some(_) => bail!("{context}.schema must be a JSON object"),
     };
 
+    let model = match object.get("model") {
+        None => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim().to_owned()),
+        Some(Value::String(_)) => bail!("{context}.model must not be empty"),
+        Some(_) => bail!("{context}.model must be a string"),
+    };
+
     Ok(SubagentTask {
         agent,
         task,
@@ -228,6 +243,7 @@ fn parse_task(object: &Map<String, Value>, context: &str) -> Result<SubagentTask
         owns,
         context: agent_context,
         schema,
+        model,
     })
 }
 
@@ -430,6 +446,121 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn explicit_role_isolation_per_task_model_and_limit_validate() {
+        let single = parse_subagent_invocation(&json!({
+            "agent": "general",
+            "task": "Investigate auth",
+            "isolation": "direct"
+        }))
+        .unwrap();
+        assert_eq!(
+            single.invocation,
+            SubagentInvocation::Single(SubagentTask {
+                agent: "general".to_owned(),
+                task: "Investigate auth".to_owned(),
+                cwd: None,
+                isolation: SubagentExecutionMode::Direct,
+                owns: Vec::new(),
+                context: SubagentContext::Fresh,
+                schema: None,
+                model: None,
+            })
+        );
+
+        let parallel = parse_subagent_invocation(&json!({
+            "tasks": [
+                {"agent": "general", "task": "Trace parser", "isolation": "direct"},
+                {"agent": "general", "task": "Implement fix", "isolation": "worktree", "model": "openai/gpt-5.4-mini"},
+                {"agent": "reviewer", "task": "Audit diff", "isolation": "direct"}
+            ]
+        }))
+        .unwrap();
+        let SubagentInvocation::Parallel(tasks) = parallel.invocation else {
+            panic!("expected parallel invocation");
+        };
+        assert_eq!(tasks[0].agent, "general");
+        assert_eq!(tasks[0].isolation, SubagentExecutionMode::Direct);
+        assert_eq!(tasks[0].model, None);
+        assert_eq!(tasks[1].agent, "general");
+        assert_eq!(tasks[1].isolation, SubagentExecutionMode::Worktree);
+        assert_eq!(tasks[1].model.as_deref(), Some("openai/gpt-5.4-mini"));
+        assert_eq!(tasks[2].agent, "reviewer");
+        assert_eq!(tasks[2].isolation, SubagentExecutionMode::Direct);
+
+        let chain = parse_subagent_invocation(&json!({
+            "chain": [
+                {"agent": "general", "task": "Step one", "isolation": "direct"},
+                {"agent": "general", "task": "Step two", "isolation": "worktree", "model": "anthropic/claude-sonnet-4.5"}
+            ]
+        }))
+        .unwrap();
+        let SubagentInvocation::Chain(chain_tasks) = chain.invocation else {
+            panic!("expected chain invocation");
+        };
+        assert_eq!(chain_tasks[0].agent, "general");
+        assert_eq!(chain_tasks[0].isolation, SubagentExecutionMode::Direct);
+        assert_eq!(chain_tasks[1].agent, "general");
+        assert_eq!(chain_tasks[1].isolation, SubagentExecutionMode::Worktree);
+        assert_eq!(
+            chain_tasks[1].model.as_deref(),
+            Some("anthropic/claude-sonnet-4.5")
+        );
+
+        // Both `agent` and `isolation` are strictly required across single, tasks, and chain.
+        for missing_agent in [
+            json!({"task": "Investigate auth", "isolation": "direct"}),
+            json!({"tasks": [{"task": "Trace parser", "isolation": "direct"}]}),
+            json!({"chain": [{"task": "Step one", "isolation": "direct"}]}),
+        ] {
+            let error = parse_subagent_invocation(&missing_agent)
+                .expect_err("omitted agent must be rejected")
+                .to_string();
+            assert!(error.contains("missing required field `agent`"), "{error}");
+        }
+        for missing_iso in [
+            json!({"agent": "general", "task": "Investigate auth"}),
+            json!({"tasks": [{"agent": "general", "task": "Trace parser"}]}),
+            json!({"chain": [{"agent": "general", "task": "Step one"}]}),
+        ] {
+            let error = parse_subagent_invocation(&missing_iso)
+                .expect_err("omitted isolation must be rejected")
+                .to_string();
+            assert!(
+                error.contains("missing required field `isolation`"),
+                "{error}"
+            );
+        }
+
+        assert!(
+            parse_subagent_invocation(&json!({"agent": "", "task": "x", "isolation": "direct"}))
+                .is_err()
+        );
+        assert!(
+            parse_subagent_invocation(&json!({
+                "agent": "general",
+                "task": "x",
+                "isolation": "direct",
+                "model": "   "
+            }))
+            .is_err()
+        );
+
+        let at_limit: Vec<Value> = (0..MAX_SUBAGENT_TASKS)
+            .map(
+                |i| json!({"agent": "general", "task": format!("task {i}"), "isolation": "direct"}),
+            )
+            .collect();
+        assert!(parse_subagent_invocation(&json!({"tasks": at_limit})).is_ok());
+
+        let over_limit: Vec<Value> = (0..=MAX_SUBAGENT_TASKS)
+            .map(
+                |i| json!({"agent": "general", "task": format!("task {i}"), "isolation": "direct"}),
+            )
+            .collect();
+        assert!(parse_subagent_invocation(&json!({"tasks": over_limit})).is_err());
+    }
+
+    #[test]
     fn rejected_task_lists_report_unknown_fields_in_every_item() {
         for field in ["tasks", "chain"] {
             let error = parse_subagent_invocation(&json!({
@@ -473,10 +604,11 @@ mod tests {
             agent: "worker".to_owned(),
             task: "edit".to_owned(),
             cwd: None,
-            isolation: None,
+            isolation: SubagentExecutionMode::Direct,
             owns: owns.iter().map(|path| (*path).to_owned()).collect(),
             context: SubagentContext::Fresh,
             schema: None,
+            model: None,
         };
         let start = |owns: &[&str]| BackgroundSubagentStart {
             kind: BackgroundSubagentKind::Single,

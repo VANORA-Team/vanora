@@ -87,6 +87,8 @@ mod tests {
                 origin: None,
                 team: Default::default(),
                 lifecycle: Default::default(),
+                mcp: None,
+                computer_use: None,
             };
             Self {
                 _directory: directory,
@@ -536,7 +538,7 @@ mod tests {
             &mut host,
             &mut TestSession::default(),
             json!({
-                "script": "return await agent({ agent: 'missing-role', task: 'Review the report' });",
+                "script": "return await agent({ agent: 'missing-role', isolation: 'direct', task: 'Review the report' });",
             }),
             None,
             PermissionMode::Allow,
@@ -583,7 +585,7 @@ mod tests {
         let result = run_workflow(
             &mut host,
             &mut TestSession::default(),
-            json!({"script": r#"return await agent({agent: "reviewer", task: "Review the report"}, "Another task");"#}),
+            json!({"script": r#"return await agent({agent: "reviewer", isolation: "direct", task: "Review the report"}, "Another task");"#}),
             None,
             PermissionMode::Allow,
             &CancellationToken::new(),
@@ -947,7 +949,7 @@ mod tests {
             &mut session,
             json!({
                 "yield_time_ms": 0,
-                "script": "return await agent({agent:'reviewer', task:'Wait for the model'});"
+                "script": "return await agent({agent:'reviewer', isolation:'direct', task:'Wait for the model'});"
             }),
             None,
             PermissionMode::Allow,
@@ -998,7 +1000,7 @@ mod tests {
             &mut session,
             json!({
                 "yield_time_ms":0,
-                "script":"// @options: {\"timeout_ms\": 2000}\nreturn await agent({agent:'reviewer', task:'Wait for the model', background:true});"
+                "script":"// @options: {\"timeout_ms\": 2000}\nreturn await agent({agent:'reviewer', isolation:'direct', task:'Wait for the model', background:true});"
             }),
             None,
             PermissionMode::Allow,
@@ -1081,7 +1083,7 @@ mod tests {
         let result = run_workflow(
             &mut host,
             &mut session,
-            json!({"script":"await agent({agent:'reviewer', task:'Review this', background:true}); return 'script returned';"}),
+            json!({"script":"await agent({agent:'reviewer', isolation:'direct', task:'Review this', background:true}); return 'script returned';"}),
             None,
             PermissionMode::Allow,
             &CancellationToken::new(),
@@ -1130,7 +1132,7 @@ mod tests {
         let started = run_workflow(
             &mut host,
             &mut session,
-            json!({"yield_time_ms":0, "args":{"phase":"Reviewing"}, "script":"// @options: {\"timeout_ms\": 3000}\nphase(args.phase); return await agent({agent:'reviewer', task:'Review review.txt'});"}),
+            json!({"yield_time_ms":0, "args":{"phase":"Reviewing"}, "script":"// @options: {\"timeout_ms\": 3000}\nphase(args.phase); return await agent({agent:'reviewer', isolation:'direct', task:'Review review.txt'});"}),
             None,
             PermissionMode::Allow,
             &CancellationToken::new(),
@@ -1263,8 +1265,8 @@ mod tests {
         let script = format!(
             r#"
             const steps = [
-              {{agent: 'worker', cwd: {}, task: 'Build the frontend'}},
-              {{agent: 'worker', cwd: {}, task: 'Edit the blocked directory'}},
+              {{agent: 'worker', cwd: {}, isolation: 'direct', task: 'Build the frontend'}},
+              {{agent: 'worker', cwd: {}, isolation: 'direct', task: 'Edit the blocked directory'}},
             ];
             return await parallel(steps.map(agent));
         "#,
@@ -1432,7 +1434,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_worker_defaults_to_isolated_worktree_and_attaches_schema_metadata() {
+    async fn workflow_worktree_step_attaches_schema_metadata_and_chains_into_direct_review() {
         use std::{fs, process::Command};
 
         let build = std::env::current_exe().unwrap();
@@ -1547,11 +1549,12 @@ mod tests {
 
         let script = r#"
             phase("explore");
-            const explored = await agent({ agent: "explorer", cwd: args.repo, task: "Inspect app" });
+            const explored = await agent({ agent: "explorer", cwd: args.repo, isolation: "direct", task: "Inspect app" });
             phase("implement");
             const edit = await agent({
                 agent: "worker",
                 cwd: args.repo,
+                isolation: "worktree",
                 owns: ["src/app.txt"],
                 task: "Update app after: " + explored,
                 schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] }
@@ -1784,13 +1787,14 @@ mod tests {
             json!({"script": r#"
                 const tasks = await agent({
                     agent: 'planner',
+                    isolation: 'direct',
                     task: 'Describe independent checks for session isolation, one string per check.',
                     schema: {type: 'array', items: {type: 'string'}, minItems: 1, maxItems: 2}
                 });
                 phase("parallel validation");
-                const lanes = await parallel(tasks.map(task => agent({agent: 'explorer', task})));
+                const lanes = await parallel(tasks.map(task => agent({agent: 'explorer', isolation: 'direct', task})));
                 phase("cross-check");
-                return await agent('Cross-check: ' + JSON.stringify(lanes));
+                return await agent({agent: 'general', task: 'Cross-check: ' + JSON.stringify(lanes), isolation: 'direct'});
             "#}),
             None,
             PermissionMode::Allow,
@@ -1819,7 +1823,7 @@ mod tests {
         assert_eq!(runs.len(), 4);
         assert!(
             runs.iter()
-                .any(|run| run.steps.iter().any(|step| step.agent == "default"))
+                .any(|run| run.steps.iter().any(|step| step.agent == "general"))
         );
         assert!(
             runs.iter()
@@ -1964,7 +1968,7 @@ mod tests {
         let script = r#"
             phase("Stage 1");
             const [scan, edit] = await parallel([
-                agent({ agent: "explorer", cwd: args.repo, task: "Scan repo" }),
+                agent({ agent: "explorer", cwd: args.repo, isolation: "direct", task: "Scan repo" }),
                 agent({ agent: "worker", cwd: args.repo, isolation: "worktree", task: "Edit draft.txt" }),
                 agent({ agent: "worker", cwd: args.repo, isolation: "worktree", task: "Write notes.txt" }),
             ]);
@@ -1972,6 +1976,7 @@ mod tests {
             const summary = await agent({
                 agent: "explorer",
                 cwd: args.repo,
+                isolation: "direct",
                 task: "Combine: " + scan + " | " + edit,
             });
             return { scan, edit, summary };
@@ -2254,8 +2259,8 @@ mod tests {
             json!({
                 "yield_time_ms": 0,
                 "script": r#"
-                    const first = await agent({ agent: "explorer", task: "Step one" });
-                    const second = await agent({ agent: "explorer", task: "Step two: " + first });
+                    const first = await agent({ agent: "explorer", isolation: "direct", task: "Step one" });
+                    const second = await agent({ agent: "explorer", isolation: "direct", task: "Step two: " + first });
                     return first + " -> " + second;
                 "#
             }),
@@ -2442,7 +2447,7 @@ mod tests {
             &mut session.workflows,
             "test-workflow-revoke",
             &json!({
-                "script": "return await agent({ agent: 'reviewer', task: 'Wait for revocation' });"
+                "script": "return await agent({ agent: 'reviewer', isolation: 'direct', task: 'Wait for revocation' });"
             }),
             &host.root,
             &host.workspace,

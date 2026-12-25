@@ -44,7 +44,8 @@ pub struct SubagentRoleInfo {
     pub tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
-    pub isolation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
 }
 
 /// The complete role catalog for a workspace or a live session.

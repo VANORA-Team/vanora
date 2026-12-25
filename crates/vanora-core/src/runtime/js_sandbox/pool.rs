@@ -16,7 +16,7 @@ use tokio::{
 
 use crate::runtime::CancellationToken;
 
-const DEFAULT_SCRIPT_WORKERS: usize = 2;
+const DEFAULT_SCRIPT_WORKERS: usize = 4;
 const MAX_SCRIPT_WORKERS: usize = 16;
 pub(crate) const SCRIPT_WORKER_WAIT: Duration = Duration::from_secs(60);
 

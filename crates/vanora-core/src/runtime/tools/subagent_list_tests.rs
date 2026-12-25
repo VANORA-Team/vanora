@@ -32,6 +32,8 @@ fn test_config(root: &Path) -> SubagentConfig {
         origin: None,
         team: Default::default(),
         lifecycle: Default::default(),
+        mcp: None,
+        computer_use: None,
     }
 }
 
@@ -49,11 +51,31 @@ fn list_shows_builtin_roles_and_resolved_models() -> Result<()> {
 
     let (output, is_error) = list_subagents(&json!({"action": "list"}), &config)?;
     assert!(!is_error);
+    assert!(output.contains("`general` (builtin)"), "{output}");
+    assert!(!output.contains("`default`"), "{output}");
+    assert!(
+        output.contains(
+            "access: writable, isolation: required per call (direct | worktree), tools: inherited"
+        ),
+        "{output}"
+    );
     assert!(output.contains("`explorer` (builtin)"));
     assert!(output.contains("`worker` (builtin)"));
+    assert!(
+        output.contains(
+            "access: writable, isolation: required per call (direct | worktree), tools: read, write, edit"
+        ),
+        "{output}"
+    );
     assert!(output.contains("`planner` (builtin)"));
     assert!(output.contains("model: claude-haiku-4-5 (user)"));
     assert!(output.contains("`reviewer` (builtin)"));
+    assert!(
+        output.contains(
+            "access: read-only, isolation: required per call (direct | worktree), tools: read, grep, find, ls"
+        ),
+        "{output}"
+    );
     assert!(output.contains("model: parent-model (parent)"));
 
     config.subagent_models.roles.insert(
@@ -226,8 +248,12 @@ fn list_reports_plugin_origin_scope_availability_and_invalid_roles() -> Result<(
         "name = \"user-only\"\ndescription = \"user role\"\ntools = [\"read\"]\n",
     )?;
     std::fs::write(
-        config.agent_user_dir.join("bad-iso.toml"),
-        "name = \"bad-iso\"\ndescription = \"bad isolation\"\ntools = [\"write\"]\nisolation = \"none\"\n",
+        config.agent_user_dir.join("direct-writer.toml"),
+        "name = \"direct-writer\"\ndescription = \"direct writer\"\ntools = [\"write\"]\nisolation = \"none\"\n",
+    )?;
+    std::fs::write(
+        config.agent_user_dir.join("bad-tool.toml"),
+        "name = \"bad-tool\"\ndescription = \"parent tool\"\ntools = [\"agent\"]\n",
     )?;
     std::fs::write(
         config.agent_project_dir.join("worker-file.toml"),
@@ -243,10 +269,11 @@ fn list_reports_plugin_origin_scope_availability_and_invalid_roles() -> Result<(
     assert!(!is_error);
     assert!(user.contains("`plugin-only` (plugin)"), "{user}");
     assert!(user.contains("`user-only` (user)"), "{user}");
+    assert!(user.contains("`direct-writer` (user)"), "{user}");
     assert!(user.contains("`worker` (builtin)"), "{user}");
     assert!(!user.contains("`project-only`"), "{user}");
     assert!(
-        user.contains("availability: unavailable (invalid_isolation)"),
+        user.contains("availability: unavailable (invalid_tools)"),
         "{user}"
     );
 
@@ -311,7 +338,7 @@ async fn old_model_only_roles_are_not_dispatchable_and_scope_matches_listing() -
     let cancellation = CancellationToken::new();
 
     let error = super::run_subagents(
-        &json!({"agent": "ghost", "task": "run", "background": false}),
+        &json!({"agent": "ghost", "isolation": "direct", "task": "run", "background": false}),
         directory.path(),
         &workspace,
         &executor,
@@ -329,7 +356,7 @@ async fn old_model_only_roles_are_not_dispatchable_and_scope_matches_listing() -
     assert!(error.to_string().contains("was not found"), "{error:#}");
 
     let error = super::run_subagents(
-        &json!({"agent": "project-only", "task": "run", "background": false, "agentScope": "user"}),
+        &json!({"agent": "project-only", "isolation": "direct", "task": "run", "background": false, "agentScope": "user"}),
         directory.path(),
         &workspace,
         &executor,
@@ -345,9 +372,36 @@ async fn old_model_only_roles_are_not_dispatchable_and_scope_matches_listing() -
     .await
     .expect_err("user scope must not dispatch a project role");
     assert!(error.to_string().contains("was not found"), "{error:#}");
+    assert!(
+        error.to_string().contains("agentScope"),
+        "project-only role hint should mention agentScope: {error:#}"
+    );
+
+    let isolation_mismatch = super::run_subagents(
+        &json!({"agent": "project-only", "isolation": "worktree", "task": "run", "background": false, "agentScope": "both"}),
+        directory.path(),
+        &workspace,
+        &executor,
+        ChildPermission::inherit(&permissions),
+        None,
+        &mut allowed,
+        &config,
+        None,
+        None,
+        &cancellation,
+        &mut SubagentToolMetadata::default(),
+    )
+    .await
+    .expect_err("custom role declaring isolation=none must reject worktree");
+    assert!(
+        isolation_mismatch
+            .to_string()
+            .contains("requires isolation \"direct\""),
+        "{isolation_mismatch:#}"
+    );
 
     let error = super::run_subagents(
-        &json!({"agent": "project-only", "task": "run", "background": false, "agentScope": "both"}),
+        &json!({"agent": "project-only", "isolation": "direct", "task": "run", "background": false, "agentScope": "both"}),
         directory.path(),
         &workspace,
         &executor,
@@ -405,7 +459,7 @@ async fn revoking_workspace_trust_clears_project_role_grants() -> Result<()> {
     // must not survive.
     config.agent_project_dir = PathBuf::new();
     let error = super::run_subagents(
-        &json!({"agent": "missing", "task": "run", "background": false, "agentScope": "both"}),
+        &json!({"agent": "missing", "isolation": "direct", "task": "run", "background": false, "agentScope": "both"}),
         directory.path(),
         &workspace,
         &executor,
@@ -438,7 +492,7 @@ async fn revoking_workspace_trust_clears_project_role_grants() -> Result<()> {
     assert_ne!(stale_grant, project_grant);
     let mut allowed = HashSet::from([stale_grant]);
     let error = super::run_subagents(
-        &json!({"agent": "missing", "task": "run", "background": false, "agentScope": "both"}),
+        &json!({"agent": "missing", "isolation": "direct", "task": "run", "background": false, "agentScope": "both"}),
         directory.path(),
         &workspace,
         &executor,
@@ -590,7 +644,7 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
         agent: &str,
     ) -> Result<(String, bool)> {
         super::run_subagents(
-            &json!({"agent": agent, "task": "say hi", "background": false}),
+            &json!({"agent": agent, "isolation": "direct", "task": "say hi", "background": false}),
             root,
             workspace,
             executor,
@@ -831,7 +885,9 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
     let (model, source) = super::subagent_model_display(&config, &definition);
     assert_eq!(model, "openai/gpt-4.1-mini");
     assert_eq!(source, "user");
-    let parsed = parse_subagent_invocation(&json!({"agent": "worker", "task": "hi"}))?;
+    let parsed = parse_subagent_invocation(
+        &json!({"agent": "worker", "isolation": "direct", "task": "hi"}),
+    )?;
     let start = super::subagent_start(
         &parsed.invocation,
         &invocation_tasks(&parsed.invocation),
@@ -885,6 +941,7 @@ async fn single_launch_model_override_is_recorded_and_kept_on_resume() -> Result
     let (content, failed) = super::run_subagents(
         &json!({
             "agent": "worker",
+            "isolation": "direct",
             "task": "first task",
             "model": "role-model",
             "background": true
@@ -996,8 +1053,7 @@ async fn project_role_allow_session_grant_is_reused_without_confirmation() -> Re
     let mut allowed = HashSet::new();
     let (interaction, mut requests) = InteractionClient::channel();
 
-    let input =
-        json!({"agent": "worker", "task": "first", "background": false, "agentScope": "both"});
+    let input = json!({"agent": "worker", "isolation": "direct", "task": "first", "background": false, "agentScope": "both"});
     let mut metadata = SubagentToolMetadata::default();
     let run = super::run_subagents(
         &input,
@@ -1050,7 +1106,7 @@ async fn project_role_allow_session_grant_is_reused_without_confirmation() -> Re
     // The stored grant authorizes the unchanged project definition without a
     // new interaction request.
     let (content, failed) = super::run_subagents(
-        &json!({"agent": "worker", "task": "second", "background": false, "agentScope": "both"}),
+        &json!({"agent": "worker", "isolation": "direct", "task": "second", "background": false, "agentScope": "both"}),
         root,
         &workspace,
         &executor,
