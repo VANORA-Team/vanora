@@ -3,7 +3,7 @@
 use super::{ensure_target_not_protected, string_arg};
 use crate::runtime::{
     CancellationToken,
-    tool_fs::{ToolFileSystem, ToolPath, ToolWorkspace},
+    tool_fs::{ToolFileSystem, ToolPath, ToolWorkspace, stream_existing_file_sha256},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -39,6 +39,11 @@ pub(super) async fn write_file(
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
+    if workspace.has_read_tracking()
+        && let Some(disk_sha256) = stream_existing_file_sha256(workspace, &path).await?
+    {
+        workspace.check_full_overwrite(&path, disk_sha256)?;
+    }
     let previous = workspace
         .editor_write_base(&path, None, cancellation)
         .await?;
@@ -54,6 +59,7 @@ pub(super) async fn write_file(
         true,
     )
     .await?;
+    workspace.record_file_written(&path, content.as_bytes());
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
@@ -152,4 +158,59 @@ async fn write_owned(
         bail!("Operation aborted");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn write_allows_new_file_and_guards_existing_overwrites() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workspace = ToolWorkspace::local(dir.path())?.with_read_tracking();
+        let cancellation = CancellationToken::new();
+
+        // Brand-new file succeeds without a prior read and records the written digest.
+        write_file(
+            &json!({"path": "new.txt", "content": "v1"}),
+            &workspace,
+            &cancellation,
+        )
+        .await?;
+        write_file(
+            &json!({"path": "new.txt", "content": "v2"}),
+            &workspace,
+            &cancellation,
+        )
+        .await?;
+
+        // Existing unread file cannot be overwritten.
+        let existing = dir.path().join("existing.txt");
+        std::fs::write(&existing, "initial")?;
+        let err = write_file(
+            &json!({"path": "existing.txt", "content": "clobber"}),
+            &workspace,
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("has not been read"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&existing)?, "initial");
+
+        // External disk modification blocks overwrite even after a full read.
+        let resolved = workspace.resolve_for_read("existing.txt").await?;
+        workspace.record_full_read(&resolved, Sha256::digest(b"initial").into());
+        std::fs::write(&existing, "external")?;
+        let err = write_file(
+            &json!({"path": "existing.txt", "content": "clobber"}),
+            &workspace,
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("modified on disk"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&existing)?, "external");
+        Ok(())
+    }
 }

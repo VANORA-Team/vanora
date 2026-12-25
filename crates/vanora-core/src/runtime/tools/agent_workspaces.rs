@@ -469,6 +469,14 @@ impl SettleContext<'_> {
             }
             bail!("{message}");
         }
+        for (change, target) in changes.iter().zip(&targets) {
+            match &change.after {
+                Some(contents) => self
+                    .workspace
+                    .record_file_written_if_tracked(target, contents),
+                None => self.workspace.record_file_deleted(target),
+            }
+        }
         Ok(())
     }
 

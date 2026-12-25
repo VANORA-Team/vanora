@@ -765,6 +765,9 @@ impl AgentSession {
             .background_subagents
             .prepare_recovery(header_snapshot.id.to_string());
         session.messages = messages;
+        session
+            .tool_workspace
+            .reset_read_state(!session.messages.is_empty());
         session.retry_excluded_messages = retry_excluded_messages;
         session.restore_branch_goal_entry(goal, last_goal_entry_id);
         session.todos = todos;
@@ -890,6 +893,7 @@ impl AgentSession {
         self.queue.reset_background_input();
         self.queue.clear_queue();
         self.messages.clear();
+        self.tool_workspace.reset_read_state(false);
         self.mid_convo_state = agent::MidConvoState::default();
         self.retry_excluded_messages.clear();
         self.goal = GoalState::default();
@@ -1017,6 +1021,8 @@ impl AgentSession {
             store.create_snapshot(&branch)?;
         }
         self.messages = messages;
+        self.tool_workspace
+            .reset_read_state(!self.messages.is_empty());
         self.retry_excluded_messages = retry_excluded_messages;
         self.restore_branch_goal(goal, &branch)?;
         self.todos = todos;
@@ -1280,6 +1286,8 @@ impl AgentSession {
             settings,
         ) = decode_persisted_session(&snapshot)?;
         self.messages = messages;
+        self.tool_workspace
+            .reset_read_state(!self.messages.is_empty());
         self.retry_excluded_messages = retry_excluded_messages;
         self.restore_branch_goal(goal, &snapshot)?;
         self.todos = todos;

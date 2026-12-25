@@ -15,6 +15,7 @@ use crate::runtime::{CancellationToken, lsp::WorkspaceLsp, skills::SkillCatalog}
 use super::{
     EditorBuffers, LocalToolFileSystem, ToolFileSystem, ToolPath,
     paths::{ensure_inside_task, starts_with_native},
+    read_state::{self, EditReadStatus, ReadFileState},
 };
 
 const MAX_EDITOR_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -40,6 +41,9 @@ pub struct ToolWorkspace {
     additional_roots: Arc<[PathBuf]>,
     /// Only set in the handle of one running call.
     target_rules: Option<TargetRules>,
+    /// Content-digest tracking for read-before-edit/write/delete preconditions.
+    /// Shared across cloned handles unless replaced with `with_fresh_read_state`.
+    read_state: Option<Arc<ReadFileState>>,
 }
 
 impl ToolWorkspace {
@@ -55,6 +59,7 @@ impl ToolWorkspace {
             editor_buffers: None,
             additional_roots: Arc::default(),
             target_rules: None,
+            read_state: None,
         }
     }
 
@@ -67,13 +72,27 @@ impl ToolWorkspace {
         root: impl AsRef<Path>,
         workspace_trusted: bool,
     ) -> Result<Self> {
-        Self::local_for_session(root, workspace_trusted, None)
+        Self::local_internal(root, workspace_trusted, None, None)
     }
 
     pub(crate) fn local_for_session(
         root: impl AsRef<Path>,
         workspace_trusted: bool,
         host_task_checkout: Option<&Path>,
+    ) -> Result<Self> {
+        Self::local_internal(
+            root,
+            workspace_trusted,
+            host_task_checkout,
+            Some(Arc::new(ReadFileState::new(false))),
+        )
+    }
+
+    fn local_internal(
+        root: impl AsRef<Path>,
+        workspace_trusted: bool,
+        host_task_checkout: Option<&Path>,
+        read_state: Option<Arc<ReadFileState>>,
     ) -> Result<Self> {
         let root = root
             .as_ref()
@@ -92,6 +111,7 @@ impl ToolWorkspace {
             workspace_trusted,
             skills: Some(Arc::default()),
             lsp,
+            read_state,
             ..Self::new(
                 ToolPath::new(root.to_string_lossy().into_owned()),
                 Arc::new(file_system),
@@ -122,10 +142,126 @@ impl ToolWorkspace {
     }
 
     pub(crate) fn local_for_workflow_step(&self, root: &Path, trusted: bool) -> Result<Self> {
-        // Share mutation locks with the session, but keep access settings per step.
+        // Share mutation locks and read state with the session, but keep access settings per step.
         let mut workspace = Self::local_with_trust(root, trusted && self.workspace_trusted)?;
         workspace.path_locks = Arc::clone(&self.path_locks);
+        workspace.read_state = self.read_state.clone();
         Ok(workspace)
+    }
+
+    pub(crate) fn with_read_tracking(mut self) -> Self {
+        if self.read_state.is_none() {
+            self.read_state = Some(Arc::new(ReadFileState::new(false)));
+        }
+        self
+    }
+
+    pub(crate) fn with_fresh_read_state(&self, needs_history_seed: bool) -> Self {
+        let mut workspace = self.clone();
+        workspace.read_state = self
+            .read_state
+            .is_some()
+            .then(|| Arc::new(ReadFileState::new(needs_history_seed)));
+        workspace
+    }
+
+    pub(crate) fn has_read_tracking(&self) -> bool {
+        self.read_state.is_some()
+    }
+
+    pub(crate) fn reset_read_state(&self, needs_history_seed: bool) {
+        if let Some(read_state) = &self.read_state {
+            read_state.reset(needs_history_seed);
+        }
+    }
+
+    pub(crate) async fn ensure_read_state_seeded(
+        &self,
+        messages: &[crate::runtime::model::Message],
+    ) {
+        read_state::ensure_read_state_seeded(self, messages).await;
+    }
+
+    pub(super) fn read_state(&self) -> Option<&ReadFileState> {
+        self.read_state.as_deref()
+    }
+
+    pub(crate) fn record_read_range(
+        &self,
+        path: &ToolPath,
+        sha256: [u8; 32],
+        start_line: usize,
+        end_line: usize,
+        total_lines: usize,
+        complete_file: bool,
+    ) {
+        if let Some(read_state) = &self.read_state {
+            read_state.record_read_range(
+                path,
+                sha256,
+                start_line,
+                end_line,
+                total_lines,
+                complete_file,
+            );
+        }
+    }
+
+    pub(crate) fn record_full_read(&self, path: &ToolPath, sha256: [u8; 32]) {
+        if let Some(read_state) = &self.read_state {
+            read_state.record_full_read(path, sha256);
+        }
+    }
+
+    pub(crate) fn record_file_written(&self, path: &ToolPath, bytes: &[u8]) {
+        if let Some(read_state) = &self.read_state {
+            read_state.record_file_written(path, bytes);
+        }
+    }
+
+    pub(crate) fn record_file_written_if_tracked(&self, path: &ToolPath, bytes: &[u8]) {
+        if let Some(read_state) = &self.read_state {
+            read_state.record_file_written_if_tracked(path, bytes);
+        }
+    }
+
+    pub(crate) fn record_file_deleted(&self, path: &ToolPath) {
+        if let Some(read_state) = &self.read_state {
+            read_state.record_file_deleted(path);
+        }
+    }
+
+    pub(crate) fn check_targeted_edit(
+        &self,
+        path: &ToolPath,
+        current_disk_sha256: [u8; 32],
+    ) -> Result<EditReadStatus> {
+        match &self.read_state {
+            Some(read_state) => read_state.check_targeted_edit(path, current_disk_sha256),
+            None => Ok(EditReadStatus::Untracked),
+        }
+    }
+
+    pub(crate) fn check_full_overwrite(
+        &self,
+        path: &ToolPath,
+        current_disk_sha256: [u8; 32],
+    ) -> Result<()> {
+        match &self.read_state {
+            Some(read_state) => read_state.check_full_overwrite(path, current_disk_sha256),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn check_delete_read(
+        &self,
+        path: &ToolPath,
+        current_disk_sha256: [u8; 32],
+    ) -> Result<()> {
+        match &self.read_state {
+            Some(read_state) => read_state.check_delete_read(path, current_disk_sha256),
+            None => Ok(()),
+        }
     }
 
     /// A handle to this workspace for a child that works in the same folder

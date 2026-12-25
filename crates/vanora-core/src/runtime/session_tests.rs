@@ -3354,6 +3354,91 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn read_file_state_blocks_unread_allows_non_overlapping_edit_and_seeds_on_resume()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let file = directory.path().join("notes.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n")?;
+
+        let (config, _) = tool_config(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool(
+                    "unread-edit",
+                    "edit",
+                    json!({"path": "notes.txt", "oldText": "alpha", "newText": "ALPHA"}),
+                ),
+                call_tool("read-notes", "read", json!({"path": "notes.txt"})),
+                call_tool(
+                    "edit-after-external",
+                    "edit",
+                    json!({"path": "notes.txt", "oldText": "alpha", "newText": "ALPHA"}),
+                ),
+                completion(json!({"content": "Updated."})),
+            ],
+        )?;
+        let mut session = AgentSession::create(config, store.clone())?;
+        let session_id = session.session_id().unwrap();
+        let mut results = Vec::new();
+        session
+            .prompt("Update alpha".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd { id, is_error, .. } = event {
+                    if id == "read-notes" {
+                        std::fs::write(&file, "alpha\nbeta\ngamma\ndelta\n")?;
+                    }
+                    results.push((id, is_error));
+                }
+                Ok(())
+            })
+            .await?;
+        assert_eq!(
+            results,
+            vec![
+                ("unread-edit".to_owned(), true),
+                ("read-notes".to_owned(), false),
+                ("edit-after-external".to_owned(), false),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file)?,
+            "ALPHA\nbeta\ngamma\ndelta\n"
+        );
+        drop(session);
+
+        let (resume_config, _) = tool_config(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool(
+                    "edit-after-resume",
+                    "edit",
+                    json!({"path": "notes.txt", "oldText": "ALPHA", "newText": "OMEGA"}),
+                ),
+                completion(json!({"content": "Renamed."})),
+            ],
+        )?;
+        let mut resumed = AgentSession::resume(resume_config, store, session_id)?;
+        let mut resume_errors = Vec::new();
+        resumed
+            .prompt("Rename ALPHA".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd { id, is_error, .. } = event {
+                    resume_errors.push((id, is_error));
+                }
+                Ok(())
+            })
+            .await?;
+        assert_eq!(resume_errors, vec![("edit-after-resume".to_owned(), false)]);
+        assert_eq!(
+            std::fs::read_to_string(&file)?,
+            "OMEGA\nbeta\ngamma\ndelta\n"
+        );
+        Ok(())
+    }
+
+
     fn guest() -> crate::protocol::MessageAuthor {
         crate::protocol::MessageAuthor::new(
             "grant:alice",

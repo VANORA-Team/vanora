@@ -718,6 +718,7 @@ async fn run_prompt_body(
         persist_review_usage,
         sink,
     } = callbacks;
+    tool_workspace.ensure_read_state_seeded(messages).await;
     let plugin_reviewer = plugins
         .filter(|p| p.has_seam("permission_reviewer"))
         .map(|p| {

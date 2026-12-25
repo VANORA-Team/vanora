@@ -3607,6 +3607,7 @@ async fn execute_subagent_work(
         bail!("subagent execution cancelled before workspace isolation");
     }
 
+    let parent_read_tracking = workspace.has_read_tracking();
     match invocation {
         SubagentInvocation::Parallel(tasks) => {
             // Every parallel child creates its own branch/worktree. A failed
@@ -3676,6 +3677,7 @@ async fn execute_subagent_work(
                             task,
                             definition,
                             &isolated,
+                            parent_read_tracking,
                             &config,
                             &permission,
                             interaction.as_ref(),
@@ -3780,6 +3782,7 @@ async fn execute_subagent_work(
                             task,
                             definition,
                             &isolated,
+                            parent_read_tracking,
                             &config,
                             &permission,
                             interaction.as_ref(),
@@ -3937,6 +3940,7 @@ async fn run_isolated_subagent_task(
     task: SubagentTask,
     definition: SubagentDefinition,
     isolated: &IsolatedSubagentWorkspace,
+    parent_read_tracking: bool,
     config: &SubagentConfig,
     permission: &ChildPermission,
     interaction: Option<&InteractionClient>,
@@ -3948,7 +3952,14 @@ async fn run_isolated_subagent_task(
     prompt_override: Option<String>,
 ) -> Result<String> {
     let (child_root, child_workspace) = match isolated.task_workspace(task.cwd.as_deref()).await {
-        Ok(workspace) => workspace,
+        Ok((root, workspace)) => {
+            let workspace = if parent_read_tracking {
+                workspace.with_read_tracking()
+            } else {
+                workspace
+            };
+            (root, workspace)
+        }
         Err(error) => {
             if let Some(step) = &step {
                 step.finished(&Err(format!("{error:#}")), cancellation.is_cancelled());
@@ -4722,6 +4733,7 @@ async fn drive_child_agent(
     } else {
         Vec::new()
     };
+    let needs_history_seed = !messages.is_empty();
     // Keep operational instructions in the trusted role. Some APIs render
     // developer turns as user text, so those keep the roster in the system prompt.
     let mut system_prompt = system_prompt;
@@ -4810,6 +4822,7 @@ async fn drive_child_agent(
         }
         Ok(())
     };
+    let child_workspace = child_workspace.with_fresh_read_state(needs_history_seed);
     let child_access = child_permissions.tool_file_access();
     child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
     child_workspace.set_privacy_filter(child_permissions.multi_user_privacy);
@@ -4820,7 +4833,7 @@ async fn drive_child_agent(
         &provider,
         &mut messages,
         child_root,
-        child_workspace,
+        &child_workspace,
         command_executor,
         &mut child_permissions,
         None,

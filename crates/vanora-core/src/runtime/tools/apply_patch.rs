@@ -19,10 +19,13 @@ use crate::runtime::{
     AgentEvent, CancellationToken,
     apply_patch::{self, ChangeLine, PatchOperation, UpdateChunk},
     permissions::Boundary,
-    tool_fs::{ToolPath, ToolWorkspace, editable_text},
+    tool_fs::{
+        EditReadStatus, ToolPath, ToolWorkspace, editable_text, stream_existing_file_sha256,
+    },
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -95,6 +98,8 @@ struct FileState {
     removed: usize,
     /// The patch wrote over a file that already existed.
     replaced: bool,
+    /// Read-state status when this file was first loaded from disk.
+    edit_status: EditReadStatus,
 }
 
 impl FileState {
@@ -155,6 +160,7 @@ impl Replay {
                     added: 0,
                     removed: 0,
                     replaced: false,
+                    edit_status: EditReadStatus::Untracked,
                 },
             );
         }
@@ -319,7 +325,20 @@ async fn apply_operation(
     match operation {
         PatchOperation::Add(file) => {
             let target = path(&file.path)?;
-            let state = replay.entry(&target, &file.path, read_disk(workspace, &target).await?);
+            let is_new_entry = replay.state_mut(&target).is_none();
+            let disk = if is_new_entry {
+                let disk = read_disk(workspace, &target).await?;
+                if let Some(bytes) = &disk
+                    && workspace.has_read_tracking()
+                {
+                    let disk_sha256: [u8; 32] = Sha256::digest(bytes).into();
+                    workspace.check_full_overwrite(&target, disk_sha256)?;
+                }
+                disk
+            } else {
+                None
+            };
+            let state = replay.entry(&target, &file.path, disk);
             if state.disk.is_some() {
                 state.replaced = true;
             }
@@ -349,6 +368,10 @@ async fn apply_operation(
                             file.path
                         );
                     };
+                    if workspace.has_read_tracking() {
+                        let disk_sha256: [u8; 32] = Sha256::digest(&disk).into();
+                        workspace.check_delete_read(&target, disk_sha256)?;
+                    }
                     let (removed, diff) = removed_diff(&String::from_utf8_lossy(&disk));
                     let state = replay.entry(&target, &file.path, Some(disk));
                     state.content = None;
@@ -367,7 +390,7 @@ async fn apply_operation(
         }
         PatchOperation::Update(file) => {
             let target = path(&file.path)?;
-            let (original, disk) = match replay.state_mut(&target) {
+            let (original, disk, edit_status) = match replay.state_mut(&target) {
                 Some(state) => (
                     state.content.clone().with_context(|| {
                         format!(
@@ -376,6 +399,7 @@ async fn apply_operation(
                         )
                     })?,
                     state.disk.clone(),
+                    state.edit_status,
                 ),
                 None => {
                     let disk = read_disk(workspace, &target).await?;
@@ -385,14 +409,33 @@ async fn apply_operation(
                             file.path
                         );
                     };
+                    let edit_status = if workspace.has_read_tracking() {
+                        let disk_sha256: [u8; 32] = Sha256::digest(&contents).into();
+                        workspace.check_targeted_edit(&target, disk_sha256)?
+                    } else {
+                        EditReadStatus::Untracked
+                    };
                     let content = editable_text(contents)
                         .with_context(|| format!("Update File for {:?} cannot run", file.path))?;
-                    (content, disk)
+                    (content, disk, edit_status)
                 }
             };
-            let content = apply_patch::apply_update_chunks(&file.path, &original, &file.chunks)?;
+            let content = match apply_patch::apply_update_chunks(
+                &file.path,
+                &original,
+                &file.chunks,
+            ) {
+                Ok(content) => content,
+                Err(error) if edit_status == EditReadStatus::ExternalDiskChange => {
+                    return Err(anyhow::anyhow!(
+                        "{error:#} The file changed on disk since your last read; re-read it with `read` before retrying."
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
             let (diff, added, removed) = update_diff(&file.chunks);
             let state = replay.entry(&target, &file.path, disk);
+            state.edit_status = edit_status;
             state.content = Some(content);
             state.diff = diff;
             state.added = added;
@@ -400,6 +443,14 @@ async fn apply_operation(
 
             if let Some(argument) = &file.move_to {
                 let destination = path(argument)?;
+                if destination != target
+                    && workspace.has_read_tracking()
+                    && replay.state_mut(&destination).is_none()
+                    && let Some(dest_sha256) =
+                        stream_existing_file_sha256(workspace, &destination).await?
+                {
+                    workspace.check_full_overwrite(&destination, dest_sha256)?;
+                }
                 replay.relocate(&target, &destination, argument);
             }
             Ok(())
@@ -438,11 +489,13 @@ async fn commit(
         if state.disk.is_none() {
             return Ok(());
         }
-        return workspace
+        workspace
             .file_system
             .remove(&workspace.root, &source, cancellation)
             .await
-            .with_context(|| format!("delete {}", source.as_str()));
+            .with_context(|| format!("delete {}", source.as_str()))?;
+        workspace.record_file_deleted(&source);
+        return Ok(());
     };
 
     if state.move_from.is_some() {
@@ -457,10 +510,12 @@ async fn commit(
             .rename(&workspace.root, &source, &state.target, cancellation)
             .await
             .with_context(|| format!("move {} to {}", source.as_str(), state.target.as_str()))?;
+        workspace.record_file_deleted(&source);
         if state.disk.as_deref() == Some(content.as_bytes()) {
+            workspace.record_file_written(&state.target, content.as_bytes());
             return Ok(());
         }
-        return write_resolved(
+        write_resolved(
             workspace,
             &state.target,
             content.clone().into_bytes(),
@@ -473,10 +528,13 @@ async fn commit(
                 "the file was moved to {} but its updated content could not be written",
                 state.target.as_str()
             )
-        });
+        })?;
+        workspace.record_file_written(&state.target, content.as_bytes());
+        return Ok(());
     }
 
     if state.disk.as_deref() == Some(content.as_bytes()) {
+        workspace.record_file_written(&state.target, content.as_bytes());
         return Ok(());
     }
     write_resolved(
@@ -486,7 +544,9 @@ async fn commit(
         state.disk.is_none(),
         cancellation,
     )
-    .await
+    .await?;
+    workspace.record_file_written(&state.target, content.as_bytes());
+    Ok(())
 }
 
 /// Read a resolved path's bytes, reporting absence as `None`.
@@ -663,4 +723,149 @@ fn truncate_diff(diff: String, budget: &mut usize) -> String {
         kept.push(line);
     }
     kept.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_policy(root: &Path) -> WriteTargetPolicy<'_> {
+        WriteTargetPolicy {
+            root,
+            boundary: Boundary::InsideSandbox,
+            additional_roots: &[],
+            host_task_checkout: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_patch_enforces_read_state_and_updates_silently_on_non_overlapping_change()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let workspace = ToolWorkspace::local(&root)?.with_read_tracking();
+        let cancellation = CancellationToken::new();
+
+        // Add new file succeeds without prior read.
+        let output = apply_patch_tool(
+            &json!({
+                "input": "*** Begin Patch\n*** Add File: a.txt\n+alpha\n+beta\n+gamma\n*** End Patch"
+            }),
+            "p1",
+            &workspace,
+            test_policy(&root),
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await?;
+        assert_eq!(
+            output.content,
+            "Success. Updated the following files:\nM a.txt"
+        );
+        let a_path = workspace.resolve_for_read("a.txt").await?;
+        let a_bytes = b"alpha\nbeta\ngamma\n";
+        assert_eq!(std::fs::read(root.join("a.txt"))?, a_bytes);
+
+        // Non-overlapping external change updates silently and refreshes digest.
+        std::fs::write(root.join("a.txt"), "ALPHA\nbeta\ngamma\n")?;
+        let output = apply_patch_tool(
+            &json!({
+                "input": "*** Begin Patch\n*** Update File: a.txt\n@@\n-beta\n+BETA\n*** End Patch"
+            }),
+            "p2",
+            &workspace,
+            test_policy(&root),
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await?;
+        assert_eq!(
+            output.content,
+            "Success. Updated the following files:\nM a.txt"
+        );
+        let after = b"ALPHA\nBETA\ngamma\n";
+        assert_eq!(std::fs::read(root.join("a.txt"))?, after);
+        assert_eq!(
+            workspace.check_targeted_edit(&a_path, Sha256::digest(after).into())?,
+            EditReadStatus::Fresh
+        );
+
+        // Overlapping external change produces enriched disk-change error.
+        std::fs::write(root.join("a.txt"), "ALPHA\nCONFLICT\ngamma\n")?;
+        let err = match apply_patch_tool(
+            &json!({
+                "input": "*** Begin Patch\n*** Update File: a.txt\n@@\n-BETA\n+BETA2\n*** End Patch"
+            }),
+            "p3",
+            &workspace,
+            test_policy(&root),
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("overlapping hunk should fail"),
+        };
+        assert!(err.to_string().contains("changed on disk"), "{err:#}");
+        assert!(err.to_string().contains("re-read"), "{err:#}");
+
+        // Delete is blocked when file changed on disk since last read.
+        let err = match apply_patch_tool(
+            &json!({
+                "input": "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch"
+            }),
+            "p4",
+            &workspace,
+            test_policy(&root),
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("delete on stale read should fail"),
+        };
+        assert!(err.to_string().contains("modified on disk"), "{err:#}");
+
+        // Add over existing unread file is blocked.
+        std::fs::write(root.join("existing.txt"), "keep")?;
+        let err = match apply_patch_tool(
+            &json!({
+                "input": "*** Begin Patch\n*** Add File: existing.txt\n+overwrite\n*** End Patch"
+            }),
+            "p5",
+            &workspace,
+            test_policy(&root),
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("add overwrite of unread file should fail"),
+        };
+        assert!(err.to_string().contains("has not been read"), "{err:#}");
+
+        // Move to existing unread destination is blocked.
+        let a_latest = std::fs::read(root.join("a.txt"))?;
+        workspace.record_full_read(&a_path, Sha256::digest(&a_latest).into());
+        let err = match apply_patch_tool(
+            &json!({
+                "input": "*** Begin Patch\n*** Update File: a.txt\n*** Move to: existing.txt\n@@\n-CONFLICT\n+OK\n*** End Patch"
+            }),
+            "p6",
+            &workspace,
+            test_policy(&root),
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("move onto unread destination should fail"),
+        };
+        assert!(err.to_string().contains("has not been read"), "{err:#}");
+        Ok(())
+    }
 }
