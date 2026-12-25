@@ -3322,11 +3322,9 @@ mod session_initialization_tests {
             directory.path(),
             ToolExecutionMode::Sequential,
             vec![
-                call_tool(
-                    "plan",
-                    "exit_plan_mode",
-                    json!({"plan":"Write the approved output"}),
-                ),
+                completion(json!({
+                    "content": "<proposed_plan>\nWrite the approved output\n</proposed_plan>"
+                })),
                 call_tool(
                     "output",
                     "bash",
@@ -3350,6 +3348,32 @@ mod session_initialization_tests {
             std::fs::read_to_string(directory.path().join("approved.txt"))?,
             "done"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plain_text_reply_in_plan_mode_does_not_request_approval() -> Result<()> {
+        use crate::runtime::InteractionClient;
+        let directory = tempfile::tempdir()?;
+        let (mut session, _) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![completion(json!({
+                "content": "That function parses CLI flags without modifying files."
+            }))],
+        )?;
+        let (client, mut receiver) = InteractionClient::channel();
+        session.set_interaction_client(client);
+        session.apply_plan_action(&json!({"action":"on"}))?;
+        let mut sink = |_| Ok(());
+        tokio::select! {
+            result = session.prompt("What does parse_args do?".into(), &mut sink) => result?,
+            Some(event) = receiver.recv() => {
+                panic!("plain-text plan reply must not request interaction: {event:?}");
+            }
+        }
+        assert!(session.plan_state().is_active());
+        assert_eq!(session.plan_state().plan(), None);
         Ok(())
     }
 
@@ -3539,7 +3563,6 @@ mod session_initialization_tests {
         let _ = queue.next_background_input().await;
         Ok(())
     }
-
 
     fn guest() -> crate::protocol::MessageAuthor {
         crate::protocol::MessageAuthor::new(

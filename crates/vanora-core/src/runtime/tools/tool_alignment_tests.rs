@@ -2403,17 +2403,6 @@ async fn plan_mode_allows_reads_and_exit_but_denies_mutation() {
     )
     .await
     .expect("read is allowed in plan mode");
-    authorize(
-        &tool_call("exit_plan_mode", json!({"plan": "1. Wire it"})),
-        Path::new("."),
-        &mut permissions,
-        None,
-        &mut allowed,
-        &CancellationToken::new(),
-        None,
-    )
-    .await
-    .expect("exit_plan_mode is allowed in plan mode");
 
     for name in ["write", "edit", "bash"] {
         let mut plan_permissions = permissions.clone();
