@@ -23,7 +23,7 @@ use crate::runtime::{
 };
 
 use super::{
-    append_tool_result_message, redact_tool_result_secrets, settles_before_cancel,
+    PollGuard, append_tool_result_message, redact_tool_result_secrets, settles_before_cancel,
     tool_result_message_with_blocks_and_details,
 };
 
@@ -33,6 +33,7 @@ enum PreparedParallelCall {
         details: Option<Value>,
         run_tool_result_hook: bool,
     },
+    ShortCircuited(Box<tools::ToolResult>),
     Ready(Box<tools::AuthorizedCall>),
     NeedsApproval,
 }
@@ -40,6 +41,7 @@ enum PreparedParallelCall {
 /// Execute independent tools as they clear authorization and forward streaming
 /// output as it arrives. Append results in provider call order. MCP transport
 /// calls serialize on their server's client lock.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_parallel_tool_batch<P, F>(
     calls: &[ToolCall],
@@ -62,6 +64,69 @@ pub(super) async fn execute_parallel_tool_batch<P, F>(
     session_id: &str,
     plugin_actions: Option<&Arc<PluginActions>>,
     redactor: Option<&crate::runtime::privacy::SecretRedactor>,
+    messages: &mut Vec<Message>,
+    tool_result_values: &mut Vec<Value>,
+    persist: &mut P,
+    sink: &mut F,
+) -> Result<(bool, u64)>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
+{
+    let mut poll_guard = PollGuard::default();
+    execute_parallel_tool_batch_with_poll_guard(
+        calls,
+        request_tool_names,
+        request_specs,
+        rejections,
+        tool_dir,
+        tool_workspace,
+        command_executor,
+        mcp,
+        permissions,
+        reviewer,
+        interaction,
+        queue,
+        steering,
+        session_allowed_tools,
+        cancellation,
+        model_image_resize,
+        plugins,
+        session_id,
+        plugin_actions,
+        redactor,
+        &mut poll_guard,
+        messages,
+        tool_result_values,
+        persist,
+        sink,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_parallel_tool_batch_with_poll_guard<P, F>(
+    calls: &[ToolCall],
+    request_tool_names: &HashSet<String>,
+    request_specs: &[&ToolSpec],
+    rejections: HashMap<usize, Value>,
+    tool_dir: &Path,
+    tool_workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    mcp: &McpClientManager,
+    permissions: &mut SessionPermissions,
+    reviewer: Option<&dyn AutoReviewer>,
+    interaction: Option<&InteractionClient>,
+    queue: Option<&AgentQueueHandle>,
+    steering: &SteeringSignal,
+    session_allowed_tools: &mut HashSet<String>,
+    cancellation: &CancellationToken,
+    model_image_resize: Option<&crate::runtime::ModelImageResizeOptions>,
+    plugins: Option<&PluginManager>,
+    session_id: &str,
+    plugin_actions: Option<&Arc<PluginActions>>,
+    redactor: Option<&crate::runtime::privacy::SecretRedactor>,
+    poll_guard: &mut PollGuard,
     messages: &mut Vec<Message>,
     tool_result_values: &mut Vec<Value>,
     persist: &mut P,
@@ -169,6 +234,11 @@ where
                 }
             }
         }
+        if let Some(result) = poll_guard.check_shell(&effective_call, command_executor.as_ref()) {
+            effective_calls.push(effective_call);
+            prepared.push(PreparedParallelCall::ShortCircuited(Box::new(result)));
+            continue;
+        }
         let state = match tools::authorize_without_wait(
             &effective_call,
             tool_dir,
@@ -206,6 +276,10 @@ where
                     result.details = details;
                     let result = tools::finalize_tool_result(result);
                     return (index, result, None, run_tool_result_hook);
+                }
+                PreparedParallelCall::ShortCircuited(result) => {
+                    let result = tools::finalize_tool_result(*result);
+                    return (index, result, Some(0), false);
                 }
                 PreparedParallelCall::Ready(authorized) => {
                     if cancellation.is_cancelled() {

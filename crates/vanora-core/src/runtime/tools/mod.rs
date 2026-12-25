@@ -2442,6 +2442,7 @@ fn child_session_permissions(
 #[derive(Default)]
 struct SubagentToolMetadata {
     task_id: Option<String>,
+    completion_notification: bool,
     value: Option<Value>,
     snapshot: Option<BackgroundSubagentSnapshot>,
 }
@@ -2887,10 +2888,7 @@ async fn run_subagents(
             observer(&task_id);
         }
         metadata.task_id = Some(task_id.clone());
-        let mut content = format!(
-            "{verb} background subagent task {task_id} ({task_count} task(s)). The taskId identifies this run for task_get (progress and result), send_message (input) and task_stop (cancellation)."
-        );
-        if let Some(target) = sender {
+        let watch_state = if let Some(target) = sender {
             if completion_origin.is_none()
                 && let Some(limit) = config.lifecycle.stall_notice()
             {
@@ -2900,8 +2898,8 @@ async fn run_subagents(
                     .clone()
                     .watch(async move { notice.await.map(BackgroundInput::Notification) });
             }
-            let completion = subagent_completion(manager.subscribe(), task_id);
-            if target.watch(async move {
+            let completion = subagent_completion(manager.subscribe(), task_id.clone());
+            Some(target.watch(async move {
                 let text = completion.await?;
                 Some(match completion_origin {
                     Some(submission_ref) => BackgroundInput::SubagentCompleted {
@@ -2910,13 +2908,26 @@ async fn run_subagents(
                     },
                     None => BackgroundInput::Notification(text),
                 })
-            }) {
-                content.push(' ');
-                content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
+            }))
+        } else {
+            None
+        };
+        let mut content = if watch_state == Some(true) {
+            metadata.completion_notification = true;
+            format!(
+                "{verb} background subagent task {task_id} ({task_count} task(s)). Use send_message for input or task_stop to cancel. {BACKGROUND_COMPLETION_GUIDANCE}"
+            )
+        } else {
+            let mut content = format!(
+                "{verb} background subagent task {task_id} ({task_count} task(s)). The taskId identifies this run for task_get (progress and result), send_message (input) and task_stop (cancellation)."
+            );
+            if watch_state.is_none() && report_due {
+                content.push_str(
+                    " This run waits for it before it ends, and then reports the result.",
+                );
             }
-        } else if report_due {
-            content.push_str(" This run waits for it before it ends, and then reports the result.");
-        }
+            content
+        };
         if let Some(warning) = &owns_warning {
             content.push_str("\n\n");
             content.push_str(warning);
@@ -3137,6 +3148,9 @@ async fn run_task_tool(
     result.codemode_value = metadata.value;
     if let Some(task_id) = metadata.task_id {
         result.details = Some(json!({"taskId": task_id}));
+    }
+    if metadata.completion_notification {
+        result.details.get_or_insert_with(|| json!({}))["completionNotification"] = json!(true);
     }
     if let Some(snapshot) = metadata.snapshot {
         let details = result.details.get_or_insert_with(|| json!({}));

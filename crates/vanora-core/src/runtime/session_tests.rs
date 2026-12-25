@@ -3438,6 +3438,109 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn poll_guard_short_circuits_second_consecutive_no_progress_poll() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let (config, _) = tool_config(directory.path(), ToolExecutionMode::Sequential, vec![])?;
+        let started_id = Arc::new(Mutex::new(None::<String>));
+        let poll_id_1 = Arc::clone(&started_id);
+        let poll_id_2 = Arc::clone(&started_id);
+        let transport = MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let last = body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .unwrap();
+            match last["tool_call_id"].as_str() {
+                Some("start-bash") => {
+                    let id = poll_id_1.lock().unwrap().clone().expect("session id");
+                    call_tool(
+                        "poll-1",
+                        "write_stdin",
+                        json!({"sessionId": id, "yieldMs": 0}),
+                    )
+                }
+                Some("poll-1") => {
+                    let id = poll_id_2.lock().unwrap().clone().expect("session id");
+                    call_tool(
+                        "poll-2",
+                        "write_stdin",
+                        json!({"sessionId": id, "yieldMs": 0}),
+                    )
+                }
+                Some("poll-2") => completion(json!({"content": "Waiting for exit."})),
+                _ => call_tool(
+                    "start-bash",
+                    "bash",
+                    json!({
+                        "command": "IFS= read -r line; printf 'done:%s' \"$line\"",
+                        "yieldMs": 250
+                    }),
+                ),
+            }
+        });
+        let mut config = config;
+        config.request_options.http_transport = Some(transport);
+        let mut session = AgentSession::create(config, store)?;
+        let queue = session.queue_handle();
+        queue.enable_background_input();
+
+        let mut poll_results = Vec::new();
+        session
+            .prompt("Run and wait".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd {
+                    id,
+                    is_error,
+                    details,
+                    duration_ms,
+                    ..
+                } = event
+                {
+                    if id == "start-bash" {
+                        *started_id.lock().unwrap() = details
+                            .as_ref()
+                            .and_then(|d| d["sessionId"].as_str())
+                            .map(str::to_owned);
+                    } else if id == "poll-1" || id == "poll-2" {
+                        poll_results.push((id, is_error, details, duration_ms));
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+
+        assert_eq!(poll_results.len(), 2);
+        let (id1, err1, det1, _) = &poll_results[0];
+        assert_eq!(id1, "poll-1");
+        assert!(!err1);
+        assert_eq!(
+            det1.as_ref().and_then(|d| d.get("pollShortCircuited")),
+            None
+        );
+        let (id2, err2, det2, dur2) = &poll_results[1];
+        assert_eq!(id2, "poll-2");
+        assert!(!err2);
+        assert_eq!(
+            det2.as_ref().and_then(|d| d.get("pollShortCircuited")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            det2.as_ref().and_then(|d| d.get("completionNotification")),
+            Some(&json!(true))
+        );
+        assert_eq!(*dur2, Some(0));
+
+        let session_id = started_id.lock().unwrap().clone().expect("session id");
+        session
+            .command_executor
+            .write_session(&session_id, b"ok\n".to_vec())
+            .await?;
+        let _ = queue.next_background_input().await;
+        Ok(())
+    }
+
 
     fn guest() -> crate::protocol::MessageAuthor {
         crate::protocol::MessageAuthor::new(

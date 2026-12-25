@@ -32,7 +32,7 @@ pub(crate) use system_prompt::{
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
 pub(crate) use tool_catalog::{EditToolPreference, ModelToolCatalog, RequestTools};
-pub(crate) use work_state::{WorkState, watched_running_processes};
+pub(crate) use work_state::{PollGuard, WorkState, watched_running_processes};
 
 use context::{
     CompactionGoalEvents, LiveContextUsage, OverflowRecoveryOutcome, compact_and_retry_overflow,
@@ -40,7 +40,7 @@ use context::{
     reported_context_usage_exceeds_window,
 };
 use environment::permission_notice;
-use parallel_tools::execute_parallel_tool_batch;
+use parallel_tools::execute_parallel_tool_batch_with_poll_guard;
 use retry::{
     RetryResponseObserver, emit_retry_aborted, emit_retry_exhausted, emit_retry_start,
     request_options_with_response_observer, retry_delay_ms,
@@ -956,6 +956,7 @@ async fn run_prompt_body(
     // Computed once per turn so a retried request resends the same update instead of
     // losing it, and cleared when the turn advances.
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
+    let mut poll_guard = PollGuard::default();
     let mut turn = start_turn;
     let mut working_on_goal_alone = automatic_goal;
     const GOAL_CONTINUATION_STOPPED: &str = "Automatic goal continuation stopped";
@@ -1120,6 +1121,13 @@ async fn run_prompt_body(
                 persist,
             )?;
             for message in queued_for_turn.drain(..) {
+                if matches!(
+                    message.kind,
+                    crate::runtime::model::UserInputKind::User
+                        | crate::runtime::model::UserInputKind::Notification
+                ) {
+                    poll_guard.reset();
+                }
                 work_ended |= message.kind == crate::runtime::model::UserInputKind::Notification;
                 let room_class = (message.intent == crate::protocol::MessageIntent::ChatOnly)
                     .then_some(crate::protocol::RoomMessageClass::Chitchat);
@@ -1128,6 +1136,9 @@ async fn run_prompt_body(
                 pending_wire_messages.push(message);
             }
             let ended = std::mem::take(&mut work_ended);
+            if ended {
+                poll_guard.reset();
+            }
             if let Some(notice) = work_notice(
                 todos,
                 goal,
@@ -2935,7 +2946,7 @@ async fn run_prompt_body(
                 .iter()
                 .chain(&catalog.deferred)
                 .collect::<Vec<_>>();
-            let batch = execute_parallel_tool_batch(
+            let batch = execute_parallel_tool_batch_with_poll_guard(
                 &tool_calls,
                 &executable,
                 &input_specs,
@@ -2956,6 +2967,7 @@ async fn run_prompt_body(
                 session_id,
                 plugin_actions,
                 redactor,
+                &mut poll_guard,
                 messages,
                 &mut tool_result_values,
                 persist,
@@ -3098,6 +3110,42 @@ async fn run_prompt_body(
                         None => tool_result_message(call, content, true, None),
                     };
                     let value = append_tool_result_message(messages, message, persist, sink)?;
+                    tool_result_values.push(value);
+                    continue;
+                }
+
+                if let Some(mut result) = poll_guard.check(
+                    call,
+                    workflows,
+                    background_subagents,
+                    command_executor.as_ref(),
+                ) {
+                    if let Some(redactor) = redactor {
+                        redact_tool_result_secrets(&mut result, redactor);
+                    }
+                    sink(AgentEvent::ToolCallEnd {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: result.content.clone(),
+                        is_error: result.is_error,
+                        details: result.details.clone(),
+                        duration_ms: Some(0),
+                    })?;
+                    let value = append_tool_result_message(
+                        messages,
+                        tool_result_message_with_blocks_and_details(
+                            call,
+                            result.content,
+                            result.is_error,
+                            Some(0),
+                            result.content_blocks,
+                            result.ordered_content,
+                            result.details,
+                            result.usage,
+                        ),
+                        persist,
+                        sink,
+                    )?;
                     tool_result_values.push(value);
                     continue;
                 }
