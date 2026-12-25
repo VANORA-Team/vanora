@@ -207,6 +207,8 @@ pub struct SessionReadSnapshot {
     pub auto_compaction_enabled: bool,
     /// Whether automatic transient-error retries are enabled on the active branch.
     pub auto_retry_enabled: bool,
+    /// Whether Ultracode multi-agent orchestration mode is enabled on the active branch.
+    pub ultracode_enabled: bool,
     pub goal: Value,
     pub todos: Value,
     pub plan: Value,
@@ -1581,6 +1583,7 @@ fn project_indexed_session(
                 thinking_selection,
                 auto_compaction_enabled: agent_settings.auto_compaction_enabled,
                 auto_retry_enabled: agent_settings.auto_retry_enabled,
+                ultracode_enabled: agent_settings.ultracode_enabled,
                 goal: serde_json::to_value(goal)?,
                 todos: serde_json::to_value(todos)?,
                 plan: serde_json::to_value(plan)?,
@@ -1790,6 +1793,7 @@ fn project_session(
         thinking_selection,
         auto_compaction_enabled: agent_settings.auto_compaction_enabled,
         auto_retry_enabled: agent_settings.auto_retry_enabled,
+        ultracode_enabled: agent_settings.ultracode_enabled,
         goal: serde_json::to_value(goal)?,
         todos: serde_json::to_value(todos)?,
         plan: serde_json::to_value(plan)?,

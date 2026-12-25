@@ -986,6 +986,7 @@ impl AgentSession {
                 scoped_models,
                 auto_compaction_enabled,
                 auto_retry_enabled,
+                ultracode_enabled,
                 settings,
                 pending_switch,
                 live_permissions,
@@ -1220,6 +1221,7 @@ impl AgentSession {
                         scoped_models,
                         auto_compaction_enabled,
                         auto_retry_enabled,
+                        ultracode_enabled,
                         pending_switch,
                         &mut tracked_sink,
                     )
@@ -1284,6 +1286,7 @@ impl AgentSession {
                         compaction_trigger_percent,
                         compaction_active: compaction_active.as_ref(),
                         auto_retry_enabled: *auto_retry_enabled,
+                        ultracode_enabled: *ultracode_enabled,
                         retry_policy,
                         retry_control: &retry_control,
                         retry_excluded_messages,

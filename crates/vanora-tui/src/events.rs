@@ -295,6 +295,7 @@ pub(crate) enum UiEvent {
     AgentSettingsInfo {
         auto_compaction_enabled: bool,
         auto_retry_enabled: bool,
+        ultracode_enabled: bool,
         refresh_sync_id: Option<u64>,
     },
     AgentSettingsRefreshFailed {
@@ -657,6 +658,7 @@ pub(crate) struct ThinkingLevelRequest {
 pub(crate) enum AutoAgentSetting {
     Compaction,
     Retry,
+    Ultracode,
 }
 
 impl AutoAgentSetting {
@@ -664,6 +666,7 @@ impl AutoAgentSetting {
         match self {
             Self::Compaction => "automatic compaction",
             Self::Retry => "automatic retry",
+            Self::Ultracode => "Ultracode",
         }
     }
 }

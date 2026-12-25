@@ -1610,6 +1610,10 @@ pub(crate) async fn run_remote_session_connection(
                                     id: Some(id),
                                     enabled: request.enabled,
                                 },
+                                AutoAgentSetting::Ultracode => RpcCommand::SetUltracode {
+                                    id: Some(id),
+                                    enabled: request.enabled,
+                                },
                             };
                             writer
                                 .send_record(RpcInputRecord::Command(command))
@@ -2539,12 +2543,17 @@ pub(crate) async fn run_remote_session_connection(
                                 .get("autoRetryEnabled")
                                 .and_then(serde_json::Value::as_bool)
                                 .unwrap_or(true);
+                            let ultracode_enabled = data
+                                .get("ultracodeEnabled")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
                             event_tx
                                 .send((
                                     tab_id,
                                     UiEvent::AgentSettingsInfo {
                                         auto_compaction_enabled,
                                         auto_retry_enabled,
+                                        ultracode_enabled,
                                         refresh_sync_id: if response.success {
                                             refresh_sync_id
                                         } else {
@@ -3110,7 +3119,10 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if matches!(response.command.as_str(), "set_auto_compaction" | "set_auto_retry") =>
+                        if matches!(
+                            response.command.as_str(),
+                            "set_auto_compaction" | "set_auto_retry" | "set_ultracode"
+                        ) =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(SessionSettingRequest::Agent(request)) =

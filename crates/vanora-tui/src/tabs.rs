@@ -404,10 +404,12 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
         UiEvent::AgentSettingsInfo {
             auto_compaction_enabled,
             auto_retry_enabled,
+            ultracode_enabled,
             refresh_sync_id,
         } => Some((
             *auto_compaction_enabled,
             *auto_retry_enabled,
+            *ultracode_enabled,
             *refresh_sync_id,
         )),
         _ => None,
@@ -459,7 +461,12 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
     }
     if let (
         Some(session_id),
-        Some((auto_compaction_enabled, auto_retry_enabled, Some(refresh_sync_id))),
+        Some((
+            auto_compaction_enabled,
+            auto_retry_enabled,
+            ultracode_enabled,
+            Some(refresh_sync_id),
+        )),
     ) = (remote_session_id.as_deref(), agent_settings_info)
     {
         for tab in tabs
@@ -469,6 +476,7 @@ fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
             tab.app.apply_agent_settings_info(
                 auto_compaction_enabled,
                 auto_retry_enabled,
+                ultracode_enabled,
                 Some(refresh_sync_id),
             );
         }

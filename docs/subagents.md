@@ -1,9 +1,9 @@
 # Subagents
 
-Vanora loads TOML subagent definitions from `~/.vanora/agents/*.toml` and
-`<workspace>/.vanora/agents/*.toml`. Project definitions override user
-definitions, and both override built-in roles (`default`, `worker`, `explorer`,
-`planner`, `reviewer`).
+Vanora loads TOML and frontmatter Markdown subagent definitions from
+`~/.vanora/agents/` and `<workspace>/.vanora/agents/`. Project definitions
+override user definitions, and both override built-in roles (`general`,
+`worker`, `explorer`, `planner`, `reviewer`).
 
 Model-facing tools:
 
@@ -35,11 +35,14 @@ Read the diff and report defects. Do not edit files.
 ```
 
 - `name` and `description` are required.
-- `tools`: allowlist (empty inherits the parent's tools). `disallowed_tools` is
-  subtracted afterward.
-- `isolation`: `worktree` (default) or `none` (allowed only with a non-empty
-  read-only `tools` list: `read`, `grep`, `find`, `ls`, `lsp`,
-  `lsp_diagnostics`, `web_fetch`, `web_search`).
+- `tools`: allowlist (empty inherits the parent's full non-orchestration toolset,
+  letting custom roles define either full-capability preset workflows via
+  `developer_instructions` / Markdown body or narrowed tool-specific specialists).
+  `disallowed_tools` is subtracted afterward.
+- `isolation`: optional role constraint (`direct`/`none` or `worktree`, unset by
+  default). Built-in roles define no isolation constraint; callers must
+  explicitly pass `isolation: "direct"` or `"worktree"` on every task, and a
+  custom role that sets `isolation` rejects calls requesting the other mode.
 - `permission_mode`: `default`, `accept-edits`, `plan`, or `read-only`.
 
 Starting child runs, stopping them and managing Team tasks are parent-only capabilities.
@@ -49,17 +52,19 @@ Forking a context does not grant additional tool access.
 ## Role models
 
 Run `/role-models` (or `/role-models <role>`) in a local TUI to assign a model
-override. The picker omits the fallback `default` role. Choose **Inherit** to
-clear an override. Overrides save to
-`subagents.roles.<role>.model` in `~/.vanora/settings.json` and apply to new
-subagents.
+override to any built-in role (`general`, `explorer`, `planner`, `reviewer`,
+`worker`) or custom role. Choose **Inherit** to clear an override. Overrides
+save to `subagents.roles.<role>.model` in `~/.vanora/settings.json` and apply
+to new subagents.
 
 Precedence: role TOML `model` → project role setting → user role setting →
 `subagents.model` → parent model. Bare model IDs reuse the parent provider;
 `provider/model` selectors can target another configured provider.
 
-A new `agent` invocation can also specify a `model` selector for that launch.
-A resumed run keeps its saved model.
+A new `agent` invocation can also specify a `model` selector at the top level
+or per item in `tasks`/`chain`. Every task requires both `agent` (a peer role
+from `<available_subagents>`) and `isolation` (`"direct"` or `"worktree"`);
+`model` is optional. A resumed run keeps its saved model.
 
 ## Permissions
 
@@ -72,10 +77,23 @@ for a parent command.
 
 ## Roles and execution modes
 
-A child carries out work assigned by the parent. Its role supplies instructions,
-tool access and model settings. Its context can start fresh or fork from the
-parent. The built-in explorer traces code read-only in place, the worker
-implements scoped changes, and the reviewer inspects changes read-only.
+A child carries out work assigned by the parent under a selected `role`. Its
+role supplies instructions, tool access, optional isolation constraints, and
+model settings. Its context can start fresh or fork from the parent. All roles
+in `<available_subagents>` are same-level peers matched to the delegation
+intent:
+
+- **`general`**: all-capable superset inheriting the parent's full
+  non-orchestration toolset (including configured MCP servers and
+  `computer_use`), suited for autonomous end-to-end objectives, builds,
+  packaging, runtime or external-tool operations, and multi-stage closures.
+- **Built-in specialists**: `explorer` traces code read-only, `planner`
+  produces read-only plans and task breakdowns, `worker` implements scoped code
+  changes, and `reviewer` inspects diffs/branches read-only for defects and
+  missing tests.
+- **User/project custom roles**: `.toml` or frontmatter `.md` roles defining
+  preset workflows or specialized tool/model combinations, chosen when an
+  assignment matches the role's description.
 
 Call the built-in `planner` when you want a plan or help making a decision. It
 reads the working tree in place and can compare designs, plan an investigation
@@ -88,32 +106,40 @@ For a standalone text plan, pass this input to `agent`.
 ```json
 {
   "agent": "planner",
+  "isolation": "direct",
   "task": "Plan the settings migration, including verification and rollback."
 }
 ```
 
 Read the plan with `task_get` using the returned task ID.
 
+Vanora provides three complementary multi-agent layers (distinct from
+`codemode`, which batches deterministic tool calls without spawning child
+models):
+
+- **Direct dispatch (`agent`)**: session-owned single background tasks, flat
+  parallel `tasks` batches, or fixed linear `chain`s. Every task selects a peer
+  `agent` role (`general`, a built-in specialist, or a custom role) and chooses
+  `isolation` (`"direct"` or `"worktree"`) explicitly.
+- **Procedural orchestration (`workflow`)**: session-owned JavaScript control
+  flow (`await agent({...})`, `parallel`, `pipeline`, conditionals, loops,
+  retries, structured `schema` handoffs) driving subagents across dependent
+  stages without round-tripping through the parent context at every step.
+- **Team collaboration (`team_*`)**: independent peer sessions (including
+  across repositories) with their own persistent contexts, permissions, and
+  subagents/workflows, coordinated through a shared dependency task board and
+  session mail. Board status is maintained separately from execution.
+
 One session can coordinate several children without a shared board. Each
 assignment can carry the same interface requirements and its own `owns`
 paths. The parent receives the results and remains responsible for integration
 and verification. Each child adds model usage and handoff costs.
 
-With `agent`, a `tasks` batch runs independent assignments in parallel and a
-`chain` passes each result to the next assignment. A `workflow` script can
-branch on results or follow parallel stages with shared verification.
-
-A Team board lets independent sessions share task ownership, dependencies
-and progress across handoffs. Those sessions can work in the same repository
-or in different ones. Each can run its own agents and workflows. Board status
-is separate from run status. `todo` tracks local progress, while a user-requested
-`goal` can keep the overall objective active across turns.
-
-For bug fixes, the default agent and built-in implementation roles define scope
-by the condition that failed and the paths that share it. Verification follows
-the same regression before the fix, with the fix, and with only the fix removed.
-The reviewer assesses remaining paths to the invalid state, case-specific
-exceptions and the evidence that the regression detects the original defect.
+For bug fixes, built-in implementation roles define scope by the condition that
+failed and the paths that share it. Verification follows the same regression
+before the fix, with the fix, and with only the fix removed. The reviewer
+assesses remaining paths to the invalid state, case-specific exceptions and the
+evidence that the regression detects the original defect.
 
 ## Team sessions
 
@@ -183,9 +209,38 @@ nothing saved.
   teammates. The session that dispatched them controls their messages,
   cancellation and resume. Completing a run does not complete the board task.
 
+## Ultracode mode
+
+By default, Vanora keeps subagent and workflow orchestration tools deferred
+behind `tool_search` (in compact tool exposure) and handles small or closely
+coupled work directly, delegating when the task calls for parallelism or
+isolation.
+
+Enable **Ultracode mode** for aggressive, high-fan-out multi-agent
+orchestration:
+
+- CLI: `vanora --ultracode` (works in headless, JSON, RPC, server, and TUI
+  modes)
+- TUI: `/ultracode` (toggles on/off), `/ultracode on|off|status`, or toggle
+  **Ultracode** in `/settings`
+- Settings default: `{"ultracode": {"enabled": true}}` in `settings.json`
+
+While Ultracode is active, orchestration tools (`agent`, `workflow`,
+`task_list`, `task_get`, `task_stop`, `send_message`, `list_agents`,
+`agent_workspaces`, and `todo`) are exposed directly without a `tool_search`
+turn, and the parent agent proactively fans out concurrent subagents (matching
+peer roles—`general`, built-in specialists, or custom workflow roles—to each
+task and choosing `isolation: "direct"` or `"worktree"` explicitly) and
+procedural `workflow` pipelines for investigation, implementation,
+builds/packaging, and independent verification while keeping its own context
+focused on decomposition, synthesis, and coordination.
+Ultracode state persists with the session across resumes and tree navigation,
+and adapts to read-only parallel investigation when Plan mode is also active.
+
 ## Background tasks and persistence
 
-Up to 8 background invocations and 8 child agents can run concurrently per
+Up to 16 tasks per `tasks` batch (8 polled concurrently per batch) or `chain`,
+16 active background invocations, and 32 concurrent child agents can run per
 session (exceeding the cap fails before creating a worktree). Subagent runs
 persist atomically under `<workspace>/.vanora/subagents/`:
 
@@ -265,15 +320,15 @@ tool calls are reported as interrupted in the resumed conversation.
 
 ## Working directory and isolation
 
-Each task accepts `cwd` (absolute or relative to the session directory) and
-`isolation`:
+Each task accepts optional `cwd` (absolute or relative to the session
+directory) and requires `isolation`:
 
-- `explorer` and `planner` default to `isolation = "none"` (in-place read-only).
-  Pass `isolation: "worktree"` for an isolated Git snapshot.
-- Writable roles default to `isolation = "worktree"` (returns changes as a
-  branch and diff).
-- Pass `isolation: "direct"` to operate in place in `cwd` (including non-Git
-  directories).
+- There is no default `isolation` on built-in or omitted-isolation subagents;
+  the caller must explicitly decide on every task:
+  - `isolation: "direct"`: operates directly in place in `cwd` (including
+    non-Git directories and keeping build, packaging, or test outputs on disk).
+  - `isolation: "worktree"`: creates an isolated Git worktree checkout and
+    returns changes as a branch and diff for `agent_workspaces`.
 
 External `cwd` paths follow the session's permission policy (waiting for
 approval if prompted). Ignored files listed in `.worktreeinclude` at the repo
@@ -375,7 +430,9 @@ for its children. Use a child's reference in `task_get`, `send_message`, or
 `task_stop` to read its result, direct input to its own inbox, or stop just
 that child. A child can report its result while siblings are still running.
 
-Each task in `tasks` or `chain` requires `agent` and `task`. Build new task
+Each task in `tasks` or `chain` requires `task` and `isolation` (`"direct"` or
+`"worktree"`); `agent` (role) and `model` are optional per task (omitting
+`agent` runs a full-capability general-purpose subagent). Build new task
 objects when delegating from a checklist. A batch with unknown fields is
 rejected before any child starts. Use the reported paths to correct the full
 batch and submit it again.
@@ -498,9 +555,10 @@ retained per session; see `workflow.workers` in
 (isolated from CodeMode's `store`/`load` and `models`). Set an overall deadline
 on line 1 via `// @options: {"timeout_ms": 120000}`.
 
-- `await agent({ agent: "reviewer", task: "Review the changes" })` waits for
-  the reviewer. `await agent("Review the changes")` uses the `default` role.
-  The helper takes one argument.
+- `await agent({ agent: "reviewer", isolation: "direct", task: "Review the changes" })`
+  waits for the reviewer. `await agent({ task: "Build and verify package", isolation: "direct" })`
+  runs a full-capability general-purpose subagent. The helper takes one task
+  object requiring `task` and `isolation` (`"direct"` or `"worktree"`).
 - `await parallel(steps.map(step => agent(step)))` takes an array of promises
   and returns results in input order. Failed steps return
   `{ status: "failed", error }`. `await pipeline(steps, step => agent(step))`
@@ -510,9 +568,8 @@ on line 1 via `// @options: {"timeout_ms": 120000}`.
   `inputSchema`. Put tool inputs in one object, as in
   `await tools.read({ path: "notes.md", offset: 2 })`. Omit the argument for
   calls that accept an empty object, such as `await tools.ls()`.
-- Single `agent()` isolation defaults to `direct` for `explorer` and `planner`
-  and `worktree` for writable roles inside a Git repo with a commit (falling
-  back to `direct` outside Git). Override per step with `isolation` and `cwd`.
+- Every `agent({...})` step must pass `isolation` (`"direct"` or `"worktree"`)
+  explicitly; optional `cwd` selects the step's directory.
 - A single `agent()` call with `schema` returns the validated JSON value; if a
   worktree step modifies files and returns an object, Vanora attaches
   `_worktree` (`branch`, `path`, `patch`, `source_snapshot`, `changed_paths`)
@@ -545,6 +602,7 @@ for independent read-only assignments and runs them in parallel.
 ```javascript
 const tasks = await agent({
   agent: "planner",
+  isolation: "direct",
   task: "Plan independent checks of the settings change. Use explorer to trace code and reviewer to inspect the diff. Include an expected result in each task.",
   schema: {
     type: "array",
@@ -554,9 +612,10 @@ const tasks = await agent({
       type: "object",
       properties: {
         agent: { type: "string", enum: ["explorer", "reviewer"] },
+        isolation: { type: "string", const: "direct" },
         task: { type: "string", minLength: 1 },
       },
-      required: ["agent", "task"],
+      required: ["agent", "isolation", "task"],
       additionalProperties: false,
     },
   },

@@ -144,6 +144,7 @@ fn session_state_from_snapshot(
         thinking_level: rpc_thinking_level(snapshot.thinking_selection),
         auto_compaction_enabled: snapshot.auto_compaction_enabled,
         auto_retry_enabled: snapshot.auto_retry_enabled,
+        ultracode_enabled: snapshot.ultracode_enabled,
         auto_resize_images: Some(reader.image_auto_resize().enabled()),
         goal: snapshot.goal.clone(),
         todos: snapshot.todos.clone(),
@@ -218,6 +219,7 @@ pub(super) fn session_read_response(
                                 || !queue.steering.is_empty()
                                 || !queue.follow_up.is_empty(),
                             auto_retry_enabled: snapshot.auto_retry_enabled,
+                            ultracode_enabled: snapshot.ultracode_enabled,
                             auto_resize_images: reader.image_auto_resize().enabled(),
                             goal: snapshot.goal,
                             todos: snapshot.todos,

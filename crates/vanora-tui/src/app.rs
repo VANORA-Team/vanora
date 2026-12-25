@@ -141,6 +141,7 @@ pub(crate) struct App {
     pub(crate) compaction_trigger_percent: Option<u8>,
     pub(crate) compaction_threshold_path: Option<PathBuf>,
     pub(crate) auto_retry_enabled: bool,
+    pub(crate) ultracode_enabled: bool,
     pub(crate) retry_status: Option<RetryStatus>,
     pub(crate) agent_setting_pending: Option<AutoAgentSetting>,
     pub(crate) agent_setting_sync_id: Option<u64>,
@@ -662,6 +663,7 @@ impl App {
             compaction_trigger_percent: None,
             compaction_threshold_path: None,
             auto_retry_enabled: true,
+            ultracode_enabled: false,
             retry_status: None,
             agent_setting_pending: None,
             agent_setting_sync_id: None,
@@ -1242,15 +1244,18 @@ impl App {
         &mut self,
         auto_compaction_enabled: bool,
         auto_retry_enabled: bool,
+        ultracode_enabled: bool,
     ) {
         self.auto_compaction_enabled = auto_compaction_enabled;
         self.auto_retry_enabled = auto_retry_enabled;
+        self.ultracode_enabled = ultracode_enabled;
     }
 
     pub(crate) fn apply_agent_settings_info(
         &mut self,
         auto_compaction_enabled: bool,
         auto_retry_enabled: bool,
+        ultracode_enabled: bool,
         refresh_sync_id: Option<u64>,
     ) {
         if let Some(sync_id) = refresh_sync_id {
@@ -1274,7 +1279,11 @@ impl App {
             self.shared_agent_setting_pending
                 .is_some_and(|pending| pending.uncertain && pending.sync_id == sync_id)
         });
-        self.update_agent_settings(auto_compaction_enabled, auto_retry_enabled);
+        self.update_agent_settings(
+            auto_compaction_enabled,
+            auto_retry_enabled,
+            ultracode_enabled,
+        );
         if reconciles_pending_setting {
             if let Some(setting) = self.agent_setting_pending {
                 self.agent_setting_uncertain.remove(&setting);
@@ -1288,9 +1297,10 @@ impl App {
         }
         if reconciles_pending_setting || reconciles_shared_setting {
             self.status = format!(
-                "Remote settings refreshed · automatic compaction {} · automatic retry {}",
+                "Remote settings refreshed · automatic compaction {} · automatic retry {} · Ultracode {}",
                 if auto_compaction_enabled { "on" } else { "off" },
-                if auto_retry_enabled { "on" } else { "off" }
+                if auto_retry_enabled { "on" } else { "off" },
+                if ultracode_enabled { "on" } else { "off" }
             );
         }
     }
@@ -1311,6 +1321,7 @@ impl App {
         match setting {
             AutoAgentSetting::Compaction => self.auto_compaction_enabled = enabled,
             AutoAgentSetting::Retry => self.auto_retry_enabled = enabled,
+            AutoAgentSetting::Ultracode => self.ultracode_enabled = enabled,
         }
         self.agent_setting_uncertain.remove(&setting);
     }

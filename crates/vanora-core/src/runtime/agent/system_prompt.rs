@@ -52,6 +52,15 @@ pub(crate) fn model_system_prompt(
     visible_tools: &mut RequestTools,
     provider: &ProviderClient,
 ) -> String {
+    model_system_prompt_for_mode(base, visible_tools, provider, false)
+}
+
+pub(crate) fn model_system_prompt_for_mode(
+    base: &str,
+    visible_tools: &mut RequestTools,
+    provider: &ProviderClient,
+    ultracode: bool,
+) -> String {
     let agent = visible_tools.offers_coordination("agent");
     let workflow = visible_tools.offers_coordination("workflow");
     let board = visible_tools.offers_coordination("team_task_create");
@@ -80,6 +89,14 @@ pub(crate) fn model_system_prompt(
             prompt.push_str("\n\nUse tool_search to discover capabilities. Matches become callable on the next request.");
         }
         let via_search = if search { " via tool_search" } else { "" };
+        // Keep tier headings invariant across turns within a mode so loading
+        // deferred tools via `tool_search` mid-session never mutates the cached
+        // system-prompt prefix; Ultracode promotes them from turn 1.
+        let orchestration_via_search = if search && !ultracode {
+            " via tool_search"
+        } else {
+            ""
+        };
         let patch = if tools.iter().any(|tool| tool.name == "apply_patch") {
             ", apply_patch"
         } else {
@@ -92,21 +109,27 @@ pub(crate) fn model_system_prompt(
         ));
         if agent {
             prompt.push_str(&format!(
-                "\n- Tier 3 (Parallel independent tasks{via_search}): agent with a tasks batch, worktree isolation for concurrent edits, send_message to steer mid-flight, resume to continue, and agent_workspaces to inspect and integrate.",
+                "\n- Tier 3 (Direct subagent dispatch{orchestration_via_search}): agent to delegate any independent or parallelizable task (`tasks` for parallel batches, `chain` for linear handoffs; every task requires a peer `agent` role—`general` for end-to-end or full-capability objectives, built-in specialists for focused single stages, or a matching custom role—and explicit `isolation: \"direct\" | \"worktree\"`, with optional `model`; `send_message` to steer, `resume` to continue, `agent_workspaces` to integrate worktree branches).",
             ));
         }
         if workflow {
             prompt.push_str(&format!(
-                "\n- Tier 4 (Staged, conditional, or fan-out/fan-in orchestration{via_search}): workflow with custom JS control flow and parallel worktrees; launch another workflow whenever later stages need orchestration.",
+                "\n- Tier 4 (Procedural multi-stage orchestration{orchestration_via_search}): workflow to run JS control flow (`await agent({{...}})`, `parallel`, `pipeline`, conditionals, loops, retries, `schema` handoffs) when dependent subagent stages should execute as a pipeline without round-tripping through this context at every step.",
             ));
         }
         if agent || workflow || board {
-            prompt.push_str(
-                "\nDo small or closely coupled work directly, since handoffs carry overhead.",
-            );
+            if ultracode {
+                prompt.push_str(
+                    "\nIn Ultracode mode, prefer decomposing exploration, implementation, builds/packaging, and verification across parallel subagents or workflows over doing multi-step work sequentially in this context.",
+                );
+            } else {
+                prompt.push_str(
+                    "\nDo small or closely coupled work directly, since handoffs carry overhead.",
+                );
+            }
             if board {
                 prompt.push_str(
-                    " A Team board tracks ownership and handoffs between independent sessions, including across repositories; board status is maintained separately from execution.",
+                    " Escalate from session-owned `agent` / `workflow` runs to Team (`team_session_create`, `team_task_*`, `send_message` with `session`) only when work warrants independent peer sessions with separate contexts or repositories sharing a dependency board; board status is maintained separately from execution.",
                 );
             }
             prompt.push_str(

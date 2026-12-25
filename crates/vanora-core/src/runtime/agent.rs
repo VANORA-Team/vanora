@@ -27,7 +27,7 @@ pub(crate) use environment::{AnnouncedPermissions, AnnouncedState, Environment, 
 pub(crate) use retry::{RetryPolicy, is_permanent_provider_limit_error};
 pub(crate) use system_prompt::{
     DEFAULT_SYSTEM_PROMPT, PERSISTENT_INSTRUCTIONS, append_model_identity, build_system_prompt,
-    model_system_prompt,
+    model_system_prompt, model_system_prompt_for_mode,
 };
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
@@ -327,6 +327,7 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) compaction_trigger_percent: Option<u8>,
     pub(crate) compaction_active: &'a AtomicBool,
     pub(crate) auto_retry_enabled: bool,
+    pub(crate) ultracode_enabled: bool,
     pub(crate) retry_policy: RetryPolicy,
     pub(crate) retry_control: &'a RetryControlHandle,
     pub(crate) retry_excluded_messages: &'a mut HashSet<usize>,
@@ -532,6 +533,7 @@ pub(crate) async fn run_prompt(
         compaction_trigger_percent: None,
         compaction_active: &compaction_active,
         auto_retry_enabled: true,
+        ultracode_enabled: false,
         retry_policy: RetryPolicy {
             max_retries: crate::runtime::DEFAULT_RETRY_MAX_RETRIES,
             base_delay_ms: crate::runtime::DEFAULT_RETRY_BASE_DELAY_MS,
@@ -691,6 +693,7 @@ async fn run_prompt_body(
         compaction_trigger_percent,
         compaction_active,
         auto_retry_enabled,
+        ultracode_enabled,
         retry_policy,
         retry_control,
         retry_excluded_messages,
@@ -1099,6 +1102,7 @@ async fn run_prompt_body(
             catalog.collect_search_tools(mcp);
         }
         catalog.promote_goal_if_present(goal.current().is_some());
+        catalog.promote_ultracode_if_present(ultracode_enabled);
         let mut catalog = catalog.for_turn(
             tool_dir,
             permissions,
@@ -1251,12 +1255,18 @@ async fn run_prompt_body(
             }
         }
         let make_system_prompt = |tools: &mut RequestTools, goal: &GoalState| {
-            let mut prompt = model_system_prompt(base_system_prompt, tools, provider);
+            let mut prompt = model_system_prompt_for_mode(
+                base_system_prompt,
+                tools,
+                provider,
+                ultracode_enabled,
+            );
             if session_permissions.is_some() {
-                prompt = crate::runtime::session::active_system_prompt(
+                prompt = crate::runtime::session::active_system_prompt_with_ultracode(
                     &prompt,
                     permissions,
                     access_review,
+                    ultracode_enabled,
                 );
                 if let Some(goal_context) = goal.request_context() {
                     prompt.push_str("\n\n");

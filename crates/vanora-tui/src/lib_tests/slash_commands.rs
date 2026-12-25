@@ -2383,6 +2383,7 @@ fn tui_plugin_host_operations_refuse_unsupported_params() {
 #[rstest::rstest]
 #[case::auto_compact("/auto-compact", AutoAgentSetting::Compaction, true)]
 #[case::auto_retry("/auto-retry", AutoAgentSetting::Retry, true)]
+#[case::ultracode("/ultracode", AutoAgentSetting::Ultracode, false)]
 fn agent_setting_slash_commands_toggle_set_and_report_status(
     #[case] command: &str,
     #[case] setting: AutoAgentSetting,
@@ -2393,6 +2394,7 @@ fn agent_setting_slash_commands_toggle_set_and_report_status(
     let current = |app: &App| match setting {
         AutoAgentSetting::Compaction => app.auto_compaction_enabled,
         AutoAgentSetting::Retry => app.auto_retry_enabled,
+        AutoAgentSetting::Ultracode => app.ultracode_enabled,
     };
     assert_eq!(current(&app), initial);
 
@@ -2459,4 +2461,26 @@ fn agent_setting_slash_commands_toggle_set_and_report_status(
     };
     assert!(request.setting == setting);
     assert_eq!(request.enabled, initial);
+}
+
+#[test]
+fn ultracode_launch_override_updates_state_and_opens_interactive_tui() {
+    let mut app = test_app();
+    assert!(!app.ultracode_enabled);
+
+    // Launch override (sync_id == 0) updates app state even without a user sync_id.
+    app.handle_worker_event(UiEvent::AgentSettingFinished {
+        command: String::new(),
+        sync_id: 0,
+        setting: AutoAgentSetting::Ultracode,
+        enabled: Some(true),
+        error: None,
+        uncertain: false,
+    });
+    assert!(app.ultracode_enabled);
+
+    // `--ultracode` opens interactive TUI when no prompt is passed.
+    assert!(crate::is_interactive_invocation(
+        ["vanora", "--ultracode"].map(std::ffi::OsString::from)
+    ));
 }

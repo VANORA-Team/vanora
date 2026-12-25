@@ -876,6 +876,7 @@ impl AgentSession {
             follow_up_mode: queue.follow_up_mode,
             auto_compaction_enabled: self.auto_compaction_enabled,
             auto_retry_enabled: self.auto_retry_enabled,
+            ultracode_enabled: self.ultracode_enabled,
             codemode_mode: self.subagent_config.codemode_mode,
             codemode_inline_budget: self.subagent_config.codemode_inline_budget,
             retry_max_retries: self.retry_policy.max_retries,
@@ -1210,6 +1211,7 @@ impl AgentSession {
         self.sync_command_executor();
         self.auto_compaction_enabled = settings.auto_compaction_enabled;
         self.auto_retry_enabled = settings.auto_retry_enabled;
+        self.ultracode_enabled = settings.ultracode_enabled;
         self.retry_policy = agent::RetryPolicy {
             max_retries: settings.retry_max_retries,
             base_delay_ms: settings.retry_base_delay_ms,

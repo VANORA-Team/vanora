@@ -229,6 +229,9 @@ pub(crate) fn embedded_core_argv(args: &Args, tool_dir: &Path) -> Vec<OsString> 
     if args.auto_review {
         argv.push("--auto-review".into());
     }
+    if args.ultracode {
+        argv.push("--ultracode".into());
+    }
     if args.trust_project {
         argv.push("--trust-project".into());
     }
@@ -391,6 +394,7 @@ pub(crate) struct LaunchOverrides {
     /// `--permission-mode`; it wins over the saved default permissions, even
     /// when it asks for approval.
     permission_mode: Option<PermissionMode>,
+    ultracode: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -442,6 +446,7 @@ impl LaunchOverrides {
             thinking: args.thinking.map(ThinkingArg::selection),
             permissions,
             permission_mode: args.permission_mode.map(Into::into),
+            ultracode: args.ultracode,
         })
     }
 
@@ -499,6 +504,16 @@ impl LaunchOverrides {
                 .setting_tx
                 .send(SessionSettingRequest::LaunchPermissions(permissions));
         }
+        if self.ultracode {
+            let _ = tab
+                .setting_tx
+                .send(SessionSettingRequest::Agent(AgentSettingRequest {
+                    command: String::new(),
+                    sync_id: 0,
+                    setting: AutoAgentSetting::Ultracode,
+                    enabled: true,
+                }));
+        }
     }
 
     fn apply_with(&self, tab: &Tab, permissions: Option<LaunchPermissions>) {
@@ -524,6 +539,16 @@ impl LaunchOverrides {
             let _ = tab
                 .setting_tx
                 .send(SessionSettingRequest::LaunchPermissions(permissions));
+        }
+        if self.ultracode {
+            let _ = tab
+                .setting_tx
+                .send(SessionSettingRequest::Agent(AgentSettingRequest {
+                    command: String::new(),
+                    sync_id: 0,
+                    setting: AutoAgentSetting::Ultracode,
+                    enabled: true,
+                }));
         }
     }
 }

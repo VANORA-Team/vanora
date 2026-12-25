@@ -1497,6 +1497,7 @@ mod session_initialization_tests {
             &session.scoped_models,
             &mut session.auto_compaction_enabled,
             &mut session.auto_retry_enabled,
+            &mut session.ultracode_enabled,
             pending,
             &mut |_| Ok(()),
         )
@@ -3071,6 +3072,7 @@ mod session_initialization_tests {
             expected.auto_compaction_enabled
         );
         assert_eq!(session.auto_retry_enabled(), expected.auto_retry_enabled);
+        assert_eq!(session.ultracode_enabled(), expected.ultracode_enabled);
         assert_eq!(
             session.retry_policy,
             agent::RetryPolicy {
@@ -3092,6 +3094,97 @@ mod session_initialization_tests {
             expected.auto_compaction_enabled
         );
         assert_eq!(snapshot.auto_retry_enabled, expected.auto_retry_enabled);
+        assert_eq!(snapshot.ultracode_enabled, expected.ultracode_enabled);
+    }
+
+    #[tokio::test]
+    async fn ultracode_persists_across_resume_and_shapes_prompts() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let config = run_config(directory.path());
+        let mut session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
+        let id = session.session_id().unwrap();
+        assert!(!session.ultracode_enabled());
+
+        // Backward-compatible agent_settings_change omits ultracodeEnabled when false.
+        assert_eq!(
+            crate::runtime::agent_settings_value(crate::runtime::AgentSettings {
+                auto_compaction_enabled: true,
+                auto_retry_enabled: false,
+                ultracode_enabled: false,
+            }),
+            json!({"autoCompactionEnabled": true, "autoRetryEnabled": false})
+        );
+        assert_eq!(
+            crate::runtime::agent_settings_value(crate::runtime::AgentSettings {
+                auto_compaction_enabled: true,
+                auto_retry_enabled: true,
+                ultracode_enabled: true,
+            }),
+            json!({
+                "autoCompactionEnabled": true,
+                "autoRetryEnabled": true,
+                "ultracodeEnabled": true,
+            })
+        );
+
+        session.set_ultracode_enabled(true).unwrap();
+        assert!(session.ultracode_enabled());
+        let mut tools = session.model_tool_specs().unwrap();
+        let ultra_base = agent::model_system_prompt_for_mode(
+            agent::DEFAULT_SYSTEM_PROMPT,
+            &mut tools,
+            &session.provider,
+            true,
+        );
+        assert!(!ultra_base.contains("Do small or closely coupled work directly"));
+        assert!(ultra_base.contains("In Ultracode mode"));
+        let ultra_prompt = crate::runtime::session::active_system_prompt_with_ultracode(
+            &ultra_base,
+            &session.permission,
+            Default::default(),
+            true,
+        );
+        assert!(ultra_prompt.contains("<ultracode_mode>"));
+        assert!(
+            ultra_prompt.contains(
+                "All configured subagent roles are same-level peers; every task requires both `agent` and `isolation`"
+            )
+        );
+        assert!(ultra_prompt.contains("pick `general` (the all-capable superset"));
+
+        // Combined with Plan mode, Ultracode adapts to read-only parallel investigation.
+        let mut plan_permissions = session.permission.clone();
+        plan_permissions
+            .plan
+            .activate(&mut plan_permissions.axes.sandbox_mode);
+        let plan_ultra = crate::runtime::session::active_system_prompt_with_ultracode(
+            &ultra_base,
+            &plan_permissions,
+            Default::default(),
+            true,
+        );
+        assert!(plan_ultra.contains("<plan_mode>"));
+        assert!(plan_ultra.contains("Ultracode mode is active alongside Plan mode"));
+        assert!(plan_ultra.contains("strictly read-only"));
+
+        drop(session);
+        let mut resumed = AgentSession::resume(config.clone(), store.clone(), id).unwrap();
+        assert!(resumed.ultracode_enabled());
+        assert!(
+            resumed
+                .session_read_handle()
+                .unwrap()
+                .load_flat()
+                .unwrap()
+                .ultracode_enabled
+        );
+
+        resumed.set_ultracode_enabled(false).unwrap();
+        drop(resumed);
+        let resumed_off = AgentSession::resume(config, store, id).unwrap();
+        assert!(!resumed_off.ultracode_enabled());
     }
 
     #[test]
@@ -4506,6 +4599,7 @@ mod session_initialization_tests {
             follow_up_mode: QueueMode::All,
             auto_compaction_enabled: false,
             auto_retry_enabled: false,
+            ultracode_enabled: false,
             codemode_mode: CodeModeMode::On,
             codemode_inline_budget: None,
             retry_max_retries: 9,

@@ -219,3 +219,26 @@ fn a_selected_path_is_highlighted_on_the_band() {
         "the selection paints a background"
     );
 }
+
+#[test]
+fn ultracode_badge_renders_on_the_status_band_when_enabled() {
+    init_test_theme();
+    let mut app = test_app();
+    let context = crate::widgets::status_line::BandContext {
+        root: Some(Path::new("/work/vanora")),
+        git_branch: None,
+        sidebar_visible: false,
+        working_row: false,
+    };
+    let text = |app: &App| {
+        crate::widgets::status_line::status_band_layout(app, &context, 120)
+            .line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    };
+    assert!(!text(&app).contains(" Ultra"));
+    app.ultracode_enabled = true;
+    assert!(text(&app).contains(" Ultra"));
+}

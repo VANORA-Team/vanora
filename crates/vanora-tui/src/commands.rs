@@ -2886,6 +2886,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::AutoCompaction,
         SettingsRow::CompactionThreshold,
         SettingsRow::AutoRetry,
+        SettingsRow::Ultracode,
         SettingsRow::TaskCompletionNotifications,
         SettingsRow::SteeringMode,
         SettingsRow::FollowUpMode,
@@ -3025,6 +3026,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
             None => compaction_threshold_value(app.compaction_trigger_percent),
         },
         SettingsRow::AutoRetry => bool_value(app.auto_retry_enabled).to_owned(),
+        SettingsRow::Ultracode => bool_value(app.ultracode_enabled).to_owned(),
         SettingsRow::TaskCompletionNotifications => {
             app.task_completion_notification_mode.as_str().to_owned()
         }
@@ -4925,6 +4927,7 @@ pub(crate) fn parse_tui_agent_setting_command(
     let (argument, setting) = [
         ("/auto-compact", AutoAgentSetting::Compaction),
         ("/auto-retry", AutoAgentSetting::Retry),
+        ("/ultracode", AutoAgentSetting::Ultracode),
     ]
     .into_iter()
     .find_map(|(prefix, setting)| {
@@ -4940,6 +4943,7 @@ pub(crate) fn parse_tui_agent_setting_command(
     let usage = match setting {
         AutoAgentSetting::Compaction => "Use /auto-compact [on|off|status]",
         AutoAgentSetting::Retry => "Use /auto-retry [on|off|status]",
+        AutoAgentSetting::Ultracode => "Use /ultracode [on|off|status]",
     };
     if argument.chars().any(char::is_whitespace) {
         return Some(Err(usage.to_string()));
@@ -4966,6 +4970,7 @@ pub(crate) fn handle_tui_agent_setting_command(
         let enabled = match setting {
             AutoAgentSetting::Compaction => app.auto_compaction_enabled,
             AutoAgentSetting::Retry => app.auto_retry_enabled,
+            AutoAgentSetting::Ultracode => app.ultracode_enabled,
         };
         app.status = format!(
             "{}: {} · use /{} [on|off] to change",
@@ -4974,6 +4979,7 @@ pub(crate) fn handle_tui_agent_setting_command(
             match setting {
                 AutoAgentSetting::Compaction => "auto-compact",
                 AutoAgentSetting::Retry => "auto-retry",
+                AutoAgentSetting::Ultracode => "ultracode",
             }
         );
         if app.prompt_matches(&raw_command) {
@@ -4999,6 +5005,7 @@ pub(crate) fn handle_tui_agent_setting_command(
             let current = match setting {
                 AutoAgentSetting::Compaction => app.auto_compaction_enabled,
                 AutoAgentSetting::Retry => app.auto_retry_enabled,
+                AutoAgentSetting::Ultracode => app.ultracode_enabled,
             };
             (setting, !current)
         }
@@ -5058,6 +5065,9 @@ pub(crate) fn save_agent_setting_default(app: &mut App, setting: AutoAgentSettin
     let section = match setting {
         AutoAgentSetting::Compaction => "compaction",
         AutoAgentSetting::Retry => "retry",
+        // Ultracode is a per-session mode; toggling it in a session must not
+        // silently rewrite global settings.json defaults for future sessions.
+        AutoAgentSetting::Ultracode => return,
     };
     if let Err(error) = preferences::persist_nested_value(
         &theme::settings_path(),
