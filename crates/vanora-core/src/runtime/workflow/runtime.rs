@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant as StdInstant},
 };
@@ -62,6 +62,7 @@ use crate::runtime::{
 const PRELUDE_SOURCE: &str = include_str!("prelude.js");
 const MAX_YIELD_MS: u64 = 120_000;
 const WORKFLOW_OUTPUT_WAIT_LIMIT: Duration = Duration::from_secs(1);
+const WORKFLOW_RESULT_WAIT_LIMIT: Duration = Duration::from_secs(30);
 const WORKFLOW_INITIAL_WAIT: Duration = Duration::from_millis(250);
 const MAX_WORKFLOW_RUNS: usize = 64;
 
@@ -376,6 +377,7 @@ struct WorkflowRunRecord {
     abort: tokio::task::AbortHandle,
     shared: Arc<Mutex<WorkflowRunShared>>,
     notify: Arc<tokio::sync::Notify>,
+    watched: AtomicBool,
     started_at: StdInstant,
     started_at_ms: u64,
     workflow: WorkflowSubagents,
@@ -1102,18 +1104,12 @@ async fn start_with_seed(
                 workflow_view(&record, result, true)
             }
             None => {
-                let mut result = pending_run_result(&record);
                 if let Some(target) = background
                     && target.watch(workflow_completion(Arc::clone(&record)))
                 {
-                    result
-                        .content
-                        .push_str(tools::BACKGROUND_COMPLETION_GUIDANCE);
-                    result.content.push('\n');
-                    if let Some(details) = &mut result.details {
-                        details["completionNotification"] = Value::Bool(true);
-                    }
+                    record.watched.store(true, Ordering::Release);
                 }
+                let result = pending_run_result(&record);
                 workflow_view(&record, result, false)
             }
         }
@@ -1181,7 +1177,7 @@ pub(crate) async fn result(
     let yield_time = match parse_yield_time(input, "yield_time_ms", Some(Duration::ZERO)) {
         Ok(yield_time) => yield_time
             .unwrap_or_default()
-            .min(WORKFLOW_OUTPUT_WAIT_LIMIT),
+            .min(WORKFLOW_RESULT_WAIT_LIMIT),
         Err(error) => return error_result(format!("{error:#}")),
     };
     let Some(record) = registry.get(run_id) else {
@@ -1241,6 +1237,64 @@ pub(crate) async fn cancel(
     let result = terminated_run_result(record);
     registry.remove(run_id);
     result
+}
+
+/// Return a progress fingerprint for an active, watched workflow run so
+/// repeated status/result polls without forward progress can be throttled.
+///
+/// Returns `None` when the run is unknown, unwatched, or already terminal so
+/// fetching completed results or unwatched runs is never short-circuited.
+pub(crate) fn poll_fingerprint(registry: &WorkflowRegistry, run_id: &str) -> Option<String> {
+    let record = registry.get(run_id)?;
+    if !record.watched.load(Ordering::Acquire) {
+        return None;
+    }
+    let (admitted, output_len, finished) = {
+        let shared = record
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            shared.admitted,
+            shared.partial_output.len(),
+            shared.outcome.is_some(),
+        )
+    };
+    if finished {
+        return None;
+    }
+    let cancelling = record.cancellation.is_cancelled();
+    let runs = record.workflow.snapshots();
+    let mut completed_steps = 0usize;
+    let mut active_steps = 0usize;
+    let mut turns = 0u64;
+    let mut tool_calls = 0u64;
+    let mut log_entries = 0usize;
+    let mut last_progress_ms = 0u64;
+    for run in &runs {
+        for step in &run.steps {
+            if step.status.is_terminal() {
+                completed_steps += 1;
+            } else {
+                active_steps += 1;
+            }
+            turns += u64::from(step.turns);
+            tool_calls += u64::from(step.tool_calls);
+            log_entries += step.log.len();
+            last_progress_ms = last_progress_ms.max(step.last_progress_at_ms.unwrap_or(0));
+        }
+    }
+    let status = if cancelling {
+        "cancelling"
+    } else if admitted {
+        "running"
+    } else {
+        "queued"
+    };
+    Some(format!(
+        "{status}:{admitted}:{output_len}:{}:{completed_steps}:{active_steps}:{turns}:{tool_calls}:{log_entries}:{last_progress_ms}",
+        runs.len()
+    ))
 }
 
 /// Read a workflow run's status without claiming its outcome or applying effects.
@@ -1399,6 +1453,7 @@ fn spawn_workflow_run(
         abort: handle.abort_handle(),
         shared,
         notify,
+        watched: AtomicBool::new(false),
         started_at,
         started_at_ms,
         workflow,
@@ -2358,6 +2413,7 @@ fn pending_run_result(record: &WorkflowRunRecord) -> ToolResult {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         (shared.admitted, shared.partial_output.clone())
     };
+    let watched = record.watched.load(Ordering::Acquire);
     let (status, heading) = if admitted {
         ("running", "Script running")
     } else {
@@ -2368,19 +2424,26 @@ fn pending_run_result(record: &WorkflowRunRecord) -> ToolResult {
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
     }
-    let next_step =
-        "Status reports progress, result returns output, and cancel requests cancellation.";
+    let next_step = if watched {
+        tools::BACKGROUND_COMPLETION_GUIDANCE
+    } else {
+        "Status reports progress, result returns output, and cancel requests cancellation."
+    };
+    let mut details = serde_json::json!({
+        "status": status,
+        "run_id": id,
+        "calls": [],
+    });
+    if watched {
+        details["completionNotification"] = serde_json::json!(true);
+    }
     ToolResult {
         content: format!(
             "{heading}\nrun_id: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}{next_step}\n"
         ),
         is_error: false,
         content_blocks: Vec::new(),
-        details: Some(serde_json::json!({
-            "status": status,
-            "run_id": id,
-            "calls": [],
-        })),
+        details: Some(details),
         usage: None,
         ordered_content: None,
         codemode_value: None,
@@ -2413,5 +2476,183 @@ fn terminated_run_result(record: &WorkflowRunRecord) -> ToolResult {
         usage: None,
         ordered_content: None,
         codemode_value: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::runtime::{PermissionMode, permissions::PermissionRules};
+
+    use super::*;
+
+    fn insert_synthetic_run(
+        registry: &WorkflowRegistry,
+        id: &str,
+        watched: bool,
+    ) -> Arc<tokio::sync::Notify> {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let shared = Arc::new(Mutex::new(WorkflowRunShared::default()));
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let record = Arc::new(WorkflowRunRecord {
+            id: id.to_owned(),
+            title: None,
+            cancellation: CancellationToken::new(),
+            abort: handle.abort_handle(),
+            shared,
+            notify: Arc::clone(&notify),
+            watched: AtomicBool::new(watched),
+            started_at: StdInstant::now(),
+            started_at_ms: now_ms(),
+            workflow: WorkflowSubagents::default(),
+            history: None,
+            resume: WorkflowResumeMeta::new(String::new(), Value::Null, Vec::new(), Vec::new()),
+        });
+        lock_runs(&registry.runs).insert(id.to_owned(), record);
+        notify
+    }
+
+    fn finished_outcome(text: &str) -> Arc<WorkflowRunOutcome> {
+        let permissions = SessionPermissions::new(
+            crate::runtime::legacy_permission_preset(PermissionMode::Allow),
+            PermissionRules::empty(),
+            false,
+        );
+        Arc::new(WorkflowRunOutcome {
+            result: ToolResult::text(text.to_owned(), false),
+            session_allowed_tools: HashSet::new(),
+            permissions,
+            events: Vec::new(),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_waits_past_one_second_and_caps_at_thirty_seconds() {
+        let registry = WorkflowRegistry::default();
+        let id = "wf-wait-cap";
+        let notify = insert_synthetic_run(&registry, id, true);
+        let runs = Arc::clone(&registry.runs);
+        let record_id = id.to_owned();
+        let finish = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let record = lock_runs(&runs).get(&record_id).cloned().unwrap();
+            record
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .outcome = Some(finished_outcome("done after 1.5s"));
+            notify.notify_waiters();
+        });
+        let mut allowed = HashSet::new();
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let completed = result(
+            &registry,
+            &json!({"run_id": id, "yield_time_ms": 5_000}),
+            &mut allowed,
+            &mut emit_event,
+        )
+        .await;
+        finish.await.unwrap();
+        assert!(!completed.is_error, "{}", completed.content);
+        assert!(completed.content.contains("done after 1.5s"));
+        assert_eq!(completed.details.as_ref().unwrap()["status"], "completed");
+
+        let slow_id = "wf-wait-30s-cap";
+        let _slow_notify = insert_synthetic_run(&registry, slow_id, true);
+        let started = TokioInstant::now();
+        let pending = result(
+            &registry,
+            &json!({"run_id": slow_id, "yield_time_ms": 60_000}),
+            &mut allowed,
+            &mut emit_event,
+        )
+        .await;
+        assert_eq!(started.elapsed(), WORKFLOW_RESULT_WAIT_LIMIT);
+        assert_eq!(pending.details.as_ref().unwrap()["status"], "queued");
+    }
+
+    #[tokio::test]
+    async fn watched_pending_receipt_omits_polling_bait_and_sets_completion_notification() {
+        let registry = WorkflowRegistry::default();
+        insert_synthetic_run(&registry, "wf-watched", true);
+        insert_synthetic_run(&registry, "wf-unwatched", false);
+
+        let watched = status(&registry, &json!({"run_id": "wf-watched"}));
+        assert!(
+            watched
+                .content
+                .contains(tools::BACKGROUND_COMPLETION_GUIDANCE),
+            "{}",
+            watched.content
+        );
+        assert!(
+            !watched.content.contains("Status reports progress"),
+            "{}",
+            watched.content
+        );
+        assert_eq!(
+            watched.details.as_ref().unwrap()["completionNotification"],
+            json!(true)
+        );
+
+        let unwatched = status(&registry, &json!({"run_id": "wf-unwatched"}));
+        assert!(
+            unwatched.content.contains("Status reports progress"),
+            "{}",
+            unwatched.content
+        );
+        assert!(
+            unwatched
+                .details
+                .as_ref()
+                .unwrap()
+                .get("completionNotification")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_fingerprint_tracks_active_watched_progress_only() {
+        let registry = WorkflowRegistry::default();
+        assert_eq!(poll_fingerprint(&registry, "missing"), None);
+
+        insert_synthetic_run(&registry, "wf-unwatched", false);
+        assert_eq!(poll_fingerprint(&registry, "wf-unwatched"), None);
+
+        insert_synthetic_run(&registry, "wf-watched", true);
+        let queued = poll_fingerprint(&registry, "wf-watched")
+            .expect("watched active run returns a fingerprint");
+        assert_eq!(
+            poll_fingerprint(&registry, "wf-watched").as_deref(),
+            Some(queued.as_str())
+        );
+
+        let record = registry.get("wf-watched").unwrap();
+        record
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admitted = true;
+        let running = poll_fingerprint(&registry, "wf-watched")
+            .expect("running watched run returns a fingerprint");
+        assert_ne!(queued, running);
+
+        record
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .partial_output
+            .push_str("step 1 complete\n");
+        let progressed = poll_fingerprint(&registry, "wf-watched")
+            .expect("progressing watched run returns a fingerprint");
+        assert_ne!(running, progressed);
+
+        record
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outcome = Some(finished_outcome("done"));
+        assert_eq!(poll_fingerprint(&registry, "wf-watched"), None);
     }
 }

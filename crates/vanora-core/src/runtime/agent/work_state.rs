@@ -12,9 +12,14 @@ use crate::protocol::BackgroundProcessSnapshot;
 use crate::runtime::{
     BackgroundSubagentManager, BackgroundSubagentSnapshot, GoalState, TodoState, TodoStatus,
     ToolCommandExecutor,
-    subagent_runtime::MAX_ACTIVE_SUBAGENT_THREADS,
+    model::ToolCall,
+    subagent_runtime::{
+        BackgroundSubagentKind, MAX_ACTIVE_SUBAGENT_THREADS, SubagentDeliveryState, subagent_target,
+    },
+    tools,
     workflow::{self, WorkflowRegistry, WorkflowRunSnapshot},
 };
+use serde_json::{Value, json};
 
 /// What every text of this module contains, which is how a later one finds it.
 const HEADER: &str = "Work in progress in this session:";
@@ -36,9 +41,192 @@ const NEXT_GUIDANCE: &str = "Then start every step whose inputs are ready.";
 const PARALLEL_GUIDANCE: &str = " Steps that do not depend on each other can run at the same time, as one agent tasks batch or \
      another workflow, while you continue with something else.";
 
-const STOP_GUIDANCE: &str = "The turn ended with these steps open. Continue with them now, or update the checklist if they are done \
-     or no longer needed. If you are waiting for the user's answer or approval, do not go ahead without it: \
-     end the turn again.";
+enum PollTarget {
+    Workflow(String),
+    Task(String),
+    Shell(String),
+}
+
+/// Short-circuits the second consecutive no-progress poll on the same watched
+/// active background target so completion notifications drive wakeup instead.
+#[derive(Default)]
+pub(crate) struct PollGuard {
+    last: Option<(PollTarget, String)>,
+}
+
+impl PollGuard {
+    pub(crate) fn reset(&mut self) {
+        self.last = None;
+    }
+
+    pub(crate) fn check(
+        &mut self,
+        call: &ToolCall,
+        workflows: &WorkflowRegistry,
+        background_subagents: Option<&BackgroundSubagentManager>,
+        executor: &dyn ToolCommandExecutor,
+    ) -> Option<tools::ToolResult> {
+        self.check_inner(call, Some(workflows), background_subagents, executor)
+    }
+
+    pub(crate) fn check_shell(
+        &mut self,
+        call: &ToolCall,
+        executor: &dyn ToolCommandExecutor,
+    ) -> Option<tools::ToolResult> {
+        self.check_inner(call, None, None, executor)
+    }
+
+    fn check_inner(
+        &mut self,
+        call: &ToolCall,
+        workflows: Option<&WorkflowRegistry>,
+        background_subagents: Option<&BackgroundSubagentManager>,
+        executor: &dyn ToolCommandExecutor,
+    ) -> Option<tools::ToolResult> {
+        let Some((target, fingerprint)) =
+            poll_target_and_fingerprint(call, workflows, background_subagents, executor)
+        else {
+            self.reset();
+            return None;
+        };
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(prev_target, prev_fp)| prev_target == &target && prev_fp == &fingerprint)
+        {
+            return Some(poll_short_circuit_result(&target));
+        }
+        self.last = Some((target, fingerprint));
+        None
+    }
+}
+
+fn poll_target_and_fingerprint(
+    call: &ToolCall,
+    workflows: Option<&WorkflowRegistry>,
+    background_subagents: Option<&BackgroundSubagentManager>,
+    executor: &dyn ToolCommandExecutor,
+) -> Option<(PollTarget, String)> {
+    match call.name.as_str() {
+        "workflow" => {
+            let action = call.input.get("action").and_then(Value::as_str)?;
+            if !matches!(action, "status" | "result") {
+                return None;
+            }
+            let run_id = call
+                .input
+                .get("runId")
+                .or_else(|| call.input.get("run_id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())?;
+            let fingerprint = workflow::poll_fingerprint(workflows?, run_id)?;
+            Some((PollTarget::Workflow(run_id.to_owned()), fingerprint))
+        }
+        "task_get" => {
+            let task_id = call
+                .input
+                .get("task_id")
+                .or_else(|| call.input.get("taskId"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())?;
+            let (dispatch, child) = subagent_target(task_id).ok()?;
+            let run = background_subagents?
+                .runs()
+                .into_iter()
+                .find(|run| run.task_id == dispatch)?
+                .into_subagent(child)
+                .ok()?;
+            if run.status.is_terminal() || run.origin.is_some() {
+                return None;
+            }
+            Some((
+                PollTarget::Task(task_id.to_owned()),
+                task_poll_fingerprint(&run),
+            ))
+        }
+        "write_stdin" => {
+            if call.input.get("terminate").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            if call
+                .input
+                .get("chars")
+                .and_then(Value::as_str)
+                .is_some_and(|chars| !chars.is_empty())
+            {
+                return None;
+            }
+            let session_id = call
+                .input
+                .get("sessionId")
+                .or_else(|| call.input.get("session_id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())?;
+            if !executor.has_completion_watcher(session_id) {
+                return None;
+            }
+            let process = executor
+                .background_processes()
+                .into_iter()
+                .find(|process| process.session_id == session_id && process.is_running())?;
+            Some((
+                PollTarget::Shell(session_id.to_owned()),
+                shell_poll_fingerprint(&process),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn task_poll_fingerprint(run: &BackgroundSubagentSnapshot) -> String {
+    let finished = run
+        .steps
+        .iter()
+        .filter(|step| step.status.is_terminal())
+        .count();
+    let mut fingerprint = format!("status={:?};finished={finished}", run.status);
+    for step in &run.steps {
+        let activity = step.activity.as_deref().unwrap_or("");
+        let output_len = step.output.as_ref().map_or(0, String::len);
+        let _ = write!(
+            fingerprint,
+            "|{}:{:?}:{}:{output_len}",
+            step.id, step.status, activity
+        );
+    }
+    fingerprint
+}
+
+fn shell_poll_fingerprint(process: &BackgroundProcessSnapshot) -> String {
+    format!(
+        "status={:?};timed_out={};exit={:?};preview_len={};preview={}",
+        process.status,
+        process.timed_out,
+        process.exit_code,
+        process.output_preview.len(),
+        process.output_preview
+    )
+}
+
+fn poll_short_circuit_result(target: &PollTarget) -> tools::ToolResult {
+    let subject = match target {
+        PollTarget::Workflow(id) => format!("workflow {id}"),
+        PollTarget::Task(id) => format!("agent run {id}"),
+        PollTarget::Shell(id) => format!("shell session {id}"),
+    };
+    let mut result = tools::ToolResult::text(
+        format!(
+            "No new progress on {subject} since the previous poll. Its completion will be delivered automatically when it finishes; do not keep polling it in a loop."
+        ),
+        false,
+    );
+    result.details = Some(json!({
+        "completionNotification": true,
+        "pollShortCircuited": true,
+    }));
+    result
+}
 
 /// The state of a session's work at one moment.
 pub(crate) struct WorkState {
@@ -79,9 +267,38 @@ impl WorkState {
         session: &str,
         delegates: bool,
     ) -> Self {
-        let runs = manager
+        let all_runs = manager
             .map(BackgroundSubagentManager::runs)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let active_threads = all_runs
+            .iter()
+            .filter(|run| run.parent_session_id.as_deref() == Some(session))
+            .flat_map(|run| &run.steps)
+            .filter(|step| !step.status.is_terminal())
+            .count();
+        let free_slots = MAX_ACTIVE_SUBAGENT_THREADS.saturating_sub(active_threads);
+        let unsettled = all_runs
+            .iter()
+            .filter(|run| run.parent_session_id.as_deref() == Some(session))
+            .flat_map(|run| {
+                run.steps.iter().enumerate().filter_map(|(index, step)| {
+                    let delivery = step.delivery?;
+                    matches!(
+                        delivery,
+                        SubagentDeliveryState::Pending | SubagentDeliveryState::Resumable
+                    )
+                    .then(|| {
+                        let reference = if run.kind == BackgroundSubagentKind::Single {
+                            run.task_id.clone()
+                        } else {
+                            run.subagent_ref(index)
+                        };
+                        (reference, delivery, step.agent.clone(), step.branch.clone())
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        let runs = all_runs
             .into_iter()
             .filter(|run| {
                 !run.status.is_terminal()
@@ -95,15 +312,20 @@ impl WorkState {
             .filter(WorkflowRunSnapshot::is_active)
             .collect::<Vec<_>>();
         let processes = executor.map(watched_running_processes).unwrap_or_default();
-        Self::new(todos, goal, &runs, &workflows, &processes, delegates)
+        Self::new(
+            todos, goal, &runs, &workflows, &processes, &unsettled, free_slots, delegates,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         todos: &TodoState,
         goal: &GoalState,
         runs: &[BackgroundSubagentSnapshot],
         workflows: &[WorkflowRunSnapshot],
         processes: &[BackgroundProcessSnapshot],
+        unsettled: &[UnsettledDelivery],
+        free_slots: usize,
         delegates: bool,
     ) -> Self {
         let items = todos.items();
@@ -168,8 +390,20 @@ impl WorkState {
             if !runs.is_empty() || !workflows.is_empty() {
                 let _ = write!(
                     body,
-                    "\nUp to {MAX_ACTIVE_SUBAGENT_THREADS} agents can run at once."
+                    "\nUp to {MAX_ACTIVE_SUBAGENT_THREADS} agents can run at once ({free_slots} of {MAX_ACTIVE_SUBAGENT_THREADS} subagent slots free)."
                 );
+            }
+        }
+        if !unsettled.is_empty() {
+            body.push_str("\nUnsettled worktree changes (settle with agent_workspaces):");
+            for (reference, state, agent, branch) in unsettled.iter().take(MAX_LISTED) {
+                let _ = write!(body, "\n- {reference} ({agent}, {})", state.as_str());
+                if let Some(branch) = branch {
+                    let _ = write!(body, " on {}", label(branch));
+                }
+            }
+            if unsettled.len() > MAX_LISTED {
+                let _ = write!(body, "\n- and {} more", unsettled.len() - MAX_LISTED);
             }
         }
         Self {
@@ -188,6 +422,14 @@ impl WorkState {
     /// The notice the next request needs, if any: after a compaction, when
     /// background work `ended`, and when the checklist was left alone for long.
     pub(crate) fn notice(&self, messages: &[Message], ended: bool) -> Option<Message> {
+        if matches!(
+            messages.last(),
+            Some(Message::Notification { text, .. })
+                if text.contains("Subagent changes that are not integrated")
+                    || text.contains(STOP_GUIDANCE)
+        ) {
+            return None;
+        }
         let body = self.body.as_deref()?;
         let due = match last_seen(messages) {
             Seen::Told(text) => ended && !text.contains(body),
@@ -282,7 +524,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::runtime::model::ToolCall;
 
     fn checklist(steps: &[(&str, &str)]) -> TodoState {
         let mut todos = TodoState::default();
@@ -295,7 +536,16 @@ mod tests {
     }
 
     fn state(todos: &TodoState, workflows: &[WorkflowRunSnapshot]) -> WorkState {
-        WorkState::new(todos, &GoalState::default(), &[], workflows, &[], true)
+        WorkState::new(
+            todos,
+            &GoalState::default(),
+            &[],
+            workflows,
+            &[],
+            &[],
+            MAX_ACTIVE_SUBAGENT_THREADS,
+            true,
+        )
     }
 
     fn turn() -> Message {
@@ -372,6 +622,12 @@ mod tests {
             .notice(&[], true)
             .expect("a workflow runs");
         assert!(text(&notice).contains("workflow wf-1 (Review the change)"));
+        assert!(
+            text(&notice).contains(&format!(
+                "{MAX_ACTIVE_SUBAGENT_THREADS} of {MAX_ACTIVE_SUBAGENT_THREADS} subagent slots free"
+            )),
+            "{notice:?}"
+        );
 
         let processes = [
             BackgroundProcessSnapshot {
@@ -403,6 +659,8 @@ mod tests {
             &[],
             &[],
             &processes,
+            &[],
+            MAX_ACTIVE_SUBAGENT_THREADS,
             true,
         )
         .notice(&[], true)
@@ -449,9 +707,218 @@ mod tests {
             .execute(&json!({"action": "set", "title": "Ship it"}))
             .unwrap();
         paused.pause().unwrap();
-        let on_hold = WorkState::new(&started, &paused, &[], &[], &[], true);
+        let on_hold = WorkState::new(
+            &started,
+            &paused,
+            &[],
+            &[],
+            &[],
+            &[],
+            MAX_ACTIVE_SUBAGENT_THREADS,
+            true,
+        );
         assert!(on_hold.stop_reminder(&[turn()]).is_none());
         let notice = on_hold.notice(&[turn()], true).expect("work ended");
         assert!(!text(&notice).contains(NEXT_GUIDANCE), "{notice:?}");
+    }
+
+    #[test]
+    fn unsettled_deliveries_use_distinct_heading_and_notice_defers_to_existing_reminders() {
+        let unsettled = vec![(
+            "task-7".to_owned(),
+            SubagentDeliveryState::Pending,
+            "worker".to_owned(),
+            Some("vanora/subagent/task-7".to_owned()),
+        )];
+        let work = WorkState::new(
+            &TodoState::default(),
+            &GoalState::default(),
+            &[],
+            &[],
+            &[],
+            &unsettled,
+            6,
+            true,
+        );
+        let notice = work.notice(&[], true).expect("unsettled delivery");
+        let notice_text = text(&notice);
+        assert!(
+            notice_text.contains("\nUnsettled worktree changes (settle with agent_workspaces):"),
+            "{notice_text}"
+        );
+        assert!(
+            !notice_text.contains("Subagent changes that are not integrated"),
+            "{notice_text}"
+        );
+        assert!(
+            notice_text.contains("task-7 (worker, pending) on vanora/subagent/task-7"),
+            "{notice_text}"
+        );
+
+        for existing in [
+            "Subagent changes that are not integrated:\n- task-7",
+            STOP_GUIDANCE,
+        ] {
+            let messages = vec![Message::Notification {
+                text: existing.to_owned(),
+                timestamp: 0,
+                display: true,
+            }];
+            assert!(work.notice(&messages, true).is_none(), "{existing}");
+        }
+    }
+
+    #[test]
+    fn poll_guard_short_circuits_only_second_consecutive_no_progress_poll() {
+        use std::sync::Mutex;
+
+        struct FakeExecutor {
+            watched: bool,
+            process: Mutex<Option<BackgroundProcessSnapshot>>,
+        }
+
+        impl crate::runtime::ToolCommandExecutor for FakeExecutor {
+            fn execute<'a>(
+                &'a self,
+                _: crate::runtime::tool_command::ToolCommandRequest,
+            ) -> crate::runtime::tool_command::ToolCommandFuture<
+                'a,
+                crate::runtime::tool_command::ToolCommandOutput,
+            > {
+                unreachable!()
+            }
+
+            fn has_completion_watcher(&self, id: &str) -> bool {
+                self.watched && id == "cmd-1"
+            }
+
+            fn background_processes(&self) -> Vec<BackgroundProcessSnapshot> {
+                self.process.lock().unwrap().clone().into_iter().collect()
+            }
+        }
+
+        let executor = FakeExecutor {
+            watched: true,
+            process: Mutex::new(Some(BackgroundProcessSnapshot {
+                session_id: "cmd-1".to_owned(),
+                command: "sleep 10".to_owned(),
+                working_directory: "/repo".to_owned(),
+                status: crate::protocol::BackgroundProcessStatus::Running,
+                exit_code: None,
+                timed_out: false,
+                started_at_ms: 1,
+                ended_at_ms: None,
+                output_preview: "line 1".to_owned(),
+            })),
+        };
+        let workflows = WorkflowRegistry::default();
+        let poll = ToolCall {
+            id: "p1".to_owned(),
+            name: "write_stdin".to_owned(),
+            input: json!({"sessionId": "cmd-1"}),
+            arguments_error: None,
+        };
+        let non_poll = ToolCall {
+            id: "r1".to_owned(),
+            name: "read".to_owned(),
+            input: json!({"path": "a.rs"}),
+            arguments_error: None,
+        };
+        let mut guard = PollGuard::default();
+
+        // 1st poll runs normally.
+        assert!(guard.check(&poll, &workflows, None, &executor).is_none());
+        // 2nd consecutive no-progress poll short-circuits.
+        let short = guard
+            .check(&poll, &workflows, None, &executor)
+            .expect("second no-progress poll should short-circuit");
+        assert!(!short.is_error);
+        assert_eq!(
+            short.details,
+            Some(json!({"completionNotification": true, "pollShortCircuited": true}))
+        );
+
+        // Progress resets short-circuiting.
+        executor
+            .process
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .output_preview = "line 2".to_owned();
+        assert!(guard.check(&poll, &workflows, None, &executor).is_none());
+        assert!(guard.check(&poll, &workflows, None, &executor).is_some());
+
+        // Non-poll tool call resets guard.
+        assert!(
+            guard
+                .check(&non_poll, &workflows, None, &executor)
+                .is_none()
+        );
+        assert!(guard.check(&poll, &workflows, None, &executor).is_none());
+
+        // Writing chars or terminating is not a poll and resets guard.
+        let write_chars = ToolCall {
+            id: "w1".to_owned(),
+            name: "write_stdin".to_owned(),
+            input: json!({"sessionId": "cmd-1", "chars": "hi\n"}),
+            arguments_error: None,
+        };
+        assert!(
+            guard
+                .check(&write_chars, &workflows, None, &executor)
+                .is_none()
+        );
+        assert!(guard.check(&poll, &workflows, None, &executor).is_none());
+
+        // Terminated / unwatched sessions never short-circuit.
+        let unwatched = FakeExecutor {
+            watched: false,
+            process: Mutex::new(executor.process.lock().unwrap().clone()),
+        };
+        assert!(guard.check(&poll, &workflows, None, &unwatched).is_none());
+        assert!(guard.check(&poll, &workflows, None, &unwatched).is_none());
+
+        // Workflow with no fingerprint never short-circuits.
+        let wf_poll = ToolCall {
+            id: "wf1".to_owned(),
+            name: "workflow".to_owned(),
+            input: json!({"action": "status", "runId": "missing"}),
+            arguments_error: None,
+        };
+        assert!(guard.check(&wf_poll, &workflows, None, &executor).is_none());
+        assert!(guard.check(&wf_poll, &workflows, None, &executor).is_none());
+
+        // Background subagent task_get short-circuits on 2nd consecutive no-progress poll.
+        let manager = BackgroundSubagentManager::new();
+        let invocation = crate::runtime::subagent_request::parse_subagent_invocation(
+            &json!({"agent": "worker", "task": "work"}),
+        )
+        .unwrap()
+        .invocation;
+        let start = crate::runtime::subagent_runtime::BackgroundSubagentStart::from_invocation(
+            &invocation,
+            None,
+        );
+        let registration = manager.begin_run(start, true).unwrap();
+        let task_id = registration.run.task_id().to_owned();
+        registration.run.step(0).started();
+        let task_poll = ToolCall {
+            id: "t1".to_owned(),
+            name: "task_get".to_owned(),
+            input: json!({"task_id": task_id}),
+            arguments_error: None,
+        };
+        assert!(
+            guard
+                .check(&task_poll, &workflows, Some(&manager), &executor)
+                .is_none()
+        );
+        assert!(
+            guard
+                .check(&task_poll, &workflows, Some(&manager), &executor)
+                .is_some()
+        );
+        let _keep = registration;
     }
 }

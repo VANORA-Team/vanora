@@ -11,8 +11,8 @@ mod runtime;
 use crate::runtime::tools::ToolResult;
 
 pub(crate) use self::runtime::{
-    WorkflowRegistry, cancel, collect_completion, result, resume, set_workflow_worker_limit, start,
-    status, workflow_runs,
+    WorkflowRegistry, cancel, collect_completion, poll_fingerprint, result, resume,
+    set_workflow_worker_limit, start, status, workflow_runs,
 };
 pub use self::runtime::{WorkflowRunSnapshot, WorkflowRuns};
 
