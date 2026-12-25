@@ -17,42 +17,73 @@ use super::{
 pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     (
         crate::runtime::action_review::TOOL_NAME,
-        "independently assess a proposed action or inspect recent reviews",
+        "independently assess a proposed tool action or inspect recent reviews",
     ),
-    ("lsp", "resolve symbol definitions, references, or types"),
+    (
+        "ls",
+        "list entries in a single directory (prefer over bash ls)",
+    ),
+    (
+        "lsp",
+        "semantic symbol navigation: definitions, references, hover, and symbols",
+    ),
     (
         "lsp_diagnostics",
-        "get language-server diagnostics for specific files",
+        "compiler and language-server diagnostics for specific files",
     ),
     (
         "todo",
-        "this session's checklist, to plan work with several steps and track its progress",
+        "multi-step session checklist that survives compaction",
     ),
+    ("goal", "persistent user-requested objective across turns"),
     (
-        "goal",
-        "a user-requested objective that persists across turns",
+        "ask",
+        "structured questions to the user for genuine ambiguities or decisions",
     ),
-    ("ask", "questions with deferred or blocking replies"),
     (
         "agent",
-        "bounded assignments in this session, including read-only planning with the planner role, parallel investigations and isolated implementations",
+        "delegate bounded assignments in this session, parallel investigations, parallel tasks batches, read-only planner, or isolated worktree implementations",
     ),
-    ("list_agents", "available subagent roles"),
+    (
+        "list_agents",
+        "list available subagent roles and descriptions",
+    ),
     (
         "agent_workspaces",
-        "preview, integrate, discard or defer the changes of isolated subagents",
+        "preview, integrate, discard, or defer isolated subagent Git worktree changes",
     ),
     (
         "workflow",
-        "scripted stages, parallel branches and shared verification with subagents",
+        "custom JS orchestration for dependent implementation stages, parallel branches, retries, and shared verification",
+    ),
+    (
+        "send_message",
+        "steer or follow up with a running or resumable subagent (or Team member)",
+    ),
+    (
+        "task_get",
+        "inspect progress, results, or errors for a subagent or batch by taskId",
+    ),
+    ("task_stop", "cancel a running subagent or batch by taskId"),
+    (
+        "task_list",
+        "list subagent run IDs and statuses for this session",
     ),
     (
         "team_task_create",
         "shared board for task ownership, dependencies and handoffs across independent sessions and repositories",
     ),
     (
+        "team_task_update",
+        "update Team task fields, assign owner, or link a saved dispatch run",
+    ),
+    (
         "team_task_claim",
         "claims an unassigned Team task for this session once prerequisites are complete",
+    ),
+    (
+        "team_task_list",
+        "list Team board tasks, owners, status, and dependencies",
     ),
     (
         "team_session_list",
@@ -60,37 +91,46 @@ pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ),
     (
         "team_session_create",
-        "open a new teammate session in this session's team, in a directory",
+        "open a new independent teammate session in this session's team (spawn teammates)",
     ),
     (
         "codemode",
-        "combine tool calls or aggregate results inside JavaScript",
+        "scripted JS to batch, filter, or aggregate 3+ structured tool calls in one round-trip",
     ),
     (
         "session_search",
-        "recover prior conversation context in this workspace",
+        "recover prior conversation context in this session or across saved sessions",
     ),
     (
         "image_generate",
-        "generate an image from text with Vanora API and save a PNG",
+        "generate an image from text with a configured image provider and save a PNG",
     ),
-    ("web_search", "find current public information"),
-    ("web_fetch", "read a known URL"),
+    ("web_search", "find current public information on the web"),
+    (
+        "web_fetch",
+        "read a known public http(s) URL as bounded text",
+    ),
     (
         "create_preview",
         "interactive HTML previews for comparing UI designs, layouts, and before/after changes",
     ),
     (
         crate::protocol::browser_use::TOOL_NAME,
-        "test or inspect a live web UI",
+        "inspect or test a live web UI in the managed browser",
     ),
-    ("computer_use", "operate an authorized desktop"),
-    ("host_tasks", "coordinate with the connected Host"),
+    (
+        "computer_use",
+        "observe and operate an authorized graphical desktop",
+    ),
+    (
+        "host_tasks",
+        "discover, select, and delegate tasks to configured remote Hosts",
+    ),
 ];
 
 pub(crate) fn send_message_spec(team: bool) -> ToolSpec {
     let mut description = String::from(
-        "Sends input to a child run by taskId. The default steer mode redirects at a turn boundary. follow_up can start another turn. A batch shares an inbox. A child reference targets one recipient.",
+        "Sends follow-up instructions or steers a running or resumable child run by taskId mid-flight; prefer steering or continuing an existing subagent over spawning a duplicate. Default steer mode redirects at a turn boundary. follow_up can start another turn. A batch shares an inbox. A child reference targets one recipient.",
     );
     let mut input_schema = json!({
         "type":"object",
@@ -123,7 +163,7 @@ pub(crate) fn send_message_spec(team: bool) -> ToolSpec {
 /// the registry's description with the one for its current shell.
 pub(crate) fn bash_description(shell: &crate::runtime::tool_shell::ToolShell) -> String {
     format!(
-        "{} For ordinary workspace calls, pass just `command`. Omitted permissions default to `use_default`. If the user, a reviewer, or host policy refuses an operation, stop attempting it while that refusal is in force. It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. A backgrounded command reports its exit automatically when background delivery is enabled; end the turn after handing off unless you have independent work. `expectedMs` optionally schedules one progress check-in after handoff — set it only when intermediate output matters, never repeatedly. Use write_stdin with the session ID to collect output, send input or stop the process group. ps lists this session's background shell processes and their status. A PTY supports terminal-oriented programs, while the default uses separate pipes. timeout is optional and measured in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.",
+        "{} Use for builds, tests, git, package managers, and commands without a dedicated tool — not for reading, searching, or editing files (use read, grep, find, ls, edit, apply_patch, write). For ordinary workspace calls, pass just `command`. Omitted permissions default to `use_default`. If the user, a reviewer, or host policy refuses an operation, stop attempting it while that refusal is in force. It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. A backgrounded command reports its exit automatically when background delivery is enabled; end the turn after handing off unless you have independent work. `expectedMs` optionally schedules one progress check-in after handoff — set it only when intermediate output matters, never repeatedly. Use write_stdin with the session ID to collect output, send input or stop the process group. ps lists this session's background shell processes and their status. A PTY supports terminal-oriented programs, while the default uses separate pipes. timeout is optional and measured in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.",
         shell.bash_tool_summary()
     )
 }
@@ -146,14 +186,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: crate::runtime::action_review::TOOL_NAME.to_owned(),
-            description: "Independently review a proposed tool action without executing it. Without tool or arguments it lists recent reviews.".to_owned(),
+            description: "Independently assesses a proposed tool action for risk or policy compliance without executing it. Without `tool` or `arguments`, lists recent reviews.".to_owned(),
             input_schema: json!({"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object","additionalProperties":true}},"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema { strict: StrictSampling::Prefer }),
             execution_mode: None,
         },
         ToolSpec {
             name: "read".to_owned(),
-            description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); offset and limit select a range within the file. Paths are subject to the current file access policy.".to_owned(),
+            description: "Read a text file or image (jpg, png, gif, webp, bmp). Prefer this over bash (cat, head, tail, sed). Reading an existing file in this session is required before edit, apply_patch, or overwriting it with write. Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit for targeted slices of large files, and read the full file before overwriting it whole with write. Paths are subject to the current file access policy.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)."},"limit":{"type":"number","description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -162,7 +202,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "grep".to_owned(),
-            description: "Search file contents with a regular expression or literal string. Returns matching lines with file paths and line numbers. Paths are relative to the working directory, or absolute outside it. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Context is capped at 10000 lines on each side. Lines longer than 1 MiB are skipped with a notice; shorter output lines are shortened.".to_owned(),
+            description: "Search file contents with a regular expression or literal string. Prefer this over bash (grep, rg). Returns matching lines with file paths and line numbers. Paths are relative to the working directory, or absolute outside it. Respects ignore rules and includes hidden files. Output is capped at 100 matches or 50KB; a directory walk examines at most 100000 entries. Context is capped at 10000 lines on each side. Lines longer than 1 MiB are skipped with a notice; shorter output lines are shortened.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -182,14 +222,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "find".to_owned(),
-            description: "Find files and directories by a glob pattern relative to the search directory. Returned paths are relative to the working directory, or absolute outside it. Respects ignore rules and includes hidden files. Output is capped at 1000 results or 50KB; a directory walk examines at most 100000 entries.".to_owned(),
+            description: "Find files and directories by glob pattern relative to the search directory. Prefer this over bash (find, fd); use ls for a single directory listing. Returned paths are relative to the working directory, or absolute outside it. Respects ignore rules and includes hidden files. Output is capped at 1000 results or 50KB; a directory walk examines at most 100000 entries.".to_owned(),
             input_schema: json!({"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth."},"path":{"type":"string","description":"Directory to search in (default: current directory)."},"limit":{"type":"number","description":"Maximum number of results (default: 1000)."}},"required":["pattern"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: None,
         },
         ToolSpec {
             name: "ls".to_owned(),
-            description: "List directory contents in case-insensitive alphabetical order. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB; metadata is read only for the entries that will be shown.".to_owned(),
+            description: "List entries in a single directory in case-insensitive alphabetical order. Prefer this over bash (ls); use find for recursive glob discovery. Includes dotfiles and marks directories with a trailing slash. Output is capped at 500 entries or 50KB; metadata is read only for the entries that will be shown.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)."},"limit":{"type":"number","description":"Maximum number of entries to return (default: 500)."}},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: None,
@@ -204,7 +244,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write_stdin".to_owned(),
-            description: "Accesses a bash session by ID. Read output, send exact input with chars, or stop the process group with terminate. Use waitMs for a bounded wait for exit at a check-in. The session reports exits automatically, so checking is optional; use expectedMs only when intermediate progress matters, never repeatedly while waiting. ps lists this session's background shell processes and their status.".to_owned(),
+            description: "Accesses a bash session by ID. `chars` sends exact input, including any newline; empty or omitted `chars` reads newly produced output once without writing. Use `waitMs` for a bounded wait for exit at a check-in, or `expectedMs` to schedule the next check-in if the process is still running. Background commands notify automatically when they exit, so continue independent work or end the turn instead of busy-polling. `terminate` stops the process group.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -230,7 +270,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "lsp".to_owned(),
-            description: "Query a language server for code intelligence: definition, references, hover, document symbols, or workspace symbols. `path` selects the language server by file extension and must stay inside the workspace. `line` and `character` are 1-based; `character` counts Unicode characters, not bytes. Definitions and references return at most `limit` locations (default 100). `workspace_symbols` searches every file handled by that server and needs `query`. Servers come from ~/.vanora/lsp.json; built-in presets cover Rust, C/C++, TypeScript/JavaScript, Python, Go, and Lua. This tool only reads: it never edits files.".to_owned(),
+            description: "Query a language server for semantic code intelligence: definition, references, hover, document symbols, or workspace symbols. Prefer over text grep for symbol navigation and type queries. `path` selects the language server by file extension and must stay inside the workspace. `line` and `character` are 1-based; `character` counts Unicode characters, not bytes. Definitions and references return at most `limit` locations (default 100). `workspace_symbols` searches every file handled by that server and needs `query`. Servers come from ~/.vanora/lsp.json; built-in presets cover Rust, C/C++, TypeScript/JavaScript, Python, Go, and Lua. Read-only: never edits files.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -256,7 +296,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "lsp_diagnostics".to_owned(),
-            description: "Report compiler and analyzer diagnostics for one file (`path`) or up to 50 files (`paths`). Uses pull diagnostics when the server supports them, otherwise waits for published diagnostics; the first call can take as long as the server needs to start. `severity` is errors, warnings (errors and warnings), or all. This tool only runs when called; edits do not trigger it automatically.".to_owned(),
+            description: "Report compiler and language-server diagnostics for one file (`path`) or up to 50 files (`paths`). Prefer over grep for type and syntax errors; use targeted builds/tests for full project verification. Uses pull diagnostics when the server supports them, otherwise waits for published diagnostics; the first call can take as long as the server needs to start. `severity` is errors, warnings (errors and warnings), or all. Runs only when called; edits do not trigger it automatically.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -273,7 +313,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit".to_owned(),
-            description: "Edit a file using one or more exact, unique text replacements. Each replacement is matched against the original file; replacements must not overlap. Paths are subject to the current file access policy.".to_owned(),
+            description: "Edit an existing file using one or more exact, unique text replacements; prefer over rewriting whole files with write. Read the target file first in this session. Each replacement is matched against the original file and replacements must not overlap. Unrelated changes elsewhere on disk apply silently; an error is returned with guidance only if oldText no longer matches. Paths are subject to the current file access policy.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -363,7 +403,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: super::APPLY_PATCH_TOOL_NAME.to_owned(),
             description: concat!(
-                "Apply a Codex patch to one or more files. Send the complete patch as text in `input`, starting at '*** Begin Patch' and without code fences.\n",
+                "Apply a Codex patch atomically to one or more files. Prefer over chained edit calls for multi-hunk, multi-file edits, renames, or deletes. Read existing target files first in this session. Send the complete patch as text in `input`, starting at '*** Begin Patch' and without code fences.\n",
                 "*** Begin Patch\n",
                 "*** Add File: src/config.rs\n",
                 "+pub const TIMEOUT: u64 = 60;\n",
@@ -406,7 +446,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write".to_owned(),
-            description: "Create or overwrite a text file. Relative paths are resolved from the working directory. Automatically creates missing parent directories. Paths are subject to the current file access policy.".to_owned(),
+            description: "Create a new text file or overwrite an existing one. Prefer edit or apply_patch for modifying existing files. Overwriting an existing file requires having read the full file first in this session, and fails if the file changed on disk since that read. Relative paths are resolved from the working directory. Automatically creates missing parent directories. Paths are subject to the current file access policy.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -422,7 +462,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "goal".to_owned(),
-            description: "A persistent goal continues automatically across turns. Creation and pausing require an explicit user request. A request to pause, stop or wait is one for the pause action, since ending the turn leaves the goal running. A budget requires a user-specified token limit. Completion requires evidence for the full objective and, for budgeted goals, a final usage report. Blocking requires the same impasse on three consecutive goal turns. Only the user can resume, replace or clear an unfinished goal.".to_owned(),
+            description: "Manages a persistent, long-horizon user-requested objective that continues automatically across turns (promoted directly when active, otherwise discoverable via tool_search). Creation and pausing require an explicit user request. A request to pause, stop, or wait is one for the pause action, since ending the turn leaves the goal running. A budget requires a user-specified token limit. Completion requires evidence for the full objective and, for budgeted goals, a final usage report. Blocking requires the same impasse on three consecutive goal turns. Only the user can resume, replace, or clear an unfinished goal.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -454,7 +494,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "todo".to_owned(),
-            description: "Replaces the full session checklist, including completed and pending steps. It is the plan of work with several steps, so keep it true while you work: mark a step in_progress when it starts and completed once its result is verified, add steps you discover and remove ones no longer needed. Steps that run at the same time, such as those delegated to agents, can all be in_progress. An empty list clears the checklist.".to_owned(),
+            description: "Replaces the full session checklist, including completed and pending steps. Use for multi-step tasks so progress survives compaction; skip for trivial 1-2 step tasks. Mark a step in_progress when it starts and completed once its result is verified, add steps you discover, and remove obsolete ones. Concurrent steps, such as delegated agents, may all be in_progress. An empty list clears the checklist.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -482,12 +522,12 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "agent".to_owned(),
             description: concat!(
-                "Delegates work to child agents and returns results to this session. Each child adds model usage. A configured role supplies instructions, tool access and optional model settings. ",
-                "agent and task define one assignment. A tasks batch runs in parallel. A chain passes each result to the next assignment. Each child receives its own task text, which can include shared interface requirements. cwd selects the directory and owns describes expected edit paths. Overlapping writes can conflict. ",
-                "Call planner when planning input would help, such as comparing approaches or proposing dependencies and role assignments. Include available roles when asking for assignments. ",
-                "Context can be fresh or forked. Explorer and planner read in place by default. Writable built-in roles default to isolated Git worktrees. Direct isolation works in the specified directory. ",
-                "Worktree results include the branch and diff for the parent. A completed child's worktree is removed, and its changes wait on a branch until agent_workspaces integrates or discards them. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
-                "A launch returns a taskId once registered, while the children continue running. task_get reads progress and results, send_message delivers input and task_stop requests cancellation. Resume continues a saved run from its conversation and worktree.",
+                "Delegates bounded work to child agents and returns results to this session. Each child adds model usage; use codemode for deterministic call batching and workflow for staged JS control flow (loops, conditionals, retries, fan-out/fan-in). A configured role supplies instructions, tool access, and optional model settings. ",
+                "agent and task define one assignment. A tasks batch runs N independent assignments in parallel (shared run ID and inbox). A chain passes each result to the next assignment. Each child receives its own task text, including any shared interface requirements. cwd selects the directory and owns defines non-overlapping edit boundaries (overlapping writes can conflict). ",
+                "Call planner when planning input helps (comparing approaches, proposing dependencies, or role assignments), including available roles. ",
+                "Context can be fresh or forked. Explorer and planner read in place by default. Writable built-in roles default to isolated Git worktrees (isolation: worktree). Direct isolation edits in place. ",
+                "Worktree results return the branch and diff for the parent. Completed child worktrees are removed while changes wait on a branch until agent_workspaces integrates or discards them. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
+                "A launch returns a taskId immediately while children run in the background with automatic completion notification — continue independent work or end the turn instead of busy-polling task_get. send_message steers or follows up mid-flight (prefer over spawning a duplicate), task_stop cancels, and resume continues a saved run from its conversation and worktree.",
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
@@ -518,21 +558,21 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_list".to_owned(),
-            description: "Lists run IDs and status for this session. Per-run progress and results are available by taskId through task_get.".to_owned(),
+            description: "Lists subagent run IDs and statuses for this session. Use task_get for progress and results of a specific run.".to_owned(),
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "task_get".to_owned(),
-            description: "Returns progress, results and errors for the subagent or batch identified by taskId. The batch lists each subagent's reference. Optional timeoutMs waits briefly for the requested result.".to_owned(),
+            description: "Reads progress, results, and errors for the subagent or batch identified by taskId (batches list each child's reference). Watched background runs notify automatically on completion, so do not loop-poll task_get; call it when needed or after notification. Optional timeoutMs waits briefly.".to_owned(),
             input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["taskId"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "task_stop".to_owned(),
-            description: "Requests cancellation of the subagent or batch identified by taskId.".to_owned(),
+            description: "Requests cancellation of the running subagent or batch identified by taskId.".to_owned(),
             input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1}},"required":["taskId"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
@@ -540,7 +580,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         send_message_spec(true),
         ToolSpec {
             name: "list_agents".to_owned(),
-            description: "Lists the roles configured for this session and their descriptions.".to_owned(),
+            description: "Lists configured subagent roles and descriptions for this session so you can pick the right role for agent or workflow.".to_owned(),
             input_schema: json!({"type":"object","properties":{"agentScope":{"type":"string","enum":["user","project","both"]}},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
@@ -548,9 +588,9 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "agent_workspaces".to_owned(),
             description: concat!(
-                "Lists and settles the changes that subagents delivered from isolated Git worktrees. ",
-                "preview shows what a delivery changes and where it conflicts with the current files. integrate merges it into the current files, keeps uncommitted work and does not commit. If a file conflicts, nothing is written unless conflicts is markers. ",
-                "discard drops the changes. defer keeps them until the session reopens. After integrate or discard the worktree and its branch are removed, and a patch stays for some days.",
+                "Inspect, diff, integrate, discard, or defer changes delivered by subagents from isolated Git worktrees after parallel editing runs finish. ",
+                "list shows pending deliveries. preview shows what a delivery changes and any conflicts with current files. integrate merges changes into current files, keeps uncommitted work, and does not commit; if a file conflicts, nothing is written unless conflicts is markers. ",
+                "discard drops the changes. defer keeps them until the session reopens. After integrate or discard, the worktree and branch are removed while a patch stays for some days.",
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
@@ -568,7 +608,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "image_generate".to_owned(),
-            description: "Generate one image from text using a configured image provider and save it to a new PNG file. Use only when the user requests image generation. The prompt is sent to the provider and may incur charges. Keep secrets out of prompts. Returns the path and actual dimensions. Use read to inspect the result.".to_owned(),
+            description: "Generate one image from text using a configured image provider and save it to a new PNG file. Use only when the user requests image generation. The prompt is sent to the provider and may incur charges; keep secrets out of prompts. Returns the path and actual dimensions; use read to inspect the result.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -585,14 +625,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "web_fetch".to_owned(),
-            description: "Fetch an http(s) URL and return its current bounded text. HTML is converted to plain text, every call requests the URL again, and private or local addresses are refused. Read-only.".to_owned(),
+            description: "Fetch a known public http(s) URL and return its bounded text (read-only). Use web_search to discover URLs. HTML is converted to plain text, every call requests the URL again, and private or local addresses are refused.".to_owned(),
             input_schema: json!({"type":"object","properties":{"url":{"type":"string","minLength":1}},"required":["url"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: None,
         },
         ToolSpec {
             name: "web_search".to_owned(),
-            description: "Search the web and return titles, URLs, and snippets. The configured external search service receives the query. Secrets and private content are outside its allowed scope.".to_owned(),
+            description: "Search the web for current public information and return titles, URLs, and snippets. Use web_fetch to read a known URL. The configured external search service receives the query; keep secrets and private content out of queries.".to_owned(),
             input_schema: json!({"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: None,
@@ -658,15 +698,15 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "workflow".to_owned(),
             description: concat!(
-                "Runs dependent implementation stages in JavaScript. A script can pass outputs to later steps, branch on results or join parallel work for shared verification. ",
-                "Use `await agent({agent: 'reviewer', task: 'Review the report'})` to wait for a child under its role permissions. `await agent('Review the report')` uses the default role. Set `background: true` in the object to receive a launch receipt. ",
-                "A script can call the planner role when it needs a plan or suggestions for how to divide the work. Supply a schema for any structured data the script needs to consume. ",
-                "`await parallel(steps.map(step => agent(step)))` takes an array of promises and returns results in input order, using `{status: 'failed', error}` for failures. `await pipeline(items, item => agent(item))` waits for each mapped step before starting the next. ",
-                "`phase('Review')` labels progress and `args` holds the supplied input. Use `text(ALL_TOOLS)` to see callable tools and their input schemas. Pass one object to a tool, as in `await tools.read({path: 'report.md'})`, or omit the argument if an empty object is valid. ",
-                "Git worktree steps return isolated output for parent integration. Explorer and planner read in place by default. Writable built-in roles use worktrees in Git repositories with a commit, falling back to direct elsewhere. Explicit isolation: 'worktree' requires Git. ",
-                "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot and changed_paths under _worktree. Delivered worktrees are removed when the workflow completes. Their branches keep the changes until agent_workspaces settles them. ",
-                "A session can start any number of workflows, one after another or at the same time. When a result leads to more staged or parallel work, start another one for it. ",
-                "Start returns a run_id. Queued runs are waiting for a worker. Status reports progress, result collects output, cancel requests cancellation and resume continues saved progress.",
+                "Runs custom multi-step JavaScript orchestration (await, Promise.all, loops, conditionals, retries, fan-out/fan-in) to automate dependent implementation stages, parallel branches, and shared verification. Use agent for single or flat parallel task batches, and codemode for batching deterministic tool calls without subagent reasoning. ",
+                "Use `await agent({agent: 'reviewer', task: 'Review the report'})` to wait for a child under its role permissions (`await agent('Review the report')` uses the default role). Set `background: true` in the object to receive a launch receipt. ",
+                "Call the planner role when planning or partitioning helps. Supply a schema for any structured data the script consumes. ",
+                "`await parallel(steps.map(step => agent(step)))` runs promises concurrently and returns results in input order (`{status: 'failed', error}` on failure). `await pipeline(items, item => agent(item))` waits for each mapped step before starting the next. ",
+                "`phase('Review')` labels progress and `args` holds supplied input. Use `text(ALL_TOOLS)` to see callable tools and their input schemas. Pass one object to a tool, as in `await tools.read({path: 'report.md'})`, or omit the argument when an empty object is valid. ",
+                "Git worktree steps isolate concurrent edits with explicit `owns` boundaries. Explorer and planner read in place by default. Writable built-in roles use worktrees in Git repositories with a commit, falling back to direct elsewhere. Explicit isolation: 'worktree' requires Git. ",
+                "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot, and changed_paths under _worktree. Delivered worktrees are removed when the workflow completes; branches keep changes until agent_workspaces settles them. ",
+                "Re-entrant: a session can start any number of workflows, sequentially or concurrently. Start another workflow whenever later stages need orchestration. ",
+                "Start returns a run_id and runs with automatic completion notification — continue independent work or end the turn instead of loop-polling status/result. Queued runs are waiting for a worker. status reports progress, result collects output, cancel requests cancellation, and resume continues saved progress.",
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
@@ -705,7 +745,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tool_search".to_owned(),
-            description: "Find tools by name or capability. Translate the user's intent into exact tool names or short English keywords from the catalog. Deferred matches become callable on the next model request.".to_owned(),
+            description: "Find deferred tools by exact name, select:name1,name2, or short English keywords. Deferred matches become callable on the next model request.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -720,7 +760,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tool_call".to_owned(),
-            description: "Call a tool returned by an earlier tool_search. Supply both name and arguments, even for a tool with no parameters. Call top-level tools directly.".to_owned(),
+            description: "Invoke a deferred tool returned by an earlier tool_search. Supply both name and arguments (use {} for tools with no parameters). Call direct tools directly.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{

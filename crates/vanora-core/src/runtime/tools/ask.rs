@@ -16,11 +16,12 @@ use crate::runtime::interaction::{
 
 pub(super) fn description() -> String {
     format!(
-        "Presents up to {MAX_QUESTIONS} questions to the user. By default the call returns a questionId \
-         immediately and answers arrive later as a user message. With blocking enabled, answers return \
-         in the tool result. Each question supports free text and up to {MAX_OPTIONS} labeled options. \
-         multi_select allows several choices. In a multi-user session target addresses a participant \
-         by name or ID, or everyone."
+        "Presents up to {MAX_QUESTIONS} structured questions to the user for genuinely ambiguous \
+         requirements or high-impact decisions; skip when repository context or instructions already \
+         answer it. By default the call returns a questionId immediately and answers arrive later as \
+         a user message. With blocking enabled, answers return in the tool result. Each question \
+         supports free text and up to {MAX_OPTIONS} labeled options. multi_select allows several \
+         choices. In a multi-user session target addresses a participant by name or ID, or everyone."
     )
 }
 

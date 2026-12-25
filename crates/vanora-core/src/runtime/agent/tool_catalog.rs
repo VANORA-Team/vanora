@@ -210,8 +210,9 @@ impl ModelToolCatalog {
                 "tool_search" => search = Some(tool),
                 "tool_call" => bridge = Some(tool),
                 crate::runtime::html_preview::TOOL_NAME => {}
-                // Keep the prefix stable. Dispatch checks the shell session and plan state.
-                "write_stdin" | "goal" | "ps" => catalog.direct.push(tool),
+                // Keep write_stdin and ps stable so active shell sessions never alter the prefix.
+                // `goal` starts deferred in compact mode and is promoted while active.
+                "write_stdin" | "ps" => catalog.direct.push(tool),
                 // A model that was not trained on the patch format keeps the
                 // exact-text tools only; the tool stays out of the catalog
                 // entirely rather than being hidden at serialization time.
@@ -410,6 +411,51 @@ impl ModelToolCatalog {
         }
     }
 
+    /// Promote `goal` into the direct tool list while a session goal is active,
+    /// or move it back to deferred once cleared (compact mode only, since full
+    /// catalogs expose built-in tools directly without `tool_search`).
+    pub(crate) fn promote_goal_if_present(&mut self, present: bool) {
+        if present {
+            if self.direct.iter().any(|tool| tool.name == "goal") {
+                self.deferred.retain(|tool| tool.name != "goal");
+                return;
+            }
+            let Some(index) = self.deferred.iter().position(|tool| tool.name == "goal") else {
+                return;
+            };
+            let goal = self.deferred.remove(index);
+            let insert_at = self
+                .direct
+                .iter()
+                .position(|tool| {
+                    matches!(
+                        tool.name.as_str(),
+                        "tool_search" | "tool_call" | "request_permissions"
+                    )
+                })
+                .unwrap_or(self.direct.len());
+            self.direct.insert(insert_at, goal);
+        } else {
+            if !self.compact {
+                return;
+            }
+            if self.deferred.iter().any(|tool| tool.name == "goal") {
+                self.direct.retain(|tool| tool.name != "goal");
+                return;
+            }
+            let Some(index) = self.direct.iter().position(|tool| tool.name == "goal") else {
+                return;
+            };
+            let goal = self.direct.remove(index);
+            let insert_at = self
+                .deferred
+                .iter()
+                .position(|tool| tool.name == "todo")
+                .unwrap_or(self.deferred.len());
+            self.deferred.insert(insert_at, goal);
+        }
+    }
+
     pub(crate) fn deferred_codemode_prompt(
         &self,
         mcp: &McpClientManager,
@@ -426,15 +472,42 @@ impl ModelToolCatalog {
     fn describe_search(&self, search: &mut ToolSpec) {
         use std::fmt::Write as _;
 
-        let hints = tools::DEFERRED_TOOL_HINTS
-            .iter()
-            .filter(|(name, _)| self.deferred.iter().any(|tool| tool.name == *name));
         if self.compact {
-            search
-                .description
-                .push_str("\n\nAdditional capabilities available in this session:");
-            for (name, use_case) in hints {
-                let _ = write!(search.description, "\n- {name} — {use_case}.");
+            const CATEGORY_ORDER: &[&str] = &[
+                "Planning & questions",
+                "Code intelligence & scripted batching",
+                "Parallel & staged delegation",
+                "Team & cross-session",
+                "External, memory & UI",
+                "Other tools",
+            ];
+            let mut grouped: Vec<(&str, Vec<(&str, &str)>)> = CATEGORY_ORDER
+                .iter()
+                .map(|category| (*category, Vec::new()))
+                .collect();
+            for (name, use_case) in tools::DEFERRED_TOOL_HINTS
+                .iter()
+                .filter(|(name, _)| self.deferred.iter().any(|tool| tool.name == *name))
+            {
+                let category = deferred_tool_category(name);
+                if let Some((_, entries)) = grouped.iter_mut().find(|(label, _)| *label == category)
+                {
+                    entries.push((*name, *use_case));
+                }
+            }
+            if grouped.iter().any(|(_, entries)| !entries.is_empty()) {
+                search
+                    .description
+                    .push_str("\n\nAdditional capabilities available in this session:");
+                for (category, entries) in grouped {
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    let _ = write!(search.description, "\n\n{category}:");
+                    for (name, use_case) in entries {
+                        let _ = write!(search.description, "\n- {name} — {use_case}.");
+                    }
+                }
             }
         }
         let mut mcp_sources = self
@@ -540,6 +613,26 @@ impl ModelToolCatalog {
                 .filter(|name| self.deferred.iter().any(|tool| tool.name == *name))
                 .collect(),
         }
+    }
+}
+
+fn deferred_tool_category(name: &str) -> &'static str {
+    match name {
+        "todo" | "ask" | "goal" | crate::runtime::action_review::TOOL_NAME => {
+            "Planning & questions"
+        }
+        "lsp" | "lsp_diagnostics" | "ls" | "codemode" => "Code intelligence & scripted batching",
+        "agent" | "workflow" | "agent_workspaces" | "send_message" | "task_get" | "task_stop"
+        | "task_list" | "list_agents" => "Parallel & staged delegation",
+        "host_tasks" | "session_search" => "Team & cross-session",
+        name if name.starts_with("team_") => "Team & cross-session",
+        "web_search"
+        | "web_fetch"
+        | crate::protocol::browser_use::TOOL_NAME
+        | "image_generate"
+        | "computer_use"
+        | crate::runtime::html_preview::TOOL_NAME => "External, memory & UI",
+        _ => "Other tools",
     }
 }
 
@@ -749,12 +842,25 @@ mod tests {
         let mut messages = vec![result("bash", "running")];
         let active = catalog.visible(&messages, &mcp, None);
         assert!(
-            !active.specs.iter().any(|tool| tool.name == "exit_plan_mode"),
+            active.specs.iter().any(|tool| tool.name == "write_stdin"),
+            "write_stdin must stay direct in compact mode"
+        );
+        assert!(
+            !active
+                .specs
+                .iter()
+                .any(|tool| tool.name == "exit_plan_mode"),
             "exit_plan_mode must be removed from the catalog"
         );
-        for name in ["write_stdin", "goal", "ps"] {
-            assert!(active.specs.iter().any(|tool| tool.name == name), "{name}");
-        }
+        assert!(
+            active.specs.iter().any(|tool| tool.name == "ps"),
+            "ps must stay direct in compact mode"
+        );
+        assert!(
+            !active.specs.iter().any(|tool| tool.name == "goal"),
+            "goal starts deferred when no goal is active"
+        );
+        assert!(catalog.deferred.iter().any(|tool| tool.name == "goal"));
         messages.push(result("write_stdin", "exited"));
         let finished = catalog.visible(&messages, &mcp, None);
         let names = |view: &RequestTools| {
@@ -765,6 +871,83 @@ mod tests {
         };
         assert_eq!(names(&initial), names(&active));
         assert_eq!(names(&active), names(&finished));
+        Ok(())
+    }
+
+    #[test]
+    fn promote_goal_if_present_toggles_direct_and_deferred() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let mut catalog = ModelToolCatalog::new(
+            &mcp,
+            None,
+            None,
+            CodeModeMode::On,
+            false,
+            true,
+            EditToolPreference::Replacements,
+        )?;
+        let count_goal = |specs: &[ToolSpec]| specs.iter().filter(|t| t.name == "goal").count();
+        let search_desc = |cat: &ModelToolCatalog| {
+            cat.visible(&[], &mcp, None)
+                .specs
+                .into_iter()
+                .find(|t| t.name == "tool_search")
+                .map(|t| t.description)
+                .unwrap_or_default()
+        };
+
+        // Initially deferred in compact mode when no goal is active.
+        assert_eq!(count_goal(&catalog.direct), 0);
+        assert_eq!(count_goal(&catalog.deferred), 1);
+        assert!(search_desc(&catalog).contains("\n- goal — "));
+
+        // Calling with false keeps it deferred without duplicating.
+        catalog.promote_goal_if_present(false);
+        assert_eq!(count_goal(&catalog.direct), 0);
+        assert_eq!(count_goal(&catalog.deferred), 1);
+
+        // Promoting moves goal directly before tool_search/tool_call.
+        catalog.promote_goal_if_present(true);
+        assert_eq!(count_goal(&catalog.direct), 1);
+        assert_eq!(count_goal(&catalog.deferred), 0);
+        assert!(!search_desc(&catalog).contains("\n- goal — "));
+        let goal_pos = catalog
+            .direct
+            .iter()
+            .position(|t| t.name == "goal")
+            .unwrap();
+        let search_pos = catalog
+            .direct
+            .iter()
+            .position(|t| t.name == "tool_search")
+            .unwrap();
+        assert!(goal_pos < search_pos);
+
+        // Repeated promotion is idempotent.
+        catalog.promote_goal_if_present(true);
+        assert_eq!(count_goal(&catalog.direct), 1);
+        assert_eq!(count_goal(&catalog.deferred), 0);
+
+        // Toggling back returns goal to deferred deterministically.
+        catalog.promote_goal_if_present(false);
+        assert_eq!(count_goal(&catalog.direct), 0);
+        assert_eq!(count_goal(&catalog.deferred), 1);
+        assert!(search_desc(&catalog).contains("\n- goal — "));
+
+        // Full catalogs keep goal direct even when no goal is active.
+        let mut full = ModelToolCatalog::new(
+            &mcp,
+            None,
+            None,
+            CodeModeMode::On,
+            false,
+            false,
+            EditToolPreference::Replacements,
+        )?;
+        assert_eq!(count_goal(&full.direct), 1);
+        full.promote_goal_if_present(false);
+        assert_eq!(count_goal(&full.direct), 1);
+        assert_eq!(count_goal(&full.deferred), 0);
         Ok(())
     }
 

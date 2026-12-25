@@ -1102,6 +1102,7 @@ impl AgentSession {
         if !self.permission.web_search.enabled() {
             catalog.disable_web_search();
         }
+        catalog.promote_goal_if_present(self.goal.current().is_some());
         Ok(catalog
             .for_turn(
                 &self.tool_dir,

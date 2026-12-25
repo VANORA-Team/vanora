@@ -1102,6 +1102,7 @@ async fn run_prompt_body(
         if catalog_allowlist.is_none() {
             catalog.collect_search_tools(mcp);
         }
+        catalog.promote_goal_if_present(goal.current().is_some());
         let mut catalog = catalog.for_turn(
             tool_dir,
             permissions,
@@ -1407,6 +1408,9 @@ async fn run_prompt_body(
                     emit_retry_aborted(sink, retry_attempt, GOAL_CONTINUATION_STOPPED)?;
                 }
                 return Ok(RunPromptOutcome::NoResponse);
+            }
+            if goal.current().is_some() {
+                catalog.to_mut().promote_goal_if_present(true);
             }
             tool_specs = catalog.for_provider(
                 messages,

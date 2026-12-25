@@ -79,29 +79,34 @@ pub(crate) fn model_system_prompt(
         } else if search {
             prompt.push_str("\n\nUse tool_search to discover capabilities. Matches become callable on the next request.");
         }
+        let via_search = if search { " via tool_search" } else { "" };
+        let patch = if tools.iter().any(|tool| tool.name == "apply_patch") {
+            ", apply_patch"
+        } else {
+            ""
+        };
+        prompt.push_str(&format!(
+            "\n\nTool selection:\n\
+             - Tier 1 (Direct primitives): read, grep, find, edit{patch}, write, bash. Read existing files before editing or overwriting them, and prefer dedicated file tools over shell equivalents.\n\
+             - Tier 2 (Code intel & batching{via_search}): lsp and lsp_diagnostics for semantic navigation and diagnostics; codemode to batch 3+ structured tool calls without subagent overhead; todo, ask, and goal for multi-step tracking and genuine ambiguities.",
+        ));
+        if agent {
+            prompt.push_str(&format!(
+                "\n- Tier 3 (Parallel independent tasks{via_search}): agent with a tasks batch, worktree isolation for concurrent edits, send_message to steer mid-flight, resume to continue, and agent_workspaces to inspect and integrate.",
+            ));
+        }
+        if workflow {
+            prompt.push_str(&format!(
+                "\n- Tier 4 (Staged, conditional, or fan-out/fan-in orchestration{via_search}): workflow with custom JS control flow and parallel worktrees; launch another workflow whenever later stages need orchestration.",
+            ));
+        }
         if agent || workflow || board {
-            // Delegation has a price, but naming only the price made models do
-            // everything themselves, one step after another.
-            if agent || workflow {
-                prompt.push_str(
-                    "\n\nBefore work with several parts, decide which parts need each other's results. Do small or closely coupled parts directly, since a handoff has its own cost.",
-                );
-            } else {
-                prompt.push_str("\n\nDirect work avoids handoff costs.");
-            }
-            if agent {
-                prompt.push_str(
-                    " Give larger independent parts to subagents, all in one agent tasks batch so that they run at the same time, and continue with other work until their results arrive.",
-                );
-            }
-            if workflow {
-                prompt.push_str(
-                    " Workflows automate dependencies and branching between steps. Start another one whenever later work needs it.",
-                );
-            }
+            prompt.push_str(
+                "\nDo small or closely coupled work directly, since handoffs carry overhead.",
+            );
             if board {
                 prompt.push_str(
-                    " A Team board tracks ownership and handoffs between independent sessions, including across repositories. Board status is maintained separately from execution.",
+                    " A Team board tracks ownership and handoffs between independent sessions, including across repositories; board status is maintained separately from execution.",
                 );
             }
             prompt.push_str(
