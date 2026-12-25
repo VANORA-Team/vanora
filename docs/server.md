@@ -722,8 +722,10 @@ multi-user room mode for that session:
 - **Owner approvals & privacy:** `Permission` (`owner_only: true`, `requested_by`)
   and `PlanApproval` require Host Owner approval. Collaborator turns clamp
   `danger-full-access` to `workspace-write` + `on-request`, and personal desktop
-  `computer_use` is disabled. A run of the owner becomes a collaborator's when
-  it takes in a message from anybody else or their answer to a question, and
+  `computer_use` is disabled. Turns of `message` and `full` grants are
+  collaborator turns in every session, and those of paired devices only in a
+  session with a `message` grant. A run of the owner becomes a collaborator's when
+  it takes in such a message or an answer to a question, and
   stays one until it ends. Work that was already running keeps its access. Runs
   that Core starts for the results of a collaborator's background work have the
   same limits. Sensitive paths (`.env*`, `~/.ssh`, `~/.aws`,

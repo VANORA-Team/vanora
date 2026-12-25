@@ -1533,7 +1533,8 @@ pub struct SessionPermissions {
     /// Multi-user privacy guardrails: hard-deny host secret files and prevent
     /// silent full-access execution by collaborators.
     pub(crate) multi_user_privacy: bool,
-    /// Whether somebody other than the owner takes part in the current run.
+    /// Whether a guest takes part in the current run, or a paired device in a
+    /// session that the owner shares with guests.
     /// The configured axes stay as the owner chose them. The effective ones
     /// then leave out full access, also after the owner changes the settings.
     pub(crate) collaborator_run: bool,

@@ -50,12 +50,29 @@ struct MultiUserState {
     known_authors: HashMap<String, MessageAuthor>,
     has_collaborator_grants: bool,
     active_trigger_author: Option<MessageAuthor>,
-    /// Whether the active run is a collaborator's; see
+    /// Whether the active run is a guest's; see
     /// [`MultiUserContext::note_run_input`].
-    collaborator_run: bool,
+    guest_run: bool,
+    /// Whether the active run takes in what a paired device wrote.
+    paired_run: bool,
     /// Optional explicit override used by tests or callers to force multi-user
     /// coordination without opening extra sockets.
     forced_active: bool,
+}
+
+impl MultiUserState {
+    /// See [`MultiUserContext::is_privacy_enforced`].
+    fn enforces_privacy(&self) -> bool {
+        self.forced_active
+            || self.has_collaborator_grants
+            || self
+                .participants
+                .iter()
+                .any(|p| matches!(p.role, crate::protocol::ParticipantRole::Message))
+            || self.active_trigger_author.as_ref().is_some_and(|author| {
+                matches!(author.role, crate::protocol::ParticipantRole::Message)
+            })
+    }
 }
 
 /// Live multi-user coordination state shared by an `AgentSession`, its
@@ -135,18 +152,21 @@ impl MultiUserContext {
                 .known_authors
                 .insert(author.id.clone(), author.clone());
         }
-        state.collaborator_run = author.as_ref().is_some_and(is_collaborator);
+        state.guest_run = author.as_ref().is_some_and(is_guest);
+        state.paired_run = author.as_ref().is_some_and(is_paired);
         state.active_trigger_author = author;
     }
 
     /// Record that the active run takes in something `author` wrote.
     ///
-    /// Anybody but the owner makes it a collaborator's run, as if they had
-    /// started it: requests name them, and the permissions of the session no
-    /// longer apply in full. It stays one until it ends, because everything
-    /// the model does later builds on that input.
+    /// A guest makes it a collaborator's run, as if they had started it:
+    /// requests name them, and the permissions of the session no longer apply
+    /// in full. It stays one until it ends, because everything the model does
+    /// later builds on that input. A paired device of the owner can choose the
+    /// permissions itself, so its input has this effect only in a session that
+    /// the owner shares with guests.
     pub(crate) fn note_run_input(&self, author: Option<&MessageAuthor>) {
-        let Some(author) = author.filter(|author| is_collaborator(author)) else {
+        let Some(author) = author.filter(|author| !author.role.is_owner()) else {
             return;
         };
         let mut state = self
@@ -156,14 +176,16 @@ impl MultiUserContext {
         state
             .known_authors
             .insert(author.id.clone(), author.clone());
+        // Requests name whoever limits the run, so a guest comes first.
         if !state
             .active_trigger_author
             .as_ref()
-            .is_some_and(is_collaborator)
+            .is_some_and(|current| is_guest(current) || is_paired(current) && is_paired(author))
         {
             state.active_trigger_author = Some(author.clone());
         }
-        state.collaborator_run = true;
+        state.guest_run |= is_guest(author);
+        state.paired_run |= is_paired(author);
     }
 
     /// Make the active run a collaborator's from its start, because it goes on
@@ -172,15 +194,17 @@ impl MultiUserContext {
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .collaborator_run = true;
+            .guest_run = true;
     }
 
-    /// Whether somebody other than the owner takes part in the active run.
+    /// Whether the permissions of the session do not apply in full to the
+    /// active run, because of who takes part in it.
     pub(crate) fn is_collaborator_run(&self) -> bool {
-        self.state
+        let state = self
+            .state
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .collaborator_run
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.guest_run || state.paired_run && state.enforces_privacy()
     }
 
     /// Participant whose message initiated the current turn, if known.
@@ -209,19 +233,10 @@ impl MultiUserContext {
     /// explicitly forced in tests). Read-only `view` spectators and trusted
     /// `full` co-operators alone preserve legacy single-user session behavior.
     pub fn is_privacy_enforced(&self) -> bool {
-        let state = self
-            .state
+        self.state
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.forced_active
-            || state.has_collaborator_grants
-            || state
-                .participants
-                .iter()
-                .any(|p| matches!(p.role, crate::protocol::ParticipantRole::Message))
-            || state.active_trigger_author.as_ref().is_some_and(|author| {
-                matches!(author.role, crate::protocol::ParticipantRole::Message)
-            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enforces_privacy()
     }
 
     /// Whether multi-user room routing and author context injection are active.
@@ -337,10 +352,14 @@ impl MultiUserContext {
     }
 }
 
-/// Whether what `author` writes makes a run a collaborator's. That is everybody
-/// but the owner, the owner's paired devices included.
-fn is_collaborator(author: &MessageAuthor) -> bool {
-    !author.role.is_owner()
+/// Whether `author` got access to this session only.
+fn is_guest(author: &MessageAuthor) -> bool {
+    !author.role.is_owner() && !is_paired(author)
+}
+
+/// Whether `author` is a paired device of the owner.
+fn is_paired(author: &MessageAuthor) -> bool {
+    matches!(author.role, crate::protocol::ParticipantRole::Paired)
 }
 
 /// Strip optional `/chat ` or `/advise ` shortcuts and combine them with any

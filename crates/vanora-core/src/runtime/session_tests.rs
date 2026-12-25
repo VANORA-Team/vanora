@@ -3331,21 +3331,64 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    /// The changes of permissions that a request tells the model about.
+    fn announced(request: &Value) -> Vec<&str> {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] != "system")
+            .filter_map(|message| message["content"].as_str())
+            .filter(|text| text.contains("Permissions changed"))
+            .collect()
+    }
+
+    // The user's phone may choose full access, so its messages get it, too.
+    // Next to guests, only the owner at the computer keeps it.
+    #[tokio::test]
+    async fn a_paired_device_keeps_full_access_until_guests_can_write() -> Result<()> {
+        let phone = crate::protocol::MessageAuthor::new(
+            "paired:phone",
+            "Phone",
+            crate::protocol::ParticipantRole::Paired,
+        );
+        for guests in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let done = || completion(json!({"content":"Done"}));
+            let (mut session, transport) = tool_session(
+                directory.path(),
+                ToolExecutionMode::Sequential,
+                vec![done(), done()],
+            )?;
+            let mut sink = |_| Ok(());
+            session.prompt("Prepare".into(), &mut sink).await?;
+            session
+                .multi_user_context()
+                .set_has_collaborator_grants(guests);
+            session
+                .prompt_with_raw_images_authored(
+                    "Build it".into(),
+                    Vec::new(),
+                    Some(phone.clone()),
+                    Some(crate::protocol::MessageIntent::Command),
+                    &CancellationToken::new(),
+                    &mut sink,
+                )
+                .await?;
+
+            let request = transport.request_body(1);
+            let limited = announced(&request)
+                .iter()
+                .any(|change| change.contains("`workspace-write`"));
+            assert_eq!(limited, guests, "{request}");
+        }
+        Ok(())
+    }
+
     // Nobody's message starts the run that takes in the results of background
     // work, so only the session knows that a guest asked for that work.
     #[tokio::test]
     async fn a_guests_background_work_reports_back_within_the_guests_limits() -> Result<()> {
-        fn announced(request: &Value) -> Vec<&str> {
-            request["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|message| message["role"] != "system")
-                .filter_map(|message| message["content"].as_str())
-                .filter(|text| text.contains("Permissions changed"))
-                .collect()
-        }
-
         let directory = tempfile::tempdir()?;
         let (mut session, transport) = tool_session(
             directory.path(),
