@@ -403,9 +403,10 @@ pub trait ToolCommandExecutor: Send + Sync {
         None
     }
 
-    /// User-facing diagnostic for a sandbox that could not start. The first
-    /// call returns the diagnostic and later calls return `None`, so the
-    /// frontend reports the details once per executor.
+    /// User-facing diagnostic for a sandbox that could not start, or that lets
+    /// commands do less than the session's mode. The first call returns the
+    /// diagnostic and later calls return `None`, so the frontend reports the
+    /// details once per executor.
     fn take_sandbox_notice(&self) -> Option<String> {
         None
     }

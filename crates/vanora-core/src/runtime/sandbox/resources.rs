@@ -557,8 +557,13 @@ pub struct SandboxAuthority {
     has_proxy_destinations: bool,
     pub(super) supported: Vec<Capability>,
     pub(crate) requires_file_confinement: bool,
+    /// The workspace is on a drive that finds `.git` by other names as well,
+    /// such as `/mnt/c` in WSL. The sandbox can protect only one of them.
+    commands_only_read: bool,
     workspace: Directory,
 }
+
+pub(super) const COMMANDS_ONLY_READ: &str = "Shell commands can only read this project, because its drive also finds .git under other names, such as .GIT, and the sandbox can protect only one of them. File tools can still write. Move the project to a case-sensitive file system (in WSL, below your Linux home folder) to let commands write.";
 
 impl std::ops::Deref for SandboxAuthority {
     type Target = SandboxExecutorConfig;
@@ -640,8 +645,9 @@ impl SandboxAuthority {
         }
         let requested = config.requested_network();
         let destinations = targets(&policy.domains)?;
+        let commands_only_read = agent_sandbox::finds_other_spellings(&config.workspace_root);
         let limits = SandboxConfig::new(&config.workspace_root)
-            .read_only(config.settings.mode == SandboxMode::ReadOnly)
+            .read_only(commands_only_read || config.settings.mode == SandboxMode::ReadOnly)
             .resources(resources.clone())
             .network_limits(policy.network, &destinations, requested)?;
         if requested == NetworkMode::ProxyOnly {
@@ -658,8 +664,18 @@ impl SandboxAuthority {
             ceiling: limits.ceiling,
             has_proxy_destinations: limits.has_proxy_destinations,
             supported: Vec::new(),
+            commands_only_read,
             workspace,
         })
+    }
+
+    /// The mode that commands run in when the session has `mode`.
+    pub(crate) fn command_mode(&self, mode: SandboxMode) -> SandboxMode {
+        if self.commands_only_read && mode == SandboxMode::WorkspaceWrite {
+            SandboxMode::ReadOnly
+        } else {
+            mode
+        }
     }
 
     pub(super) fn verify(&self) -> Result<()> {
@@ -768,6 +784,10 @@ impl SandboxAuthority {
         if !allowed.read_roots || !allowed.write_roots {
             limitations.push("The host limits additional directory requests.");
         }
+        let command_mode = self.command_mode(mode);
+        if command_mode != mode {
+            limitations.push(COMMANDS_ONLY_READ);
+        }
         limitations.extend_from_slice(platform_limitations());
         let network = (!self.session_network_revoked()).then(|| {
             if grants.domains.is_empty() {
@@ -786,7 +806,7 @@ impl SandboxAuthority {
             "allowed":allowed,
             "requestable":requestable,
             "effective":{
-                "mode":mode,
+                "mode":command_mode,
                 "network":network,
                 "toolRootCount":self.resources.tool_roots.len(),
                 "readRootCount":grants.read_roots.len(), "writeRootCount":grants.write_roots.len(),
@@ -814,7 +834,7 @@ impl SandboxAuthority {
             }
         }
         let config = SandboxConfig::new(&self.workspace_root)
-            .read_only(mode == SandboxMode::ReadOnly)
+            .read_only(self.command_mode(mode) == SandboxMode::ReadOnly)
             .resources(resources);
         Ok(config)
     }
@@ -920,6 +940,15 @@ pub(crate) fn validation_schema(name: &str, schema: &Value) -> Value {
 }
 
 impl SessionPermissions {
+    /// The sandbox mode of shell commands. It can be narrower than the
+    /// session's mode, which file tools follow.
+    pub(crate) fn shell_sandbox_mode(&self) -> SandboxMode {
+        let mode = self.effective_sandbox_mode();
+        self.sandbox_authority
+            .as_ref()
+            .map_or(mode, |host| host.command_mode(mode))
+    }
+
     /// How the session's ordinary commands run.
     pub(crate) fn command_confinement(&self) -> CommandConfinement {
         let mode = self.effective_sandbox_mode();
@@ -1086,7 +1115,7 @@ impl SessionPermissions {
         }
         let mut allowed = host.allowed();
         allowed.read_roots &= host.supported.contains(&Capability::ReadRoots);
-        allowed.write_roots &= self.effective_sandbox_mode() == SandboxMode::WorkspaceWrite
+        allowed.write_roots &= self.shell_sandbox_mode() == SandboxMode::WorkspaceWrite
             && host.supported.contains(&Capability::WriteRoots);
         allowed
     }

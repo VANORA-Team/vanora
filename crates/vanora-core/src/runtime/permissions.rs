@@ -1142,11 +1142,20 @@ pub fn is_protected_path(path: &Path) -> bool {
     let text = text.strip_prefix('@').unwrap_or(&text);
     Path::new(text)
         .components()
-        .filter_map(|component| match component {
-            Component::Normal(value) => Some(value.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
+        .any(|component| matches!(component, Component::Normal(name) if finds_folder(name, ".git")))
+}
+
+/// Whether a drive may take `name` for the dot folder `folder`: in another
+/// letter case, or as the short name that Windows gives it (`GIT~1`). Windows
+/// drives in WSL find both, and resolving the path there does not undo it.
+pub(crate) fn finds_folder(name: &std::ffi::OsStr, folder: &str) -> bool {
+    let name = name.to_string_lossy();
+    name.eq_ignore_ascii_case(folder)
+        || name.split_once('~').is_some_and(|(stem, number)| {
+            stem.eq_ignore_ascii_case(folder.trim_start_matches('.'))
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit())
         })
-        .any(|component| component == ".git")
 }
 
 /// Configured rules, split by the action they assign.
@@ -1419,6 +1428,9 @@ pub struct PermissionContext<'a> {
     pub sandbox_active: bool,
     pub(crate) sandbox_refusal: Option<&'a str>,
     pub(crate) requires_file_confinement: bool,
+    /// Whether shell commands only read the workspace while other tools may
+    /// write there, because of the drive it is on.
+    pub(crate) commands_only_read: bool,
     pub plan_active: bool,
     /// Whether multi-user privacy isolation hard-denies host secret paths.
     pub(crate) multi_user_privacy: bool,
@@ -1739,6 +1751,7 @@ impl SessionPermissions {
             .sandbox_authority
             .as_ref()
             .is_some_and(|host| host.requires_file_confinement);
+        context.commands_only_read = self.shell_sandbox_mode() != context.axes.sandbox_mode;
         context.multi_user_privacy = self.protects_host_secrets();
         context
     }
@@ -1753,6 +1766,7 @@ impl<'a> PermissionContext<'a> {
             sandbox_active: false,
             sandbox_refusal: None,
             requires_file_confinement: false,
+            commands_only_read: false,
             plan_active: false,
             multi_user_privacy: false,
             has_reviewer: true,
@@ -1809,7 +1823,11 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
     } else {
         text.push_str("<permission_profile type=\"managed\">\n");
         text.push_str(&format!("sandbox_mode is `{mode}`. "));
-        text.push_str(sandbox_mode_sentence(mode));
+        text.push_str(if context.commands_only_read {
+            "Shell commands can only read the workspace, because the sandbox cannot protect `.git` on this drive. They may write private temporary files. File tools can write in the workspace."
+        } else {
+            sandbox_mode_sentence(mode)
+        });
         text.push('\n');
         text.push_str(&format!("The approval policy is `{approval}`. "));
         text.push_str(match approval {
@@ -2898,6 +2916,10 @@ mod tests {
             DecisionAction::Deny
         );
         assert!(is_protected_path(Path::new("/repo/.git/HEAD")));
+        // A Windows drive in WSL finds the same folder by these names.
+        assert!(is_protected_path(Path::new("repo/.GIT/HEAD")));
+        assert!(is_protected_path(Path::new("repo/GIT~1/HEAD")));
+        assert!(!is_protected_path(Path::new("git~notes/git")));
         assert!(!is_protected_path(Path::new(".env")));
         assert!(!is_protected_path(Path::new("src/env.rs")));
 

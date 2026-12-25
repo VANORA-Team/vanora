@@ -101,15 +101,31 @@ access and hide entries from `ls`, `find` and `grep`. Use `denyWrite` to
 prevent changes. File tools refuse hard links when the applicable rules
 cannot exclude a protected alias.
 
+For sandboxed commands, this covers `.git` and `.vanora` at the top of every
+writable directory, even if they do not exist, and the repositories that exist
+below it when the command starts. The directory of a submodule without a
+repository is read-only as a whole. On Linux and Windows a command can create a
+new repository in any other directory. The next command cannot write to its
+`.git`. Before you run Git in a directory that a command created, consider that
+the configuration of a repository can start programs.
+
+While a command runs, a missing `.git` or `.vanora` appears as an empty
+directory. Your own programs can use it, so `git init` works as usual, and what
+you put there stays. `git clone <url> .` refuses such a workspace until the
+command ends, and `cargo init` creates no repository there. On Windows you
+cannot rename the workspace, or a directory that contains a repository, while a
+command runs.
+
 In WSL, keep projects below your Linux home directory. A Windows drive such as
-`/mnt/c` also finds `.git` under other spellings, such as `.GIT`, which the
-sandbox cannot protect. In `workspace-write` mode commands are refused there
-while `.git` or `.vanora` is missing.
+`/mnt/c` also finds `.git` under other names, such as `.GIT`, and the sandbox
+can protect only one of them. Commands can therefore only read a project there,
+while file tools can still write. A command that has to write needs approval to
+run outside the sandbox. Vanora for Windows has no such limit.
 
 On Linux, newly created matches for `denyWrite` globs can
-remain visible until the command exits. On Windows, MXC protects exact
-paths in existing directories. New nested directories are checked on the
-next launch. See the [Windows backend guide](../crates/vanora-sandbox/src/backend/windows/README.md).
+remain visible until the command exits. See the
+[Linux](../crates/vanora-sandbox/src/backend/linux/README.md#known-limits) and
+[Windows](../crates/vanora-sandbox/src/backend/windows/README.md) backend guides.
 
 ## Building from source
 

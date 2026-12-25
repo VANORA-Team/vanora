@@ -499,6 +499,7 @@ pub struct SandboxCommandExecutor {
     pool: Arc<SandboxPool>,
     /// Whether multi-user privacy isolation strips sensitive host env vars.
     strip_sensitive_env: AtomicBool,
+    notice_taken: AtomicBool,
 }
 
 impl SandboxCommandExecutor {
@@ -533,6 +534,7 @@ impl SandboxCommandExecutor {
             )),
             pool,
             strip_sensitive_env: AtomicBool::new(false),
+            notice_taken: AtomicBool::new(false),
         })
     }
 
@@ -602,6 +604,13 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
     fn set_strip_sensitive_env(&self, strip: bool) {
         self.strip_sensitive_env.store(strip, Ordering::Release);
         self.local.set_strip_sensitive_env(strip);
+    }
+
+    /// Commands that are narrower than the session's mode need an explanation.
+    fn take_sandbox_notice(&self) -> Option<String> {
+        let mode = self.current_mode();
+        (self.config.command_mode(mode) != mode && !self.notice_taken.swap(true, Ordering::Relaxed))
+            .then(|| resources::COMMANDS_ONLY_READ.to_owned())
     }
 
     fn for_workflow_step(
@@ -2549,6 +2558,7 @@ mod tests {
             local: Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default()),
             pool: SandboxPool::new(),
             strip_sensitive_env: AtomicBool::new(false),
+            notice_taken: AtomicBool::new(false),
         }
     }
 

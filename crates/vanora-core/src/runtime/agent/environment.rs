@@ -274,7 +274,7 @@ impl Environment<'_> {
     }
 
     fn push_sandbox_facts(&self, network: Option<NetworkMode>, facts: &mut Vec<String>) {
-        let writable = match self.permissions.effective_sandbox_mode() {
+        let writable = match self.permissions.shell_sandbox_mode() {
             SandboxMode::ReadOnly => "private temporary files",
             _ => "the working directory (except `.git` and `.vanora`) and private temporary files",
         };

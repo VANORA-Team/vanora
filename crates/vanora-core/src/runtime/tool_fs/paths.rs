@@ -77,7 +77,8 @@ pub(super) fn path_in_project_config(path: &Path, root: &Path) -> bool {
     relative.components().any(|component| {
         matches!(
             component,
-            Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".vanora")
+            Component::Normal(name)
+                if crate::runtime::permissions::finds_folder(name, ".vanora")
         )
     })
 }

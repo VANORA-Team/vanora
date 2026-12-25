@@ -1388,12 +1388,15 @@ fn git() -> Command {
     command
 }
 
+/// Git for the project. A folder that only looks like a bare repository is not
+/// one to use, because a sandboxed command can write its configuration.
 fn source(directory: &Path) -> Command {
     let mut command = git();
     command
         .env_remove("GIT_CONFIG_GLOBAL")
         .current_dir(directory)
-        .args(["-c", "core.fsmonitor=false"]);
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "safe.bareRepository=explicit"]);
     command
 }
 

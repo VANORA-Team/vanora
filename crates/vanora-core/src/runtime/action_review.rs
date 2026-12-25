@@ -532,8 +532,10 @@ fn cargo_workspace_test(input: &Value) -> Option<bool> {
     }
 }
 
-async fn cargo_evidence(root: &Path) -> Option<(usize, String)> {
-    // Use Git's read-only status, with fsmonitor disabled so project config cannot launch a hook.
+/// The output of a read-only Git command, unless it is longer than `limit`.
+/// Neither the project's configuration nor a repository that a command left in
+/// the project may start a program.
+async fn git_evidence(root: &Path, arguments: &[&str], limit: usize) -> Option<Vec<u8>> {
     let mut command = tokio::process::Command::new("git");
     crate::runtime::privacy::strip_sensitive_env(&mut command);
     let mut child = command
@@ -542,15 +544,11 @@ async fn cargo_evidence(root: &Path) -> Option<(usize, String)> {
             "-c",
             "core.fsmonitor=false",
             "-c",
+            "safe.bareRepository=explicit",
+            "-c",
             "status.submoduleSummary=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--",
-            ".",
         ])
+        .args(arguments)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -565,11 +563,32 @@ async fn cargo_evidence(root: &Path) -> Option<(usize, String)> {
     child
         .stdout
         .take()?
-        .take(16_385)
+        .take(limit as u64 + 1)
         .read_to_end(&mut output)
         .await
         .ok()?;
-    if output.len() > 16_384 || !child.wait().await.ok()?.success() || output.pop() != Some(0) {
+    (output.len() <= limit && child.wait().await.ok()?.success()).then_some(output)
+}
+
+async fn cargo_evidence(root: &Path) -> Option<(usize, String)> {
+    // To look for changes inside a submodule, Git would run in there and use
+    // the configuration of whatever repository it finds.
+    let mut output = git_evidence(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+            "--",
+            ".",
+        ],
+        16_384,
+    )
+    .await?;
+    if output.pop() != Some(0) {
         return None;
     }
     let mut records = std::str::from_utf8(&output).ok()?.split('\0');
@@ -592,6 +611,15 @@ async fn cargo_evidence(root: &Path) -> Option<(usize, String)> {
             return None;
         }
         changes += 1;
+    }
+    // Changes inside a submodule are not in the list, so with one the package
+    // may not be the only one that changed.
+    let index = git_evidence(root, &["ls-files", "--stage", "-z"], 64 * 1024 * 1024).await?;
+    if index
+        .split(|byte| *byte == 0)
+        .any(|entry| entry.starts_with(b"160000 "))
+    {
+        return None;
     }
     let relative = PathBuf::from("crates").join(&member);
     let workspace = bounded_file(root, Path::new("Cargo.toml"), 32 * 1024).await?;
@@ -895,18 +923,22 @@ mod tests {
     async fn action_review_cargo_candidate_needs_a_single_observed_package() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
-        let git = |arguments: &[&str]| -> anyhow::Result<()> {
+        let git_in = |folder: &Path, arguments: &[&str]| -> anyhow::Result<String> {
             let output = std::process::Command::new("git")
+                .args(["-c", "user.name=Test"])
+                .args(["-c", "user.email=test@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
                 .args(arguments)
-                .current_dir(&root)
+                .current_dir(folder)
                 .output()?;
             anyhow::ensure!(
                 output.status.success(),
                 "Git failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            Ok(())
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
         };
+        let git = |arguments: &[&str]| git_in(&root, arguments);
         git(&["init", "-q"])?;
         std::fs::write(
             root.join("Cargo.toml"),
@@ -920,17 +952,7 @@ mod tests {
         let source = root.join("crates/example/src/lib.rs");
         std::fs::write(&source, "// original\n")?;
         git(&["add", "."])?;
-        git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "base",
-        ])?;
+        git(&["commit", "-qm", "base"])?;
         std::fs::write(source, "// changed\n")?;
 
         let action = call(
@@ -955,6 +977,40 @@ mod tests {
             .explicit(&action, Some(&root), &CancellationToken::new())
             .await
             .unwrap();
+        assert!(record.evidence.as_ref().unwrap().get("candidate").is_none());
+        std::fs::remove_file(root.join("README.md"))?;
+
+        // The repository of a submodule can come from a command. Looking for
+        // changes in there would start the programs that it names.
+        let submodule = root.join("deps");
+        let scratch = tempfile::tempdir()?;
+        let marker = scratch.path().join("ran");
+        std::fs::create_dir(&submodule)?;
+        git_in(&submodule, &["init", "-q"])?;
+        std::fs::write(submodule.join("file"), "a")?;
+        git_in(&submodule, &["add", "."])?;
+        git_in(&submodule, &["commit", "-qm", "base"])?;
+        let commit = git_in(&submodule, &["rev-parse", "HEAD"])?;
+        let entry = format!("160000,{commit},deps");
+        git(&["update-index", "--add", "--cacheinfo", &entry])?;
+        git(&["commit", "-qm", "submodule"])?;
+        let program = format!(
+            "touch '{}'; cat",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        git_in(&submodule, &["config", "filter.planted.clean", &program])?;
+        std::fs::write(submodule.join(".git/info/attributes"), "* filter=planted\n")?;
+        std::fs::write(submodule.join("file"), "b")?;
+        std::fs::File::options()
+            .write(true)
+            .open(submodule.join("file"))?
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        let record = review
+            .explicit(&action, Some(&root), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!marker.exists());
+        // Nobody knows whether something changed in there.
         assert!(record.evidence.as_ref().unwrap().get("candidate").is_none());
         Ok(())
     }

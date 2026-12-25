@@ -949,7 +949,7 @@ fn names_project_config(path: &Path) -> bool {
     let text = text.strip_prefix('@').unwrap_or(&text);
     Path::new(text).components().any(|component| {
         matches!(component, std::path::Component::Normal(name)
-            if name.to_string_lossy().eq_ignore_ascii_case(".vanora"))
+            if crate::runtime::permissions::finds_folder(name, ".vanora"))
     })
 }
 

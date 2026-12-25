@@ -3369,13 +3369,16 @@ pub(crate) fn list_managed_workspaces(managed_root: &Path) -> String {
 
 /// Git for the repository that contains `directory`, whichever one Vanora's
 /// own environment names. Every Git command for a subagent's workspace starts
-/// here.
+/// here. A folder that only looks like a bare repository is not one to use,
+/// because a sandboxed command can write its configuration.
 fn git_within(directory: &Path) -> Command {
     let mut command = Command::new("git");
     for name in REDIRECTING_GIT_VARIABLES {
         command.env_remove(name);
     }
-    command.arg("-C").arg(directory);
+    command
+        .args(["-c", "safe.bareRepository=explicit", "-C"])
+        .arg(directory);
     command
 }
 
