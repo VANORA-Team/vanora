@@ -327,11 +327,11 @@ conflicting files with conflict markers. The changes then count as integrated
 once the markers are gone. `Write` and `Edit` permission rules apply to every
 file, and approvals show them as `integrate_agent_changes`.
 
-Merging a child's branch with Git has other effects. The branch includes a
-snapshot of your uncommitted work. It also lacks private files that Vanora
-keeps from children, such as `.env.example`, `*.pem`, and `*.key`, even if the
-project tracks them, so a Git merge deletes them. The child's result names
-these files. `integrate` leaves them as they are.
+Merging a child's branch with Git also merges a snapshot of your uncommitted
+work, which the branch includes. Private files, such as `.env.example`, `*.pem`,
+and `*.key`, are missing from the child's worktree even if the project tracks
+them. The branch still has them as you last committed them, so neither way of
+integrating deletes them.
 
 After `integrate` or `discard`, the worktree and branch are removed. The branch
 stays if somebody else committed to it or has it checked out. The patch is kept

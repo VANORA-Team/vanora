@@ -1103,7 +1103,7 @@ fn create_worktree_snapshot_with_scope(
         "preparing",
         None,
         Some(
-            "Parent changes in the configured workspace scope were snapshotted. Known private paths are filtered from the current working-tree snapshot; Git history remains reachable.",
+            "Parent changes in the configured workspace scope were snapshotted. Known private files are missing from the worktree; Git history still contains them.",
         ),
     )
     .and_then(|()| {
@@ -1245,6 +1245,10 @@ fn create_worktree_snapshot_with_scope(
 
 /// Commit the parent's files as they are now on top of `head`. Returns the
 /// commit, and the new files that Git cannot store.
+///
+/// Private files stay as they are in `head`. A commit without them would tell
+/// Git that the subagent deleted them, and a merge would delete them, too. The
+/// checkout leaves them out instead, see [`withhold_private_files`].
 fn create_dirty_snapshot(
     repo_root: &Path,
     head: &str,
@@ -1252,34 +1256,6 @@ fn create_dirty_snapshot(
     scope_path: &str,
 ) -> Result<(String, Vec<String>)> {
     git_output_with_index(repo_root, alternate_index, ["read-tree", head])?;
-    // Remove sensitive paths from the snapshot base as well as from local
-    // modifications. This keeps tracked runtime/credential artifacts out of
-    // the child worktree without filtering ordinary project source files. The
-    // parent's own index can lack one that `head` still has.
-    let tracked = git_output_with_index(repo_root, alternate_index, ["ls-files", "-z"])?;
-    let private_paths = tracked
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty() && is_private_snapshot_path(path))
-        .map(|path| String::from_utf8(path.to_vec()))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("private tracked paths with non-UTF-8 names are unsupported")?;
-    for path in private_paths {
-        let literal_path = format!(":(literal){path}");
-        git_output_with_index_args(
-            repo_root,
-            alternate_index,
-            &[
-                "rm",
-                "--cached",
-                "-r",
-                "-f",
-                "--ignore-unmatch",
-                "--",
-                &literal_path,
-            ],
-        )
-        .with_context(|| format!("exclude private tracked path {path:?} from child snapshot"))?;
-    }
     // Parent modifications and eligible untracked files are scoped to the
     // configured tool workspace. Excludes are explicit Git pathspecs so they
     // override nested workspace scopes.
@@ -1453,18 +1429,78 @@ fn create_child_checkout(
     // The parent's Git writes the files, with the parent's filters and line
     // endings, so that delivery compares like with like. The index it
     // writes keeps the files' stat data for delivery.
-    worktree_git_output(
-        git_dir,
-        worktree_root,
-        index,
-        &["read-tree", "--reset", "-u", tip],
-    )
-    .context("write the subagent's worktree")?;
-    git_output(
-        worktree_root,
-        ["-c", "core.fsmonitor=false", "reset", "--quiet"],
-    )
-    .context("index the subagent's worktree for its own Git")?;
+    let parents_git = || worktree_git(git_dir, worktree_root, index);
+    let write = |args: &[&str]| worktree_git_output(git_dir, worktree_root, index, args);
+    write(&["read-tree", "--reset", tip])
+        .and_then(|_| withhold_private_files(parents_git, snapshot_commit))
+        .and_then(|()| write(&["read-tree", "--reset", "-u", tip]))
+        .context("write the subagent's worktree")?;
+    let own_git = || {
+        let mut command = git(worktree_root);
+        command.args(["-c", "core.fsmonitor=false"]);
+        command
+    };
+    checked_output(own_git().args(["reset", "--quiet"]), worktree_root)
+        .and_then(|_| withhold_private_files(own_git, snapshot_commit))
+        .context("index the subagent's worktree for its own Git")?;
+    Ok(())
+}
+
+/// Tell the index of a worktree that the private files it lacks are missing on
+/// purpose. Git then neither writes them nor takes them for deleted, and new
+/// commits keep them as they are. One that the subagent changed since
+/// `snapshot_commit` is a file like any other. `git` runs Git with that index.
+fn withhold_private_files(git: impl Fn() -> Command, snapshot_commit: &str) -> Result<()> {
+    let run = |args: &[&str], input: Vec<u8>| -> Result<Vec<u8>> {
+        let mut child = git()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run Git")?;
+        let mut stdin = child.stdin.take().expect("piped standard input");
+        // Git reports why it stopped reading.
+        let written = stdin.write_all(&input);
+        drop(stdin);
+        let output = child.wait_with_output().context("run Git")?;
+        if !output.status.success() {
+            bail!(
+                "Git could not leave private files out: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        written.context("send file names to Git")?;
+        Ok(output.stdout)
+    };
+    let private = |args: &[&str]| -> Result<std::collections::BTreeSet<Vec<u8>>> {
+        Ok(run(args, Vec::new())?
+            .split(|byte| *byte == 0)
+            .filter(|path| is_private_snapshot_path(path))
+            .map(<[u8]>::to_vec)
+            .collect())
+    };
+    let mark = |flag: &str, paths: std::collections::BTreeSet<Vec<u8>>| {
+        let paths = paths.into_iter().collect::<Vec<_>>().join(&0);
+        run(&["update-index", "-z", flag, "--stdin"], paths)
+    };
+    let tracked = private(&["ls-files", "-z"])?;
+    if tracked.is_empty() {
+        return Ok(());
+    }
+    mark("--no-skip-worktree", tracked)?;
+    let mut missing = private(&["ls-files", "--deleted", "-z"])?;
+    let changed = [
+        "diff-index",
+        "--cached",
+        "--name-only",
+        "-z",
+        snapshot_commit,
+    ];
+    for path in private(&changed)? {
+        missing.remove(&path);
+    }
+    mark("--skip-worktree", missing)?;
     Ok(())
 }
 
@@ -1582,30 +1618,6 @@ fn is_private_snapshot_path(path: &[u8]) -> bool {
             || part.ends_with(".pem")
             || part.ends_with(".key")
     })
-}
-
-/// Private files of the parent's commit that the branch at `tip` lacks,
-/// because the snapshot left them out. A Git merge of the branch deletes them.
-fn withheld_files(repo_root: &Path, snapshot_commit: &str, tip: &str) -> Result<Vec<String>> {
-    let start = format!("{snapshot_commit}^");
-    let deleted = git_output(
-        repo_root,
-        [
-            "diff-tree",
-            "-r",
-            "-z",
-            "--name-only",
-            "--no-renames",
-            "--diff-filter=D",
-            &start,
-            tip,
-        ],
-    )?;
-    Ok(deleted
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty() && is_private_snapshot_path(path))
-        .map(|path| String::from_utf8_lossy(path).into_owned())
-        .collect())
 }
 
 fn submodule_paths(repo_root: &Path) -> Result<Vec<PathBuf>> {
@@ -2401,14 +2413,6 @@ fn finish_worktree(
             (checkout, false)
         }
     };
-    let withheld = withheld_files(repo_root, snapshot_commit, &tip)
-        .map(|files| delivery::listed(&files))
-        .unwrap_or_else(|error| format!("(could not be listed: {error:#})"));
-    if !withheld.is_empty() {
-        notes.push_str(&format!(
-            "\nprivate files that the subagent did not get: {withheld}. Its branch lacks them, so a Git merge of the branch would delete them from the project. agent_workspaces leaves them as they are."
-        ));
-    }
     let reference = manifest
         .as_ref()
         .map(Manifest::reference)
@@ -2439,7 +2443,7 @@ fn finish_worktree(
         }
     };
     let delivery = format!(
-        "Workspace delivery:\nbranch: {branch}\n{checkout}\n{integration}{notes}\nsource snapshot: {snapshot_commit}\nstatus:\n{}\ndiff summary:\n{}\nchanged paths:\n{}\nbranch commits:\n{}\ndiff artifact: {patch}\nNo changes were merged into the parent workspace. The branch and patch are available for review and integration. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable. This is Git worktree isolation, not an OS sandbox; bash/process can still access the parent checkout, absolute paths, and external resources.",
+        "Workspace delivery:\nbranch: {branch}\n{checkout}\n{integration}{notes}\nsource snapshot: {snapshot_commit}\nstatus:\n{}\ndiff summary:\n{}\nchanged paths:\n{}\nbranch commits:\n{}\ndiff artifact: {patch}\nNo changes were merged into the parent workspace. The branch and patch are available for review and integration. Known private files are missing from the worktree, but Git history still contains them. This is Git worktree isolation, not an OS sandbox; bash/process can still access the parent checkout, absolute paths, and external resources.",
         truncate_lines(&status, 80),
         truncate_lines(&diff_stat, 80),
         truncate_lines(&diff_names, 120),
@@ -2555,7 +2559,10 @@ fn index_worktree(
             run(&["read-tree", tip])?;
         }
     }
-    stage_all(run, &["."])
+    let parents_git = || worktree_git(git_dir, worktree_root, index);
+    withhold_private_files(parents_git, snapshot_commit)?;
+    // With `.` as the path, Git fails if it has no files but withheld ones.
+    stage_all(run, &[])
 }
 
 /// Whether the files staged in `index` differ from `commit`.
@@ -3539,6 +3546,7 @@ mod tests {
         fs::write(root.join("new.txt"), "new\n").unwrap();
         fs::write(root.join("sub").join("dir").join("new.txt"), "sub new\n").unwrap();
         fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(root.join("server.key"), "key changed\n").unwrap();
         (directory, root, head)
     }
 
@@ -3578,12 +3586,11 @@ mod tests {
         assert_eq!(blob(&root, &commit, "sub/dir/inner.txt"), "inner changed\n");
         assert_eq!(blob(&root, &commit, "new.txt"), "new\n");
         assert_eq!(blob(&root, &commit, "sub/dir/new.txt"), "sub new\n");
-        for private in [".env", "server.key"] {
-            assert!(
-                !snapshot_files(&root, &commit).contains(&private.to_owned()),
-                "{private} stays out of the snapshot"
-            );
-        }
+        assert!(
+            !snapshot_files(&root, &commit).contains(&".env".to_owned()),
+            "an untracked private file stays out of the snapshot"
+        );
+        assert_eq!(blob(&root, &commit, "server.key"), "key\n");
         assert_eq!(
             run_git(&root, &["status", "--porcelain", "--", "top.txt"]).trim(),
             "M top.txt",
@@ -4429,36 +4436,72 @@ mod tests {
         );
     }
 
-    /// The snapshot lacks private files that the project tracks, which Git
-    /// takes for a deletion.
+    /// A subagent does not get private files that the project tracks. Git must
+    /// not take that for a deletion, neither in the checkout nor in a merge.
     #[tokio::test]
-    async fn a_delivery_names_the_private_files_that_a_git_merge_deletes() {
+    async fn private_files_stay_out_of_the_checkout_and_survive_a_git_merge() {
         let Some(scratch) = ScratchDirectory::new() else {
             eprintln!("skipped: the build's target folder is in the temporary folder");
             return;
         };
         let repo = committed_repository(&scratch.0);
-        let private = [".env.example", "certs/test.pem"];
+        let managed = scratch.0.join("managed");
+        run_git(&repo, &["config", "core.autocrlf", "false"]);
         fs::create_dir_all(repo.join("certs")).unwrap();
-        for path in private {
+        for path in [".env.example", "certs/test.pem", "server.key"] {
             fs::write(repo.join(path), "private\n").unwrap();
         }
         run_git(&repo, &["add", "--all"]);
         run_git(&repo, &["commit", "--quiet", "--message", "private"]);
-        let isolated = prepare_for(&repo, &scratch.0.join("managed")).await;
+        fs::write(repo.join(".env.example"), "not committed\n").unwrap();
+        let isolated = prepare_for(&repo, &managed).await;
+        let worktree = isolated.worktree_root().to_path_buf();
         let branch = branch_of(&isolated);
-        fs::write(isolated.worktree_root().join("top.txt"), "changed\n").unwrap();
-
-        let delivery = isolated
+        let container = isolated.container_path().to_path_buf();
+        assert!(!worktree.join(".env.example").exists());
+        assert!(!worktree.join("certs").exists());
+        assert!(!worktree.join("server.key").exists());
+        assert_eq!(run_git(&worktree, &["status", "--porcelain"]), "");
+        fs::write(worktree.join("top.txt"), "changed\n").unwrap();
+        run_git(&worktree, &["add", "--all"]);
+        run_git(&worktree, &["commit", "--quiet", "--message", "child"]);
+        // What the subagent writes there itself is part of its work.
+        fs::write(worktree.join("server.key"), "from the subagent\n").unwrap();
+        isolated
             .finish_delivery(CheckoutRetention::Remove)
             .await
-            .unwrap()
-            .summary;
+            .unwrap();
+
+        let (executor, _) = recording_executor(false);
+        let workspace = ToolWorkspace::local(&repo).unwrap();
+        let resumed = IsolatedSubagentWorkspace::reopen_or_prepare(
+            Some(&container),
+            &repo,
+            &workspace,
+            &executor,
+            &managed,
+        )
+        .await
+        .unwrap();
+        assert!(!worktree.join(".env.example").exists());
+        assert!(!worktree.join("certs").exists());
+        assert_eq!(
+            fs::read_to_string(worktree.join("server.key")).unwrap(),
+            "from the subagent\n"
+        );
+        resumed
+            .finish_delivery(CheckoutRetention::Remove)
+            .await
+            .unwrap();
 
         run_git(&repo, &["merge", "--quiet", "--ff-only", &branch]);
-        for path in private {
-            assert!(!repo.join(path).exists(), "Git keeps {path}");
-            assert!(delivery.contains(path), "{path}: {delivery}");
+        for (path, content) in [
+            ("top.txt", "changed\n"),
+            (".env.example", "not committed\n"),
+            ("certs/test.pem", "private\n"),
+            ("server.key", "from the subagent\n"),
+        ] {
+            assert_eq!(fs::read_to_string(repo.join(path)).unwrap(), content);
         }
     }
 
