@@ -3,19 +3,19 @@
 //! Core. No other test covers the host-level list socket: session sockets only
 //! report changes to the conversation they are attached to.
 
-use std::{net::Ipv4Addr, time::Duration};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
-use axum::{Router, http::header, response::IntoResponse, routing::post};
+use axum::{Router, extract::State, http::header, response::IntoResponse, routing::post};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, net::TcpStream, time::timeout};
+use tokio::{net::TcpListener, net::TcpStream, sync::Semaphore, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
     tungstenite::{self, Message, client::IntoClientRequest},
 };
 use vanora_core::protocol::{
-    RpcCommand, RpcInputRecord, RpcOutputRecord, SESSION_LIST_SUBPROTOCOL, SessionListEvent,
-    SessionListItem,
+    RpcCommand, RpcInputRecord, RpcOutputRecord, SESSION_LIST_SUBPROTOCOL, SessionActivity,
+    SessionListEvent, SessionListItem,
 };
 use vanora_core::remote::{RemoteGrantPermission, RemotePeer, RemoteSessionReader};
 use vanora_core::runtime::{SessionStore, ThinkingSelection};
@@ -34,7 +34,10 @@ async fn devices_follow_conversations_that_another_client_starts_and_changes() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let model = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let model_url = format!("http://{}/v1", model.local_addr().unwrap());
-    let model_routes = Router::new().route("/v1/chat/completions", post(completion));
+    let answers = Arc::new(Semaphore::new(0));
+    let model_routes = Router::new()
+        .route("/v1/chat/completions", post(completion))
+        .with_state(Arc::clone(&answers));
     tokio::spawn(async move { axum::serve(model, model_routes).await });
     let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
     config.provider = "deepseek".parse().unwrap();
@@ -57,6 +60,8 @@ async fn devices_follow_conversations_that_another_client_starts_and_changes() {
     assert!(listed.is_empty());
     let mut events = connect(&url, OWNER).await.expect("subscribe as the owner");
     assert_eq!(next_revision(&mut events).await, seen);
+    let mut activity = connect(&url, OWNER).await.expect("subscribe as the owner");
+    assert!(next_active(&mut activity).await.is_empty());
 
     // The terminal opens a conversation. Its file, and so its place in the
     // list, appears with the first message.
@@ -85,10 +90,27 @@ async fn devices_follow_conversations_that_another_client_starts_and_changes() {
         .await
         .unwrap();
     assert_success(&mut reader, "prompt").await;
-    receive(&mut reader, "the end of the run", |record| {
-        matches!(record, RpcOutputRecord::SessionEvent(envelope) if envelope.event["type"] == "agent_end")
-    })
-    .await;
+    let active = |pending_message_count| {
+        vec![SessionActivity {
+            session_id: session.clone(),
+            running: true,
+            pending_message_count,
+        }]
+    };
+    while next_active(&mut activity).await != active(0) {}
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::FollowUp {
+            id: Some("follow-up".to_owned()),
+            message: "Go on after that.".to_owned(),
+            images: Vec::new(),
+            intent: None,
+        }))
+        .await
+        .unwrap();
+    assert_success(&mut reader, "follow-up").await;
+    while next_active(&mut activity).await != active(1) {}
+    answers.add_permits(Semaphore::MAX_PERMITS);
+    while !next_active(&mut activity).await.is_empty() {}
     let listed = changed(&mut events, &http, &url, &mut seen).await;
     assert_eq!(
         names(&listed),
@@ -197,13 +219,27 @@ async fn connect(url: &str, token: &str) -> Result<Events, tungstenite::Error> {
 }
 
 async fn next_revision(events: &mut Events) -> String {
+    loop {
+        if let SessionListEvent::SessionsChanged { revision } = next_event(events).await {
+            return revision;
+        }
+    }
+}
+
+async fn next_active(events: &mut Events) -> Vec<SessionActivity> {
+    loop {
+        if let SessionListEvent::SessionsActive { sessions } = next_event(events).await {
+            return sessions;
+        }
+    }
+}
+
+async fn next_event(events: &mut Events) -> SessionListEvent {
     timeout(WAIT, async {
         loop {
             match events.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    let SessionListEvent::SessionsChanged { revision } =
-                        serde_json::from_str(&text).expect("session list frame");
-                    return revision;
+                    return serde_json::from_str(&text).expect("session list frame");
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 other => panic!("session list socket ended: {other:?}"),
@@ -237,7 +273,9 @@ async fn receive(
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-async fn completion() -> impl IntoResponse {
+/// The model answers once `answers` has a permit.
+async fn completion(State(answers): State<Arc<Semaphore>>) -> impl IntoResponse {
+    let _permit = answers.acquire().await.unwrap();
     let chunk = |delta: Value, finish_reason: Option<&str>| {
         let value = json!({
             "id": "session-list-test",

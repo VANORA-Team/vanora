@@ -1,12 +1,15 @@
 //! A host-level WebSocket that tells a connected device when its session list
-//! changes.
+//! changes, and which sessions are not idle.
 //!
 //! A device lists sessions over HTTP, and a list response reports the list
-//! revision it was read at. This socket names no session: each frame carries
-//! only the current revision, and the device lists again when it differs from
-//! the one its last listing reported. The first frame reports the revision the
-//! socket opened at, so a change made while the device was listing, or while
-//! it had no socket, is not lost.
+//! revision it was read at. A revision frame names no session: the device
+//! lists again when the revision differs from the one its last listing
+//! reported. The first frame reports the revision the socket opened at, so a
+//! change made while the device was listing, or while it had no socket, is not
+//! lost.
+//!
+//! A listing reads every session file, so runs do not change the revision.
+//! They have a frame of their own, which names all sessions that are not idle.
 
 use std::time::Duration;
 
@@ -19,7 +22,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use tokio::{
     sync::watch,
     time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout},
@@ -63,6 +66,7 @@ pub(crate) async fn websocket(
         return Err(StatusCode::BAD_REQUEST);
     }
     let revisions = state.sessions.store.watch_list();
+    let activity = state.sessions.supervisor.watch_activity();
     Ok(websocket
         .protocols([SESSION_LIST_SUBPROTOCOL])
         .max_message_size(MAX_MESSAGE_BYTES)
@@ -71,7 +75,7 @@ pub(crate) async fn websocket(
             tokio::select! {
                 biased;
                 () = revoked(access) => {}
-                () = connection(socket, state, principal, revisions) => {}
+                () = connection(socket, state, principal, revisions, activity) => {}
             }
         }))
 }
@@ -81,6 +85,7 @@ async fn connection(
     state: ServerState,
     principal: AuthenticatedPrincipal,
     mut revisions: watch::Receiver<u64>,
+    mut activity: watch::Receiver<()>,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let mut access_check = interval_at(Instant::now() + ACCESS_RECHECK, ACCESS_RECHECK);
@@ -88,10 +93,12 @@ async fn connection(
     let mut last_frame = Instant::now();
     let mut ping_sent = false;
     let mut send_revision = true;
+    let mut send_activity = true;
+    let mut active = None;
     loop {
+        // Several changes that land before a frame goes out share it.
         if send_revision {
             send_revision = false;
-            // Several changes that land before the frame goes out share it.
             let revision = *revisions.borrow_and_update();
             if !host_access_active(&state.grants, &principal) {
                 break;
@@ -99,14 +106,32 @@ async fn connection(
             let event = SessionListEvent::SessionsChanged {
                 revision: revision.to_string(),
             };
-            let Ok(text) = serde_json::to_string(&event) else {
-                break;
-            };
-            if !matches!(
-                timeout(WRITE_TIMEOUT, sender.send(Message::Text(text.into()))).await,
-                Ok(Ok(()))
-            ) {
+            if !send(&mut sender, &event).await {
                 return;
+            }
+        }
+        if send_activity {
+            send_activity = false;
+            activity.borrow_and_update();
+            let mut sessions = state.sessions.supervisor.active_sessions();
+            if !sessions.is_empty() {
+                // The device does not list these either.
+                let Ok(hidden) = state.host_tasks.hidden_session_ids(&principal).await else {
+                    break;
+                };
+                sessions.retain(|session| !hidden.contains(&session.session_id));
+            }
+            if active.as_ref() != Some(&sessions) {
+                if !host_access_active(&state.grants, &principal) {
+                    break;
+                }
+                let event = SessionListEvent::SessionsActive {
+                    sessions: sessions.clone(),
+                };
+                if !send(&mut sender, &event).await {
+                    return;
+                }
+                active = Some(sessions);
             }
         }
         tokio::select! {
@@ -115,6 +140,12 @@ async fn connection(
                     break;
                 }
                 send_revision = true;
+            }
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                send_activity = true;
             }
             message = receiver.next() => {
                 let Some(Ok(message)) = message else {
@@ -153,4 +184,15 @@ async fn connection(
         }
     }
     let _ = timeout(WRITE_TIMEOUT, sender.send(Message::Close(None))).await;
+}
+
+/// Whether the device got `event` in time.
+async fn send(sender: &mut (impl Sink<Message> + Unpin), event: &SessionListEvent) -> bool {
+    let Ok(text) = serde_json::to_string(event) else {
+        return false;
+    };
+    matches!(
+        timeout(WRITE_TIMEOUT, sender.send(Message::Text(text.into()))).await,
+        Ok(Ok(()))
+    )
 }

@@ -13,7 +13,7 @@ use crate::protocol::{
 use crate::runtime::{AgentEvent, AgentQueueStatus, ModelSpeed};
 use anyhow::{Context, Result};
 use serde_json::json;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::service::{
@@ -39,6 +39,8 @@ pub(crate) struct SessionEventHub {
     /// A client asked the Core to name this conversation from its first
     /// message, as a terminal named the sessions it ran itself.
     pub(crate) automatic_title: Arc<std::sync::atomic::AtomicBool>,
+    /// Changes whenever [`Self::activity`] does.
+    activity_changes: watch::Sender<()>,
 }
 
 /// What side questions (`/btw`) are asked with, and the answers and automatic
@@ -262,7 +264,25 @@ impl SessionEventHub {
             participants: Arc::new(Mutex::new(Vec::new())),
             side_questions: Arc::default(),
             automatic_title: Arc::default(),
+            activity_changes: watch::Sender::default(),
         })
+    }
+
+    /// Report changes of [`Self::activity`] through `changes`, which the hubs
+    /// of several sessions can share.
+    pub(crate) fn with_activity_changes(mut self, changes: watch::Sender<()>) -> Self {
+        self.activity_changes = changes;
+        self
+    }
+
+    /// Whether the session runs, and how many messages wait.
+    pub(crate) fn activity(&self) -> (bool, usize) {
+        let journal = mutex_lock(&self.journal);
+        let (steering, follow_up) = journal.pending_counts;
+        (
+            journal.active_run.is_some(),
+            steering.saturating_add(follow_up),
+        )
     }
 
     pub(crate) fn participants(&self) -> Vec<crate::protocol::SessionParticipant> {
@@ -308,6 +328,10 @@ impl SessionEventHub {
         // shared with every subscriber, so each event is serialized once.
         let event = Arc::new(SharedEvent::new(event).context("serialize server event")?);
         let record_size = event.json().len();
+        let changes_activity = matches!(
+            update,
+            ActivityUpdate::PromptSettled(_) | ActivityUpdate::QueueChanged(..)
+        );
         {
             let mut journal = mutex_lock(&self.journal);
             journal.cursor = journal
@@ -406,6 +430,9 @@ impl SessionEventHub {
                 record: published_record,
             });
         }
+        if changes_activity {
+            self.activity_changes.send_replace(());
+        }
         Ok(())
     }
 
@@ -430,6 +457,7 @@ impl SessionEventHub {
         }
         mutex_lock(&self.journal).active_run =
             Some(ActiveRun::new(run_id, prompt_id, submission_ref));
+        self.activity_changes.send_replace(());
         Ok(())
     }
 

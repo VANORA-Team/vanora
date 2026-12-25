@@ -577,7 +577,7 @@ source. Rust helpers: `create_session_with_request_id` and
 `GET /v2/sessions/events` tells an owner or paired client when to list its
 sessions again, so a conversation started on another device, such as in a
 terminal on the computer, appears without a manual refresh. Request
-WebSocket subprotocol `vanora.sessions.v1`. Frames name no session:
+WebSocket subprotocol `vanora.sessions.v1`. Ignore frames of unknown types.
 
 ```json
 {"type":"sessions_changed","revision":"7311046127408316417"}
@@ -595,6 +595,16 @@ sockets' [liveness](#reconnect-liveness-and-snapshots) limits and closes when
 the paired device is revoked or remote access stops. Only changes made through
 this Core are reported, so a terminal started with `--no-daemon` or a
 headless run, which writes through a private Core, sends none.
+
+Another frame names every session that runs or has messages waiting, so that a
+client can mark it in the list:
+
+```json
+{"type":"sessions_active","sessions":[{"sessionId":"…","running":true,"pendingMessageCount":1}]}
+```
+
+It is sent when the socket opens and after each change. Sessions missing from
+the latest one are idle.
 
 ### Grants
 

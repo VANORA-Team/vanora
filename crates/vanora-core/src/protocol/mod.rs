@@ -1162,16 +1162,29 @@ pub struct ProjectPluginTrustUpdate {
 /// WebSocket subprotocol of `GET /v2/sessions/events`.
 pub const SESSION_LIST_SUBPROTOCOL: &str = "vanora.sessions.v1";
 
-/// A frame of `GET /v2/sessions/events`. It names no session: a device lists
-/// its sessions again over HTTP when the revision differs from the
-/// `listRevision` its last listing reported.
+/// A frame of `GET /v2/sessions/events`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionListEvent {
     /// Sent when the socket opens and after a session is created, imported,
-    /// renamed, archived, restored or deleted. The revision is opaque: compare
-    /// it for equality only.
+    /// renamed, archived, restored or deleted. A device lists its sessions
+    /// again over HTTP when the revision differs from the `listRevision` its
+    /// last listing reported. The revision is opaque: compare it for equality
+    /// only.
     SessionsChanged { revision: String },
+    /// Every session that is not idle. Sent when the socket opens and after
+    /// each change, and replaces what the frame before said.
+    SessionsActive { sessions: Vec<SessionActivity> },
+}
+
+/// What an open session is doing, for a list of sessions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActivity {
+    pub session_id: String,
+    pub running: bool,
+    /// Messages that wait until the agent takes them in.
+    pub pending_message_count: usize,
 }
 
 /// Persisted session metadata for a server's session-list response.

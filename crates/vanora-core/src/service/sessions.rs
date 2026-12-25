@@ -2,7 +2,7 @@
 
 use crate::protocol::{
     InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
-    SessionListItem, SessionSnapshotResponse,
+    SessionActivity, SessionListItem, SessionSnapshotResponse,
     host_task::{HostTaskExecution, HostTaskRecord},
 };
 use crate::runtime::{
@@ -462,9 +462,42 @@ pub struct SessionSupervisor {
     task_reports: Arc<TaskReporter>,
     local_plugins: crate::service::local_plugin::LocalPluginRegistry,
     local_plugin_timers: crate::service::local_plugin::LocalPluginTimers,
+    /// Changes whenever [`Self::active_sessions`] does.
+    activity_changes: watch::Sender<()>,
+}
+
+/// Reports a worker that ended, whatever it was doing.
+struct WorkerEnd(watch::Sender<()>);
+
+impl Drop for WorkerEnd {
+    fn drop(&mut self) {
+        self.0.send_replace(());
+    }
 }
 
 impl SessionSupervisor {
+    pub(crate) fn watch_activity(&self) -> watch::Receiver<()> {
+        self.activity_changes.subscribe()
+    }
+
+    /// The open sessions that are not idle, in the order of their IDs.
+    pub(crate) fn active_sessions(&self) -> Vec<SessionActivity> {
+        let mut active = read_lock(&self.sessions)
+            .iter()
+            .filter(|(_, worker)| !worker.commands.is_closed())
+            .filter_map(|(session_id, worker)| {
+                let (running, pending_message_count) = worker.events.activity();
+                (running || pending_message_count > 0).then(|| SessionActivity {
+                    session_id: session_id.to_string(),
+                    running,
+                    pending_message_count,
+                })
+            })
+            .collect::<Vec<_>>();
+        active.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        active
+    }
+
     /// Send this Core's task reports through `sink` from now on.
     pub(crate) fn report_tasks_to(&self, sink: Arc<dyn TaskReportSink>) {
         self.task_reports.install(sink);
@@ -683,7 +716,8 @@ impl SessionSupervisor {
             initial_model_speed,
             Some(initial_permission_preset),
             Some(initial_permission),
-        )?;
+        )?
+        .with_activity_changes(self.activity_changes.clone());
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let subagent_runs = agent.subscribe_subagent_runs();
         let computer_use = agent.computer_use_control();
@@ -716,7 +750,8 @@ impl SessionSupervisor {
             in_place_sessions,
         };
         let bash_control = agent.bash_control_handle();
-        let task = runtime.spawn(run_worker(
+        let end = WorkerEnd(self.activity_changes.clone());
+        let worker = run_worker(
             agent,
             command_rx,
             event_tx,
@@ -734,7 +769,11 @@ impl SessionSupervisor {
                 in_place_sessions,
                 requests: command_tx.downgrade(),
             },
-        ));
+        );
+        let task = runtime.spawn(async move {
+            let _end = end;
+            worker.await;
+        });
         sessions.insert(
             session_id,
             SessionWorker {
