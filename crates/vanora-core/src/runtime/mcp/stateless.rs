@@ -1,4 +1,5 @@
 //! Wire rules for MCP 2026-07-28. Stateful requests keep the negotiated session protocol.
+//! The MCP server in [`crate::runtime::mcp_server`] shares the names defined here.
 
 use std::collections::HashSet;
 
@@ -9,18 +10,27 @@ use serde_json::{Map, Value, json};
 
 use super::protocol::initialize_params;
 
-pub(super) const VERSION: &str = "2026-07-28";
+pub(in crate::runtime) const VERSION: &str = "2026-07-28";
 pub(super) const HEADER_MISMATCH: i64 = -32020;
+pub(in crate::runtime) const UNSUPPORTED_VERSION: i32 = -32022;
+
+// `_meta` keys by which each request describes its client, and each result its server.
+pub(in crate::runtime) const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+pub(in crate::runtime) const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+pub(in crate::runtime) const CLIENT_CAPABILITIES: &str =
+    "io.modelcontextprotocol/clientCapabilities";
+pub(in crate::runtime) const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+pub(in crate::runtime) const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 
 pub(super) fn add_metadata(params: &mut Value) {
     // Repeat the identity and capabilities sent in initialize. A stateless
     // request cannot assume the server retained anything from discovery.
     let mut client = initialize_params();
     let meta = &mut params["_meta"];
-    meta["io.modelcontextprotocol/protocolVersion"] = VERSION.into();
-    meta["io.modelcontextprotocol/clientInfo"] = client["clientInfo"].take();
-    meta["io.modelcontextprotocol/clientCapabilities"] = client["capabilities"].take();
-    meta["io.modelcontextprotocol/logLevel"] = "info".into();
+    meta[PROTOCOL_VERSION] = VERSION.into();
+    meta[CLIENT_INFO] = client["clientInfo"].take();
+    meta[CLIENT_CAPABILITIES] = client["capabilities"].take();
+    meta[LOG_LEVEL] = "info".into();
 }
 
 pub(super) fn validate_discovery(value: &Value) -> Result<()> {

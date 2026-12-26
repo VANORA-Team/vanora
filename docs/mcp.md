@@ -304,8 +304,9 @@ HTTP `408`, `429`, or `5xx`. These statuses do not trigger retries of tool calls
 
 ## Expose Vanora as an MCP server
 
-Run `vanora --mode mcp` to expose Vanora over stdio MCP (`2025-11-25`,
-negotiating down to `2024-11-05`) for external MCP hosts:
+Run `vanora --mode mcp` to expose Vanora over stdio MCP for external MCP hosts.
+It supports the stateless revision `2026-07-28`, and `2025-11-25`, `2025-06-18`,
+`2025-03-26` and `2024-11-05` for clients that open with `initialize`:
 
 ```json
 {
@@ -321,8 +322,8 @@ negotiating down to `2024-11-05`) for external MCP hosts:
 Flags such as `--provider`, `--model`, `--thinking`, `--sandbox-mode`,
 `--approval-policy`, `--permissions`, `--no-session`, and
 `--trust-project` apply to spawned sessions. Provider credentials resolve when
-a session opens rather than during `initialize`, so hosts can finish handshake
-and `tools/list` before sign-in.
+a session opens rather than during `initialize` or `server/discover`, so hosts
+can connect and call `tools/list` before sign-in.
 
 ### Exposed tools
 
@@ -350,9 +351,10 @@ and append `[vanora sessionId: <id>]` to the text output.
   calls needing interactive approval fail immediately.
 - **Progress and cancellation:** `_meta.progressToken` enables
   `notifications/progress` updates and heartbeats. Tool summaries stream via
-  `notifications/message` (filtered by `logging/setLevel`). `ping` stays
-  responsive during active runs, and `notifications/cancelled` aborts the
-  matching turn.
+  `notifications/message` (filtered by `logging/setLevel`). A `2026-07-28`
+  request gets them only if its `_meta` sets `io.modelcontextprotocol/logLevel`.
+  `ping`, which that revision dropped, stays responsive during active runs, and
+  `notifications/cancelled` aborts the matching turn.
 - **Session pool and persistence:** up to 4 distinct sessions can run
   concurrently in memory (concurrent calls to the same `sessionId` are
   rejected). Unless `--no-session` is set, sessions persist to `SessionStore`

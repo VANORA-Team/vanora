@@ -377,6 +377,162 @@ async fn starts_session_continues_in_memory_and_rehydrates_across_process_restar
     provider.await.unwrap();
 }
 
+/// `params` of a request that describes its client itself, as 2026-07-28 requires.
+fn described(mut params: Value) -> Value {
+    let meta = &mut params["_meta"];
+    meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28".into();
+    meta["io.modelcontextprotocol/clientInfo"] =
+        json!({"name": "mcp-test-client", "version": "1.0.0"});
+    meta["io.modelcontextprotocol/clientCapabilities"] = json!({});
+    params
+}
+
+/// Clients of the stateless revision have no handshake to fall back on, so the
+/// tests above, which all initialize first, say nothing about them.
+#[tokio::test]
+async fn serves_stateless_clients_that_never_initialize() {
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join("notes.txt"), "Remember the milk").unwrap();
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let models = test_models(home.path(), &listener);
+
+    // Each turn reads a file first, which the server reports as log messages.
+    let provider = tokio::spawn(async move {
+        let mut last_request = String::new();
+        for answer in ["Started.", "Continued."] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request_body(&mut socket).await;
+            reply(
+                &mut socket,
+                vec![json!({"role": "assistant", "tool_calls": [{
+                    "index": 0,
+                    "id": "read",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": json!({"path": "notes.txt"}).to_string()
+                    }
+                }]})],
+                "tool_calls",
+            )
+            .await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            last_request = request_body(&mut socket).await.to_string();
+            reply(
+                &mut socket,
+                vec![json!({"role": "assistant", "content": answer})],
+                "stop",
+            )
+            .await;
+        }
+        last_request
+    });
+
+    let mut client = McpTestClient::start(home.path(), &models, project.path(), &[]);
+
+    // A client of a later revision learns which one to use instead.
+    let mut later = described(json!({}));
+    later["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2099-01-01".into();
+    client.request("later", "server/discover", later).await;
+    let (rejected, _) = client.response(&json!("later")).await;
+    assert_eq!(rejected["error"]["code"], -32022, "{rejected}");
+    assert_eq!(
+        rejected["error"]["data"],
+        json!({"supported": ["2026-07-28"], "requested": "2099-01-01"})
+    );
+
+    client
+        .request("discover", "server/discover", described(json!({})))
+        .await;
+    let (discovered, _) = client.response(&json!("discover")).await;
+    assert_eq!(
+        discovered["result"]["supportedVersions"],
+        json!(["2026-07-28"]),
+        "{discovered}"
+    );
+    assert!(discovered["result"]["capabilities"]["tools"].is_object());
+    assert!(discovered["result"]["capabilities"]["logging"].is_object());
+
+    client
+        .request("list", "tools/list", described(json!({})))
+        .await;
+    let (listed, _) = client.response(&json!("list")).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["name"], "vanora");
+    assert_eq!(tools[1]["name"], "vanora_reply");
+    for cacheable in [&discovered["result"], &listed["result"]] {
+        assert!(cacheable["ttlMs"].is_u64(), "{cacheable}");
+        assert_eq!(cacheable["cacheScope"], "private");
+    }
+
+    client
+        .request(
+            "start",
+            "tools/call",
+            described(json!({
+                "name": "vanora",
+                "arguments": {"prompt": "Read the notes"},
+                "_meta": {"progressToken": "p-1"}
+            })),
+        )
+        .await;
+    let (started, notifications) = client.response(&json!("start")).await;
+    assert_eq!(started["result"]["isError"], false, "{started}");
+    assert_eq!(
+        started["result"]["structuredContent"]["content"],
+        "Started."
+    );
+    // The request named no log level, so it gets progress and nothing else.
+    assert!(!notifications.is_empty());
+    assert!(
+        notifications
+            .iter()
+            .all(|frame| frame["method"] == "notifications/progress"
+                && frame["params"]["progressToken"] == "p-1"),
+        "{notifications:?}"
+    );
+
+    client
+        .request(
+            "continue",
+            "tools/call",
+            described(json!({
+                "name": "vanora_reply",
+                "arguments": {
+                    "sessionId": started["result"]["structuredContent"]["sessionId"],
+                    "prompt": "Read them again"
+                },
+                "_meta": {"io.modelcontextprotocol/logLevel": "info"}
+            })),
+        )
+        .await;
+    let (continued, notifications) = client.response(&json!("continue")).await;
+    assert_eq!(continued["result"]["isError"], false, "{continued}");
+    assert_eq!(
+        continued["result"]["structuredContent"]["content"],
+        "Continued."
+    );
+    assert!(
+        notifications
+            .iter()
+            .any(|frame| frame["method"] == "notifications/message"
+                && frame["params"]["data"]["event"] == "tool_start"),
+        "{notifications:?}"
+    );
+
+    for response in [&discovered, &listed, &started, &continued] {
+        assert_eq!(response["result"]["resultType"], "complete", "{response}");
+        assert_eq!(
+            response["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "vanora"
+        );
+    }
+    client.close_process().await;
+    let last_request = provider.await.unwrap();
+    assert!(last_request.contains("Started."), "{last_request}");
+}
+
 #[tokio::test]
 async fn enforces_sandbox_and_cwd_ceilings_and_cancels_in_flight_turn() {
     let project = TempDir::new().unwrap();

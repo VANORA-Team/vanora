@@ -5,6 +5,10 @@
 //! `sessionId`). Transport framing, protocol negotiation, request cancellation,
 //! progress heartbeats, and log-level filtering live here so frontends only
 //! supply session lifecycle and runtime configuration through [`McpAgentBackend`].
+//!
+//! Two kinds of clients are served, on the same connection if need be. Those of
+//! 2025-11-25 and earlier open with `initialize`. Those of 2026-07-28 send no
+//! handshake: each request describes itself in `_meta` and is judged by that alone.
 
 use std::{
     collections::HashMap,
@@ -29,11 +33,19 @@ use tokio::{
 };
 
 use crate::runtime::{
-    AgentSession, CancellationToken, SessionId, SessionSnapshot, permissions::SandboxMode,
+    AgentSession, CancellationToken, SessionId, SessionSnapshot,
+    mcp::stateless::{
+        CLIENT_CAPABILITIES, CLIENT_INFO, LOG_LEVEL, PROTOCOL_VERSION, SERVER_INFO,
+        UNSUPPORTED_VERSION, VERSION as STATELESS_PROTOCOL_VERSION,
+    },
+    permissions::SandboxMode,
     persistence::append_session_entry,
 };
 
+/// The newest revision `initialize` can agree on.
 pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+/// The revisions `initialize` can agree on. The stateless 2026-07-28 revision
+/// has no handshake, so it is not among them.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -54,6 +66,9 @@ const RESERVED_RESPONSE_CAPACITY: usize = MAX_ACTIVE_CALLS + 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stateless client may keep the discovery result and the tool list.
+/// Both stay the same for as long as the server runs.
+const RESULT_TTL_MS: u64 = 60 * 60 * 1000;
 
 const SERVER_INSTRUCTIONS: &str = "Use `vanora` to run a coding task in a new Vanora agent session \
 and `vanora_reply` with the returned `sessionId` to continue that session.";
@@ -148,7 +163,7 @@ pub struct McpSessionOutcome {
 /// Tool-level result returned to the MCP caller (`Err` maps to `isError: true`).
 pub type McpToolOutcome = std::result::Result<McpSessionOutcome, String>;
 
-/// RFC 5424 severity levels used by MCP `logging/setLevel` and `notifications/message`.
+/// RFC 5424 severity levels by which clients choose their `notifications/message`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
@@ -181,8 +196,9 @@ impl McpLogLevel {
 
 const LOG_LEVEL_UNSET: u8 = u8::MAX;
 
-/// Shared threshold updated by `logging/setLevel`.
+/// Least severe level of the log messages a call may send.
 ///
+/// Calls after a handshake share one threshold, updated by `logging/setLevel`.
 /// Before the client explicitly configures a level, `Info` and above are emitted
 /// so tool lifecycle summaries reach hosts that subscribe to server notifications
 /// without calling `logging/setLevel`.
@@ -192,6 +208,14 @@ struct LogThreshold(AtomicU8);
 impl LogThreshold {
     fn new() -> Self {
         Self(AtomicU8::new(McpLogLevel::Info as u8))
+    }
+
+    /// The threshold of one stateless request, which gets no log messages
+    /// unless it names a level.
+    fn for_request(level: Option<McpLogLevel>) -> Self {
+        Self(AtomicU8::new(
+            level.map_or(LOG_LEVEL_UNSET, |level| level as u8),
+        ))
     }
 
     fn set(&self, level: McpLogLevel) {
@@ -259,6 +283,11 @@ impl McpCallContext {
     }
 
     fn try_send_notification(&self, frame: Value) {
+        // The client has given up on a cancelled call and expects nothing more
+        // for it, while the turn may still report how it winds down.
+        if self.cancellation.is_cancelled() {
+            return;
+        }
         // Reserve channel headroom for JSON-RPC responses while preserving FIFO
         // wire ordering between in-turn notifications and the final response.
         if self.outbound.capacity() > RESERVED_RESPONSE_CAPACITY {
@@ -401,10 +430,13 @@ impl ActiveCalls {
         };
         let mut active = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if active.contains_key(&key) {
-            return Err(RpcError(-32600, "Duplicate active MCP request ID."));
+            return Err(RpcError::new(-32600, "Duplicate active MCP request ID."));
         }
         if active.len() >= MAX_ACTIVE_CALLS {
-            return Err(RpcError(-32001, "MCP server has too many active requests."));
+            return Err(RpcError::new(
+                -32001,
+                "MCP server has too many active requests.",
+            ));
         }
         let token = CancellationToken::new();
         active.insert(key.clone(), token.clone());
@@ -463,25 +495,37 @@ enum IncomingMessage {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
-struct RpcError(i32, &'static str);
+#[derive(Clone, Debug)]
+struct RpcError {
+    code: i32,
+    message: &'static str,
+    data: Option<Value>,
+}
 
-const PARSE_ERROR: RpcError = RpcError(-32700, "Invalid JSON.");
-const INVALID_REQUEST: RpcError = RpcError(-32600, "Invalid MCP request.");
-const METHOD_NOT_FOUND: RpcError = RpcError(-32601, "Unknown MCP method.");
-const INVALID_PARAMS: RpcError = RpcError(-32602, "Invalid MCP request parameters.");
-const NOT_INITIALIZED: RpcError = RpcError(-32002, "The MCP connection is not initialized.");
+const PARSE_ERROR: RpcError = RpcError::new(-32700, "Invalid JSON.");
+const INVALID_REQUEST: RpcError = RpcError::new(-32600, "Invalid MCP request.");
+const METHOD_NOT_FOUND: RpcError = RpcError::new(-32601, "Unknown MCP method.");
+const INVALID_PARAMS: RpcError = RpcError::new(-32602, "Invalid MCP request parameters.");
+const NOT_INITIALIZED: RpcError = RpcError::new(-32002, "The MCP connection is not initialized.");
 
 impl RpcError {
+    const fn new(code: i32, message: &'static str) -> Self {
+        Self {
+            code,
+            message,
+            data: None,
+        }
+    }
+
     fn response(self, id: Value) -> Value {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": self.0,
-                "message": self.1,
-            },
-        })
+        let mut error = json!({
+            "code": self.code,
+            "message": self.message,
+        });
+        if let Some(data) = self.data {
+            error["data"] = data;
+        }
+        json!({"jsonrpc": "2.0", "id": id, "error": error})
     }
 }
 
@@ -587,9 +631,10 @@ async fn receive(
         }
         match decode(&record, calls) {
             // Answer `ping` immediately so health checks never stall behind active runs.
+            // The stateless revision has no such method.
             Some(IncomingMessage::Request {
                 id, method, params, ..
-            }) if method == "ping" => {
+            }) if method == "ping" && !StatelessRequest::matches(&method, &params) => {
                 let response = if params.is_object() {
                     json!({"jsonrpc": "2.0", "id": id, "result": {}})
                 } else {
@@ -616,9 +661,90 @@ enum Phase {
     Ready,
 }
 
+/// What a request of the stateless revision says about itself in `_meta`, where
+/// earlier revisions rely on the handshake.
+struct StatelessRequest {
+    log_level: Option<McpLogLevel>,
+}
+
+impl StatelessRequest {
+    /// Whether a request belongs to the stateless revision. Earlier ones have
+    /// neither `server/discover` nor the `_meta` fields that revision requires,
+    /// and `initialize` asks for one of them whatever its `_meta` holds.
+    fn matches(method: &str, params: &Value) -> bool {
+        let meta = &params["_meta"];
+        match method {
+            "initialize" => false,
+            "server/discover" => true,
+            _ => meta.get(PROTOCOL_VERSION).is_some() || meta.get(CLIENT_CAPABILITIES).is_some(),
+        }
+    }
+
+    fn parse(params: &Value) -> std::result::Result<Self, RpcError> {
+        let meta = &params["_meta"];
+        let Some(requested) = meta[PROTOCOL_VERSION].as_str() else {
+            return Err(INVALID_PARAMS);
+        };
+        // Another revision may describe requests differently, so the version
+        // decides before anything else is read.
+        if requested != STATELESS_PROTOCOL_VERSION {
+            return Err(RpcError {
+                data: Some(json!({
+                    "supported": [STATELESS_PROTOCOL_VERSION],
+                    "requested": requested,
+                })),
+                ..RpcError::new(UNSUPPORTED_VERSION, "Unsupported MCP protocol version.")
+            });
+        }
+        if !meta[CLIENT_CAPABILITIES].is_object()
+            || meta
+                .get(CLIENT_INFO)
+                .is_some_and(|client| !client["name"].is_string() || !client["version"].is_string())
+        {
+            return Err(INVALID_PARAMS);
+        }
+        let log_level = meta
+            .get(LOG_LEVEL)
+            .map(McpLogLevel::deserialize)
+            .transpose()
+            .map_err(|_| INVALID_PARAMS)?;
+        Ok(Self { log_level })
+    }
+}
+
+/// Add what every result of the stateless revision carries.
+fn stateless_result(mut result: Value) -> Value {
+    result["resultType"] = "complete".into();
+    result["_meta"][SERVER_INFO] = server_info();
+    result
+}
+
+/// A stateless result clients may cache, but not share: the tools' annotations
+/// follow the sandbox this server was started with.
+fn cacheable_result(result: Value) -> Value {
+    let mut result = stateless_result(result);
+    result["ttlMs"] = RESULT_TTL_MS.into();
+    result["cacheScope"] = "private".into();
+    result
+}
+
+fn server_info() -> Value {
+    json!({
+        "name": "vanora",
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+fn server_capabilities() -> Value {
+    json!({
+        "tools": { "listChanged": false },
+        "logging": {},
+    })
+}
+
 fn negotiate_initialize(phase: &mut Phase, params: &Value) -> std::result::Result<Value, RpcError> {
     if *phase != Phase::Uninitialized {
-        return Err(RpcError(
+        return Err(RpcError::new(
             -32600,
             "The MCP connection is already initialized.",
         ));
@@ -640,14 +766,8 @@ fn negotiate_initialize(phase: &mut Phase, params: &Value) -> std::result::Resul
     *phase = Phase::AwaitingInitialized;
     Ok(json!({
         "protocolVersion": negotiated,
-        "capabilities": {
-            "tools": { "listChanged": false },
-            "logging": {},
-        },
-        "serverInfo": {
-            "name": "vanora",
-            "version": env!("CARGO_PKG_VERSION"),
-        },
+        "capabilities": server_capabilities(),
+        "serverInfo": server_info(),
         "instructions": SERVER_INSTRUCTIONS,
     }))
 }
@@ -706,6 +826,19 @@ async fn dispatch_loop(
                     }
                     continue;
                 }
+                let stateless = StatelessRequest::matches(&method, &params)
+                    .then(|| StatelessRequest::parse(&params))
+                    .transpose();
+                let stateless = match stateless {
+                    Ok(stateless) => stateless,
+                    Err(error) => {
+                        drop(lease);
+                        if outbound.send(error.response(id)).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 match method.as_str() {
                     "initialize" => {
                         let response = match negotiate_initialize(&mut phase, &params) {
@@ -716,7 +849,20 @@ async fn dispatch_loop(
                             break;
                         }
                     }
-                    _ if phase != Phase::Ready => {
+                    "server/discover" => {
+                        // Every version listed here must work in the `_meta` of
+                        // the next request, so those of `initialize` are left out.
+                        let result = cacheable_result(json!({
+                            "supportedVersions": [STATELESS_PROTOCOL_VERSION],
+                            "capabilities": server_capabilities(),
+                            "instructions": SERVER_INSTRUCTIONS,
+                        }));
+                        let response = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        if outbound.send(response).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ if stateless.is_none() && phase != Phase::Ready => {
                         drop(lease);
                         if outbound.send(NOT_INITIALIZED.response(id)).await.is_err() {
                             break;
@@ -724,11 +870,11 @@ async fn dispatch_loop(
                     }
                     "tools/list" => {
                         let response = if params.get("cursor").is_none() {
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": { "tools": definitions },
-                            })
+                            let mut result = json!({ "tools": definitions });
+                            if stateless.is_some() {
+                                result = cacheable_result(result);
+                            }
+                            json!({"jsonrpc": "2.0", "id": id, "result": result})
                         } else {
                             INVALID_PARAMS.response(id)
                         };
@@ -736,7 +882,7 @@ async fn dispatch_loop(
                             break;
                         }
                     }
-                    "logging/setLevel" => {
+                    "logging/setLevel" if stateless.is_none() => {
                         let response = match serde_json::from_value::<McpLogLevel>(
                             params.get("level").cloned().unwrap_or(Value::Null),
                         ) {
@@ -760,12 +906,17 @@ async fn dispatch_loop(
                         let backend = Arc::clone(&backend);
                         let semaphore = Arc::clone(&concurrency);
                         let outbound = outbound.clone();
-                        let log_threshold = Arc::clone(&log_threshold);
+                        let log_threshold = match &stateless {
+                            Some(request) => Arc::new(LogThreshold::for_request(request.log_level)),
+                            None => Arc::clone(&log_threshold),
+                        };
+                        let stateless = stateless.is_some();
                         let disconnected = disconnected.clone();
                         tasks.spawn(async move {
                             run_tool_call(
                                 id,
                                 params,
+                                stateless,
                                 lease,
                                 backend,
                                 semaphore,
@@ -798,6 +949,7 @@ async fn dispatch_loop(
 async fn run_tool_call(
     id: Value,
     params: Value,
+    stateless: bool,
     lease: CallLease,
     backend: Arc<dyn McpAgentBackend>,
     semaphore: Arc<Semaphore>,
@@ -880,11 +1032,11 @@ async fn run_tool_call(
     let Some(outcome) = outcome else {
         return;
     };
-    let response = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": encode_tool_outcome(outcome),
-    });
+    let mut result = encode_tool_outcome(outcome);
+    if stateless {
+        result = stateless_result(result);
+    }
+    let response = json!({"jsonrpc": "2.0", "id": id, "result": result});
     // Release the active-ID reservation before sending so an eager client can
     // reuse the request ID immediately upon reading the frame.
     drop(lease);
@@ -914,7 +1066,7 @@ fn parse_tool_invocation(params: &Value) -> std::result::Result<ParsedInvocation
         TOOL_VANORA_REPLY => serde_json::from_value::<VanoraReplyRequest>(arguments)
             .map(ParsedInvocation::Reply)
             .map_err(|_| INVALID_PARAMS),
-        _ => Err(RpcError(-32602, "Unknown MCP tool.")),
+        _ => Err(RpcError::new(-32602, "Unknown MCP tool.")),
     }
 }
 
@@ -1118,6 +1270,7 @@ mod tests {
                 if let Some(gate) = gate {
                     tokio::select! {
                         () = context.cancellation().cancelled() => {
+                            context.report_progress(Some("stopping turn"));
                             return Err("cancelled".to_owned());
                         }
                         () = gate.notified() => {}
@@ -1449,5 +1602,130 @@ mod tests {
 
         drop(client_write);
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn judges_each_request_by_the_revision_it_describes() {
+        let (mut client_write, server_read) = duplex(64 * 1024);
+        let (server_write, client_read) = duplex(64 * 1024);
+        let mut reader = BufReader::new(client_read).lines();
+        let backend = Arc::new(FixtureBackend {
+            sandbox: SandboxMode::ReadOnly,
+            concurrency: 1,
+            started: Arc::new(Notify::new()),
+            gate: None,
+        });
+        let task = tokio::spawn(serve_stdio(
+            backend,
+            BufReader::new(server_read),
+            server_write,
+        ));
+
+        let version = "io.modelcontextprotocol/protocolVersion";
+        let capabilities = "io.modelcontextprotocol/clientCapabilities";
+        let log_level = "io.modelcontextprotocol/logLevel";
+        let described = json!({version: "2026-07-28", capabilities: {}});
+        for (method, meta, expected) in [
+            // Both fields are required, and a log level must be a known one.
+            ("server/discover", json!({}), -32602),
+            ("tools/list", json!({version: "2026-07-28"}), -32602),
+            ("tools/list", json!({capabilities: {}}), -32602),
+            (
+                "tools/list",
+                json!({version: "2026-07-28", capabilities: {}, log_level: "loud"}),
+                -32602,
+            ),
+            // The revision dropped these methods.
+            ("ping", described.clone(), -32601),
+            ("logging/setLevel", described, -32601),
+            // Stateless requests do not stand in for the handshake of others.
+            ("tools/list", json!({}), -32002),
+        ] {
+            send_json(
+                &mut client_write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": {"level": "info", "_meta": meta}
+                }),
+            )
+            .await;
+            let frame = read_json(&mut reader).await;
+            assert_eq!(frame["error"]["code"], expected, "{method} {meta}: {frame}");
+        }
+
+        drop(client_write);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sends_nothing_more_for_a_cancelled_stateless_call() {
+        let (mut client_write, server_read) = duplex(64 * 1024);
+        let (server_write, client_read) = duplex(64 * 1024);
+        let mut reader = BufReader::new(client_read).lines();
+        let started = Arc::new(Notify::new());
+        let backend = Arc::new(FixtureBackend {
+            sandbox: SandboxMode::ReadOnly,
+            concurrency: 1,
+            started: Arc::clone(&started),
+            gate: Some(Arc::new(Notify::new())),
+        });
+        let task = tokio::spawn(serve_stdio(
+            backend,
+            BufReader::new(server_read),
+            server_write,
+        ));
+
+        let waiter = started.notified();
+        send_json(
+            &mut client_write,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "slow",
+                "method": "tools/call",
+                "params": {
+                    "name": "vanora",
+                    "arguments": {"prompt": "long job"},
+                    "_meta": {
+                        "progressToken": "slow-progress",
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            }),
+        )
+        .await;
+        waiter.await;
+        send_json(
+            &mut client_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": "slow"}
+            }),
+        )
+        .await;
+
+        // The server finishes its calls before it closes the stream, so this
+        // sees everything the cancelled one sent.
+        drop(client_write);
+        let mut frames = Vec::new();
+        while let Some(line) = reader.next_line().await.unwrap() {
+            frames.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            frames,
+            [json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": "slow-progress",
+                    "progress": 1,
+                    "message": "starting turn"
+                }
+            })]
+        );
     }
 }

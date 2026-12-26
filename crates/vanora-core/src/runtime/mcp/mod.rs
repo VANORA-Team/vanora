@@ -6,7 +6,7 @@
 mod auth;
 mod config_file;
 mod protocol;
-mod stateless;
+pub(super) mod stateless;
 mod tools;
 mod transport;
 
