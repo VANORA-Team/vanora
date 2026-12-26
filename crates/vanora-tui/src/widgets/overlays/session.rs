@@ -9,12 +9,11 @@ use super::rows::{RowRun, band_runs, clip_runs, query_row_runs, row_run, runs_ro
 use crate::widgets::text;
 use crate::{
     App, SessionPicker, SessionPickerItem, SessionPickerMode, SessionScope, display_width, keymap,
-    sanitize_single_line, session_picker_item_label, session_picker_item_stats,
-    session_picker_tree_prefixes, theme, unix_now_ms,
+    sanitize_single_line, session_picker_item_label, session_picker_item_prefix,
+    session_picker_item_stats, session_picker_tree_prefixes, theme, unix_now_ms,
 };
 #[cfg(test)]
 use ratatui::text::Line;
-use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The title pi writes over the session list; the scope is named here instead of in the rows.
@@ -165,30 +164,10 @@ fn session_picker_name_color(
     }
 }
 
-/// One session path with the home directory shortened to `~`, like pi's `shortenHomePath`.
-fn shorten_session_path(path: &Path, home: Option<&Path>) -> String {
-    let path = path.to_string_lossy();
-    sanitize_single_line(&crate::shorten_display_path(&path, None, home))
-}
-
 /// The prefix pi prints in front of the entry count: the session file while Ctrl+P shows paths,
 /// and the working directory while the scope lists every folder.
-fn session_picker_item_prefix(item: &SessionPickerItem, picker: &SessionPicker) -> String {
-    let home = crate::home_dir();
-    let mut prefix = String::new();
-    if picker.show_path
-        && let Some(path) = item.path.as_deref()
-    {
-        prefix.push_str(&shorten_session_path(path, home.as_deref()));
-        prefix.push(' ');
-    }
-    if picker.scope == SessionScope::All
-        && let Some(cwd) = item.cwd.as_deref()
-    {
-        prefix.push_str(&shorten_session_path(cwd, home.as_deref()));
-        prefix.push(' ');
-    }
-    prefix
+fn session_picker_prefix(item: &SessionPickerItem, picker: &SessionPicker) -> String {
+    session_picker_item_prefix(item, picker.show_path, picker.scope == SessionScope::All)
 }
 
 /// One session row: pi's `› ` cursor, the tree prefix while the sort threads the sessions, the
@@ -204,7 +183,7 @@ fn session_picker_row_runs(
     let width = usize::from(width.max(1));
     let right = format!(
         "{}{}",
-        session_picker_item_prefix(item, picker),
+        session_picker_prefix(item, picker),
         session_picker_item_stats(item, now_ms)
     );
     let right_width = display_width(&right);

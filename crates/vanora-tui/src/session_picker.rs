@@ -504,6 +504,30 @@ pub(crate) fn session_title(
         .unwrap_or_else(|| "(unnamed)".to_owned())
 }
 
+/// The prefix before the entry count in a session row: the session file while paths are shown,
+/// and the working directory while every folder is listed.
+pub(crate) fn session_picker_item_prefix(
+    item: &SessionPickerItem,
+    show_path: bool,
+    show_cwd: bool,
+) -> String {
+    let home = crate::home_dir();
+    let shorten = |path: &Path| {
+        let path = path.to_string_lossy();
+        sanitize_single_line(&crate::shorten_display_path(&path, None, home.as_deref()))
+    };
+    let mut prefix = String::new();
+    if show_path && let Some(path) = item.path.as_deref() {
+        prefix.push_str(&shorten(path));
+        prefix.push(' ');
+    }
+    if show_cwd && let Some(cwd) = item.cwd.as_deref() {
+        prefix.push_str(&shorten(cwd));
+        prefix.push(' ');
+    }
+    prefix
+}
+
 /// The picker row's name column. The row's state colour, not a character in the text, marks the
 /// session the tab has open, so the column stays the plain name.
 pub(crate) fn session_picker_item_label(item: &SessionPickerItem) -> String {

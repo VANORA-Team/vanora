@@ -1741,7 +1741,7 @@ async fn find_opens_the_conversation_search_on_its_text() {
 async fn search_opens_the_history_page_with_its_query() {
     init_test_theme();
     let directory = tempfile::tempdir().unwrap();
-    let mut tabs = [test_tab(1)];
+    let mut tabs = vec![test_tab(1)];
     // The agent may be working: the search reads other, saved sessions.
     tabs[0].app.state = RunState::Running;
     let mut mode = RemoteSessionMode {
@@ -1753,21 +1753,34 @@ async fn search_opens_the_history_page_with_its_query() {
         local: None,
     };
     let (event_tx, _) = mpsc::unbounded_channel();
+    let mut next_tab_id = 2;
     let mut sync_id = 1;
-    let mut dispatch = |tabs: &mut [Tab], prompt: &str| {
-        tabs[0].app.set_prompt(prompt.to_owned());
-        PromptSubmission::new(prompt.to_owned()).dispatch(CommandContext {
-            tabs,
-            active_tab: 0,
-            mode: &mut mode,
+    let mut active_tab = 0;
+    let mut dispatch = |tabs: &mut Vec<Tab>,
+                        active_tab: &mut usize,
+                        mode: &mut RemoteSessionMode,
+                        prompt: &str| {
+        tabs[*active_tab].app.set_prompt(prompt.to_owned());
+        let outcome = PromptSubmission::new(prompt.to_owned()).dispatch(CommandContext {
+            tabs: tabs.as_mut_slice(),
+            active_tab: *active_tab,
+            mode,
             event_tx: &event_tx,
-            next_tab_id: &mut 2,
+            next_tab_id: &mut next_tab_id,
             next_agent_setting_sync_id: &mut sync_id,
-        })
+        });
+        if let Some(query) = tabs[*active_tab].app.pending_history_search.take() {
+            history_search::open_tab(tabs, active_tab, &mut next_tab_id, mode, &event_tx, &query);
+        }
+        outcome
     };
 
     // A tab without host access says why there is nothing to search.
-    assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Handled);
+    assert_eq!(
+        dispatch(&mut tabs, &mut active_tab, &mut mode, "/search"),
+        SubmissionOutcome::Handled
+    );
+    assert_eq!(tabs.len(), 1);
     assert!(tabs[0].app.history_search.is_none());
     assert!(
         tabs[0].app.status.starts_with("History search requires"),
@@ -1778,29 +1791,55 @@ async fn search_opens_the_history_page_with_its_query() {
     tabs[0].app.workspace_root = Some(directory.path().to_path_buf());
     tabs[0].app.remote_access = Some(RemoteAccess::Owner);
     tabs[0].remote_session_id = Some(SessionId::new().to_string());
-    assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Handled);
-    assert!(tabs[0].app.history_search.is_some());
+    assert_eq!(
+        dispatch(&mut tabs, &mut active_tab, &mut mode, "/search"),
+        SubmissionOutcome::Handled
+    );
+    assert_eq!(tabs.len(), 2, "the search opens in a tab of its own");
+    assert_eq!(active_tab, 1);
+    assert!(
+        tabs[0].app.history_search.is_none(),
+        "the original session tab stays as it was"
+    );
+    assert!(tabs[1].history_search_tab);
+    let browser = tabs[1].app.history_search.as_ref().expect("the page opens");
+    assert!(
+        browser.wake_at().is_some_and(|due| due <= Instant::now()),
+        "an empty query lists sessions without waiting"
+    );
+    let (rows, _) = draw_rows(&tabs[1].app, &tabs, 80, 12);
+    assert!(
+        rows[7].contains("Searching saved sessions"),
+        "the empty page immediately asks for every session: {rows:?}"
+    );
     assert!(
         tabs[0].app.prompt.is_empty(),
         "the command leaves the prompt"
     );
-    tabs[0].app.history_search = None;
 
-    // A query is searched as the page opens.
+    // A query is searched as the page opens, in its own tab again.
+    active_tab = 0;
     assert_eq!(
-        dispatch(&mut tabs, "/search  footer gap "),
+        dispatch(
+            &mut tabs,
+            &mut active_tab,
+            &mut mode,
+            "/search  footer gap "
+        ),
         SubmissionOutcome::Handled
     );
-    let browser = tabs[0].app.history_search.as_ref().expect("the page opens");
+    assert_eq!(tabs.len(), 3);
+    assert_eq!(active_tab, 2);
+    let browser = tabs[2].app.history_search.as_ref().expect("the page opens");
     assert!(browser.wake_at().is_none(), "the query does not wait");
-    let (rows, _) = draw_rows(&tabs[0].app, &tabs, 80, 12);
+    let (rows, _) = draw_rows(&tabs[2].app, &tabs, 80, 12);
     assert!(
         rows[5].trim_start().starts_with("│ ⌕ footer gap▏"),
         "{rows:?}"
     );
 
     // A one-session share does not grant access to host-wide history search.
-    tabs[0].app.history_search = None;
+    active_tab = 0;
     tabs[0].app.remote_access = Some(RemoteAccess::Grant {
         grant_id: "grant".to_owned(),
         session_id: SessionId::new().to_string(),
@@ -1808,8 +1847,11 @@ async fn search_opens_the_history_page_with_its_query() {
         expires_at_ms: None,
         participant_name: None,
     });
-    assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Blocked);
-    assert!(tabs[0].app.history_search.is_none());
+    assert_eq!(
+        dispatch(&mut tabs, &mut active_tab, &mut mode, "/search"),
+        SubmissionOutcome::Blocked
+    );
+    assert!(tabs[0].app.pending_history_search.is_none());
 }
 
 #[test]

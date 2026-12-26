@@ -838,6 +838,39 @@ pub(crate) fn handle_tui_resume_command(
     true
 }
 
+/// The `/resume` rows for a Core's session listing: unarchived saved sessions with a message,
+/// or a teammate still waiting for its first one.
+pub(crate) fn session_picker_items(
+    items: Vec<vanora_core::protocol::SessionListItem>,
+) -> Vec<SessionPickerItem> {
+    items
+        .into_iter()
+        .filter(|item| item.archived_at_ms.is_none())
+        .filter_map(|item| {
+            item.session_id
+                .parse::<SessionId>()
+                .ok()
+                .filter(|id| {
+                    // A teammate may still wait for its first message.
+                    item.last_message_at_ms.is_some()
+                        || item.team.is_some()
+                        || host_tasks::has_approved_origin(*id)
+                })
+                .map(|id| SessionPickerItem {
+                    id,
+                    name: session_title(item.session_name.clone(), item.first_message_preview),
+                    display_name: item.session_name,
+                    entries: item.entry_count,
+                    cwd: item.cwd.map(PathBuf::from),
+                    last_message_at_ms: item.last_message_at_ms,
+                    path: None,
+                    parent_session: item.parent_session,
+                    team: item.team,
+                })
+        })
+        .collect()
+}
+
 /// Lists the Core's sessions for the `/resume` picker off the event loop: a workspace's, or
 /// every session when `workspace` is `None`.
 fn request_session_picker(
@@ -855,37 +888,7 @@ fn request_session_picker(
             Some(path) => peer.list_workspace_sessions(path).await,
             None => peer.list_session_summaries().await,
         }
-        .map(|items| {
-            items
-                .into_iter()
-                .filter(|item| item.archived_at_ms.is_none())
-                .filter_map(|item| {
-                    item.session_id
-                        .parse::<SessionId>()
-                        .ok()
-                        .filter(|id| {
-                            // A teammate may still wait for its first message.
-                            item.last_message_at_ms.is_some()
-                                || item.team.is_some()
-                                || host_tasks::has_approved_origin(*id)
-                        })
-                        .map(|id| SessionPickerItem {
-                            id,
-                            name: session_title(
-                                item.session_name.clone(),
-                                item.first_message_preview,
-                            ),
-                            display_name: item.session_name,
-                            entries: item.entry_count,
-                            cwd: item.cwd.map(PathBuf::from),
-                            last_message_at_ms: item.last_message_at_ms,
-                            path: None,
-                            parent_session: item.parent_session,
-                            team: item.team,
-                        })
-                })
-                .collect::<Vec<_>>()
-        })
+        .map(session_picker_items)
         .map_err(|error| format!("{error:#}"));
         let _ = event_tx.send((
             tab_id,

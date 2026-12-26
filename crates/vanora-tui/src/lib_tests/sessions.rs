@@ -127,6 +127,7 @@ async fn shutdown_tab_signals(private_core: bool, expected: CancelCommand) {
         worker: None,
         interaction_worker: None,
         private_core,
+        history_search_tab: false,
     };
     let mut deferred_events = VecDeque::from([
         (8, UiEvent::CommandRefreshFailed("other tab".to_owned())),

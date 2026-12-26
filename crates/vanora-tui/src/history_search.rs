@@ -3,11 +3,13 @@
 //! The results page names what it searches (this project's saved conversations), frames the query
 //! like the transcript search box, says how many matches it found in how many sessions, and groups
 //! the matches under a rule per session, titled the way `/resume` titles it, with the phrase
-//! highlighted. The page searches as the query is typed, once the typing pauses, and finds a
-//! session by its name as well as by what was said in it.
+//! highlighted. While the query is empty, it lists the saved sessions the way `/resume` lists
+//! them, newest first. The page searches as the query is typed, once the typing pauses, and finds
+//! a session by its name as well as by what was said in it.
 //!
 //! A picked match is a [`HistoryPick`]: the session opens in a tab of its own, as a resumed
 //! session does, with the conversation search open on the query and moved to the picked match.
+//! A session picked from the empty-query list opens as a plain resume, with no conversation search.
 //! The page stays open in the tab it was opened from, so the session's tab returns to it.
 
 use std::sync::mpsc as sync_mpsc;
@@ -24,7 +26,8 @@ use super::*;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// A match picked on the page: the session to open, the entry the match was found in, and the
-/// query, which the session's conversation search opens on.
+/// query, which the session's conversation search opens on. A session picked from the empty-query
+/// list carries an empty query and opens as a plain resume, ignoring `entry_id`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoryPick {
     pub session_id: SessionId,
@@ -32,11 +35,24 @@ pub struct HistoryPick {
     pub query: String,
 }
 
+/// What the worker found for a query: search hits for a phrase, or the `/resume` session rows
+/// for an empty query.
+enum HistoryResponse {
+    Hits(Vec<SessionSearchHit>),
+    Sessions(Vec<SessionPickerItem>),
+}
+
 #[derive(Default)]
 struct Page {
     query: LineEditor,
     kill_ring: KillRing,
     hits: Vec<SessionSearchHit>,
+    /// The `/resume` rows the empty query lists, in display order, with their tree prefixes.
+    sessions: Vec<SessionPickerItem>,
+    session_order: Vec<usize>,
+    session_prefixes: Vec<String>,
+    /// The session this tab has open, marked like `/resume` marks it.
+    current_session: Option<SessionId>,
     selected: usize,
     request_id: u64,
     pending: Option<u64>,
@@ -69,21 +85,17 @@ impl Page {
         (!self.searching() && !self.status.is_empty()).then_some(&self.status)
     }
 
-    /// An edit schedules a search of the new query once typing rests. The results on screen stay
-    /// until the new ones arrive, so the list does not blank out on every key.
+    /// An edit schedules a search of the new query once typing rests; an emptied query lists
+    /// every saved session at once. The results on screen stay until the new ones arrive, so the
+    /// list does not blank out on every key.
     fn query_changed(&mut self) {
         self.status.clear();
         let query = self.query.trim();
-        if query.is_empty() {
-            self.hits.clear();
-            self.selected = 0;
-            self.pending = None;
-            self.searched = None;
-            self.requested = None;
-            self.search_due = None;
-        } else if self.requested.as_deref() == Some(query) {
+        if self.requested.as_deref() == Some(query) {
             // Back to the query already searched, or on its way: nothing new to ask.
             self.search_due = None;
+        } else if query.is_empty() {
+            self.search_due = Some(Instant::now());
         } else {
             self.search_due = Some(Instant::now() + SEARCH_DEBOUNCE);
         }
@@ -108,11 +120,31 @@ impl Page {
         self.searched.as_deref().unwrap_or_default()
     }
 
+    /// The number of rows the page currently lists.
+    fn row_count(&self) -> usize {
+        if self.matched_phrase().is_empty() {
+            self.session_order.len()
+        } else {
+            self.hits.len()
+        }
+    }
+
     /// The selected match as a pick, once the results have settled: while they are changing, a
     /// match from the old query is not what Enter means.
     fn pick(&self, index: usize) -> Option<HistoryPick> {
         if self.searching() {
             return None;
+        }
+        if self.matched_phrase().is_empty() {
+            let item = self
+                .session_order
+                .get(index)
+                .and_then(|item_index| self.sessions.get(*item_index))?;
+            return Some(HistoryPick {
+                session_id: item.id,
+                entry_id: EntryId::default(),
+                query: String::new(),
+            });
         }
         let hit = self.hits.get(index)?;
         Some(HistoryPick {
@@ -136,7 +168,7 @@ impl Page {
         }
         // A query whose search failed is tried again.
         let query = self.query.trim();
-        if !query.is_empty() && self.searched.as_deref() != Some(query) {
+        if self.searched.as_deref() != Some(query) {
             return Step::Search(query.to_owned());
         }
         Step::Continue
@@ -146,7 +178,7 @@ impl Page {
         self.selected = self
             .selected
             .saturating_add_signed(rows)
-            .min(self.hits.len().saturating_sub(1));
+            .min(self.row_count().saturating_sub(1));
     }
 
     fn paste(&mut self, text: &str) {
@@ -220,17 +252,39 @@ impl Page {
         self.request_id
     }
 
-    fn finish(&mut self, id: u64, response: Result<Vec<SessionSearchHit>>) {
+    fn finish(&mut self, id: u64, response: Result<HistoryResponse>) {
         if self.pending != Some(id) {
             return;
         }
         self.pending = None;
         match response {
-            Ok(hits) => {
+            Ok(HistoryResponse::Hits(hits)) => {
                 // The page says how many matched, or that none did, from the query it searched:
                 // the newest one sent, since an older answer no longer matches `pending`.
                 self.searched = self.requested.clone();
                 self.hits = hits;
+                self.sessions.clear();
+                self.session_order.clear();
+                self.session_prefixes.clear();
+                self.selected = 0;
+            }
+            Ok(HistoryResponse::Sessions(sessions)) => {
+                self.searched = Some(String::new());
+                self.hits.clear();
+                self.session_order = filtered_session_picker_indices(
+                    &sessions,
+                    "",
+                    SessionScope::All,
+                    None,
+                    SessionSort::Threaded,
+                    false,
+                );
+                self.session_prefixes = session_picker_tree_prefixes(
+                    &sessions,
+                    &self.session_order,
+                    SessionSort::Threaded,
+                );
+                self.sessions = sessions;
                 self.selected = 0;
             }
             Err(error) => {
@@ -244,7 +298,7 @@ impl Page {
 pub(crate) struct Browser {
     page: Page,
     requests: sync_mpsc::Sender<(u64, String)>,
-    responses: sync_mpsc::Receiver<(u64, Result<Vec<SessionSearchHit>>)>,
+    responses: sync_mpsc::Receiver<(u64, Result<HistoryResponse>)>,
 }
 
 pub(crate) enum BrowserAction {
@@ -276,15 +330,40 @@ impl Browser {
         let mut cache = SessionSearchCache::default();
         Self::start(
             scope,
+            None,
             move |query| {
-                search_session_history_cached(
-                    &store,
-                    &working_directory,
-                    query,
-                    DEFAULT_SESSION_SEARCH_LIMIT,
-                    None,
-                    &mut cache,
-                )
+                if query.trim().is_empty() {
+                    let sessions = store
+                        .list_sessions()?
+                        .into_iter()
+                        .filter(|summary| summary.last_message_at_ms.is_some())
+                        .map(|summary| SessionPickerItem {
+                            id: summary.id,
+                            name: session_title(
+                                summary.display_name.clone(),
+                                summary.first_message_preview.clone(),
+                            ),
+                            display_name: summary.display_name,
+                            entries: summary.entry_count,
+                            cwd: summary.cwd.map(PathBuf::from),
+                            last_message_at_ms: summary.last_message_at_ms,
+                            path: Some(store.session_path(summary.id)),
+                            parent_session: summary.parent_session,
+                            team: None,
+                        })
+                        .collect();
+                    Ok(HistoryResponse::Sessions(sessions))
+                } else {
+                    search_session_history_cached(
+                        &store,
+                        &working_directory,
+                        query,
+                        DEFAULT_SESSION_SEARCH_LIMIT,
+                        None,
+                        &mut cache,
+                    )
+                    .map(HistoryResponse::Hits)
+                }
             },
             ready,
         )
@@ -293,6 +372,8 @@ impl Browser {
     fn remote(
         peer: RemotePeer,
         session_id: String,
+        workspace: Option<String>,
+        current_session: Option<SessionId>,
         scope: String,
         ready: impl Fn() + Send + 'static,
     ) -> Result<Self> {
@@ -300,12 +381,27 @@ impl Browser {
             tokio::runtime::Handle::try_current().context("start remote history search")?;
         Self::start(
             scope,
+            current_session,
             move |query| {
-                runtime.block_on(peer.search_session_history(
-                    &session_id,
-                    query,
-                    Some(DEFAULT_SESSION_SEARCH_LIMIT),
-                ))
+                if query.trim().is_empty() {
+                    let listed = runtime.block_on(async {
+                        match workspace.as_deref() {
+                            Some(path) => peer.list_workspace_sessions(path).await,
+                            None => peer.list_session_summaries().await,
+                        }
+                    })?;
+                    Ok(HistoryResponse::Sessions(commands::session_picker_items(
+                        listed,
+                    )))
+                } else {
+                    runtime
+                        .block_on(peer.search_session_history(
+                            &session_id,
+                            query,
+                            Some(DEFAULT_SESSION_SEARCH_LIMIT),
+                        ))
+                        .map(HistoryResponse::Hits)
+                }
             },
             ready,
         )
@@ -313,7 +409,8 @@ impl Browser {
 
     fn start(
         scope: String,
-        mut search: impl FnMut(&str) -> Result<Vec<SessionSearchHit>> + Send + 'static,
+        current_session: Option<SessionId>,
+        mut search: impl FnMut(&str) -> Result<HistoryResponse> + Send + 'static,
         ready: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         let (requests, request_rx) = sync_mpsc::channel::<(u64, String)>();
@@ -338,6 +435,7 @@ impl Browser {
         Ok(Self {
             page: Page {
                 scope,
+                current_session,
                 ..Page::default()
             },
             requests,
@@ -412,12 +510,31 @@ impl Browser {
         let (_, responses) = sync_mpsc::channel();
         let mut page = Page {
             scope: scope.to_owned(),
-            searched: Some(query.to_owned()),
-            requested: Some(query.to_owned()),
-            hits,
             ..Page::default()
         };
-        page.query.insert(query);
+        if query.is_empty() {
+            let sessions = hits
+                .into_iter()
+                .map(|hit| SessionPickerItem {
+                    id: hit.session_id,
+                    name: session_title(hit.session_name.clone(), hit.session_preview.clone()),
+                    display_name: hit.session_name,
+                    entries: 0,
+                    cwd: None,
+                    last_message_at_ms: Some(hit.created_at_ms),
+                    path: None,
+                    parent_session: None,
+                    team: None,
+                })
+                .collect();
+            let id = page.begin("");
+            page.finish(id, Ok(HistoryResponse::Sessions(sessions)));
+        } else {
+            page.searched = Some(query.to_owned());
+            page.requested = Some(query.to_owned());
+            page.hits = hits;
+            page.query.insert(query);
+        }
         Self {
             page,
             requests,
@@ -442,7 +559,8 @@ pub(crate) fn visible(app: &App) -> Option<&Browser> {
         .filter(|_| app.agent_view.is_none())
 }
 
-/// Open the history search over the tab, searching a non-empty query immediately.
+/// Open the history search over the tab, searching `query` immediately; an empty query lists
+/// saved sessions the way `/resume` does.
 pub(crate) fn open(
     tab: &mut Tab,
     remote: &SessionMode,
@@ -456,9 +574,15 @@ pub(crate) fn open(
     let ready = move || {
         let _ = event_tx.send((tab_id, UiEvent::HistorySearchReady));
     };
-    let Some(session_id) = &tab.remote_session_id else {
+    let Some(session_id) = tab.remote_session_id.clone() else {
         return;
     };
+    let workspace = tab
+        .autocomplete_root
+        .is_none()
+        .then(|| tab.remote_workspace.as_deref().map(str::to_owned))
+        .flatten();
+    let current_session = session_id.parse::<SessionId>().ok();
     let scope = tab
         .host
         .as_deref()
@@ -468,12 +592,23 @@ pub(crate) fn open(
             "Core host"
         })
         .to_owned();
-    let browser = Browser::remote(remote.peer.clone(), session_id.clone(), scope, ready);
+    let browser = Browser::remote(
+        remote.peer.clone(),
+        session_id,
+        workspace,
+        current_session,
+        scope,
+        ready,
+    );
     match browser {
         Ok(mut browser) => {
             tab.app.blur_agents();
             let query = sanitize_single_line(query.trim());
-            if !query.is_empty() {
+            if query.is_empty() {
+                // An empty query lists every saved session on the next tick, which the event
+                // loop runs right after this event.
+                browser.page.search_due = Some(Instant::now());
+            } else {
                 browser.page.query.insert(&query);
                 browser.send(query);
             }
@@ -492,17 +627,52 @@ pub(crate) fn open(
     }
 }
 
-/// `/search [query]` opens the history search, searching `query` when one is given.
-pub(crate) fn handle_command(
-    tab: &mut Tab,
-    mode: &SessionMode,
+/// Open the history search in a tab of its own, leaving the active tab as it was. An empty query
+/// reuses an open search tab for the same session and host.
+pub(crate) fn open_tab(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    next_tab_id: &mut usize,
+    remote: &SessionMode,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-    prompt: &str,
     query: &str,
 ) -> bool {
+    let (host, session_id) = {
+        let Some(source) = tabs.get(*active_tab) else {
+            return false;
+        };
+        if source.history_search_tab || !available(source) {
+            return false;
+        }
+        (source.host.clone(), source.remote_session_id.clone())
+    };
+    if query.trim().is_empty()
+        && let Some(position) = tabs.iter().position(|tab| {
+            tab.history_search_tab && tab.host == host && tab.remote_session_id == session_id
+        })
+    {
+        select_tab(tabs, active_tab, position, None);
+        return true;
+    }
+    let id = *next_tab_id;
+    *next_tab_id += 1;
+    let mut tab = Tab::new_history_search(&tabs[*active_tab], id);
+    open(&mut tab, remote, event_tx, query);
+    if tab.app.history_search.is_none() {
+        return false;
+    }
+    tabs.push(tab);
+    *active_tab = tabs.len() - 1;
+    reset_double_key_timers(&mut tabs[*active_tab].app);
+    true
+}
+
+/// `/search [query]` asks the event loop to open the history search in its own tab, searching
+/// `query` when one is given and listing every saved session when it is empty.
+pub(crate) fn handle_command(tab: &mut Tab, prompt: &str, query: &str) -> bool {
     clear_submitted_command(&mut tab.app, prompt);
     if available(tab) {
-        open(tab, mode, event_tx, query);
+        tab.app.pending_history_search = Some(sanitize_single_line(query.trim()));
     } else {
         tab.app.status = "History search requires host access".to_owned();
     }
@@ -530,7 +700,8 @@ pub(super) fn drain_pending_startup_events(mut pending_input: VecDeque<u8>) -> V
 }
 
 /// Open the local history browser in the terminal. A picked match is returned for the session to
-/// open at, with its conversation search on the query.
+/// open at, with its conversation search on the query; a session picked from the empty-query list
+/// returns an empty query and opens as a plain resume.
 pub fn run_history_search(
     store: SessionStore,
     working_directory: PathBuf,
@@ -541,6 +712,7 @@ pub fn run_history_search(
         .map(|dir| dir.join("keybindings.json"));
     let keymap = keymap::KeymapCell::new(keybindings).current();
     let mut browser = Browser::new(store, working_directory, || {})?;
+    browser.send(String::new());
     let session = TerminalSession::enter_with_keyboard_support(
         TerminalOptions::default(),
         (),
@@ -793,34 +965,49 @@ fn status_row(page: &Page) -> Line<'static> {
             sanitize_single_line(error),
             theme::fg("error"),
         )]
-    } else if !page.hits.is_empty() {
-        let sessions = page
-            .hits
-            .iter()
-            .map(|hit| hit.session_id)
-            .collect::<HashSet<_>>();
-        let plural = |count: usize, word: &str| {
-            format!("{count} {word}{}", if count == 1 { "" } else { "es" })
-        };
-        vec![
-            Span::styled(plural(page.hits.len(), "match"), theme::fg("text")),
-            Span::styled(
+    } else if page.row_count() > 0 {
+        if page.matched_phrase().is_empty() {
+            let count = page.row_count();
+            vec![
+                Span::styled(
+                    format!("{count} session{}", if count == 1 { "" } else { "s" }),
+                    theme::fg("text"),
+                ),
+                Span::styled(" · newest first", theme::fg("muted")),
+            ]
+        } else {
+            let sessions = page
+                .hits
+                .iter()
+                .map(|hit| hit.session_id)
+                .collect::<HashSet<_>>();
+            let plural = |count: usize, word: &str| {
+                format!("{count} {word}{}", if count == 1 { "" } else { "es" })
+            };
+            vec![
+                Span::styled(plural(page.hits.len(), "match"), theme::fg("text")),
+                Span::styled(
+                    format!(
+                        " in {} session{} · newest first",
+                        sessions.len(),
+                        if sessions.len() == 1 { "" } else { "s" }
+                    ),
+                    theme::fg("muted"),
+                ),
+            ]
+        }
+    } else if let Some(searched) = &page.searched {
+        if searched.is_empty() {
+            vec![Span::styled("No saved sessions", theme::fg("muted"))]
+        } else {
+            vec![Span::styled(
                 format!(
-                    " in {} session{} · newest first",
-                    sessions.len(),
-                    if sessions.len() == 1 { "" } else { "s" }
+                    "No matches for “{}” in this project's saved sessions",
+                    sanitize_single_line(searched)
                 ),
                 theme::fg("muted"),
-            ),
-        ]
-    } else if let Some(searched) = &page.searched {
-        vec![Span::styled(
-            format!(
-                "No matches for “{}” in this project's saved sessions",
-                sanitize_single_line(searched)
-            ),
-            theme::fg("muted"),
-        )]
+            )]
+        }
     } else {
         vec![Span::styled(
             "Finds a phrase in your messages, the agent's replies, context summaries and session names.",
@@ -862,70 +1049,135 @@ fn results_lines(
     lines.push(status_row(page));
     lines.push(Line::default());
 
-    // The matches, a rule naming each session above its matches, newest first.
+    // The matches, a rule naming each session above its matches, newest first; an empty query
+    // lists the sessions the way `/resume` lists them.
     let mut rows: Vec<(Line<'static>, Option<usize>)> = Vec::new();
-    let mut previous = None;
-    for (index, hit) in page.hits.iter().enumerate() {
-        if previous != Some(hit.session_id) {
-            // A blank row sets each session's matches apart from the one before.
-            if previous.is_some() {
-                rows.push((Line::default(), None));
-            }
-            previous = Some(hit.session_id);
-            let age = age(hit.created_at_ms, now_ms);
-            // The title gives way to the age: `── `, a space and at least `──` before it, and
-            // ` ` and ` ─` around it.
-            let title = source_label(
-                hit.session_name.as_deref(),
-                hit.session_preview.as_deref(),
-                width.saturating_sub(display_width(&age) + 9),
+    if page.matched_phrase().is_empty() {
+        for (index, item_index) in page.session_order.iter().enumerate() {
+            let Some(item) = page.sessions.get(*item_index) else {
+                continue;
+            };
+            let prefix = page.session_prefixes.get(index).map_or("", String::as_str);
+            let selected = index == page.selected;
+            let base = if selected {
+                theme::style(Some("text"), Some("selectedBg"))
+            } else {
+                theme::fg("text")
+            };
+            let right = format!(
+                "{}{}",
+                session_picker_item_prefix(item, false, true),
+                session_picker_item_stats(item, now_ms),
             );
-            // A session found by its name shows the phrase in its title too.
-            rows.push((
-                rule(
-                    highlighted(
-                        &title,
-                        page.matched_phrase(),
-                        theme::fg("text").add_modifier(Modifier::BOLD),
+            let right_width = display_width(&right);
+            let prefix_width = display_width(prefix);
+            let name = widgets::text::clip_text(
+                &session_picker_item_label(item),
+                width
+                    .saturating_sub(2 + prefix_width + right_width + 2)
+                    .max(10),
+            );
+            let spacing = width
+                .saturating_sub(2 + prefix_width + display_width(&name) + right_width)
+                .max(1);
+            let name_style = if page.current_session == Some(item.id) {
+                base.patch(theme::fg("accent"))
+            } else if item.is_named() {
+                base.patch(theme::fg("warning"))
+            } else {
+                base
+            };
+            let name_style = if selected {
+                name_style.add_modifier(Modifier::BOLD)
+            } else {
+                name_style
+            };
+            let cursor_style = if selected {
+                base.patch(theme::fg("accent"))
+            } else {
+                base
+            };
+            let spans = vec![
+                Span::styled(if selected { "› " } else { "  " }, cursor_style),
+                Span::styled(prefix.to_owned(), base.patch(theme::fg("dim"))),
+                Span::styled(name, name_style),
+                Span::styled(" ".repeat(spacing), base),
+                Span::styled(right, base.patch(theme::fg("dim"))),
+            ];
+            let mut line = widgets::text::clip(
+                widgets::text::line(spans),
+                u16::try_from(width).unwrap_or(u16::MAX),
+            );
+            let fill = width.saturating_sub(widgets::text::line_width(&line));
+            if selected && fill > 0 {
+                line.spans.push(Span::styled(" ".repeat(fill), base));
+            }
+            rows.push((line, Some(index)));
+        }
+    } else {
+        let mut previous = None;
+        for (index, hit) in page.hits.iter().enumerate() {
+            if previous != Some(hit.session_id) {
+                // A blank row sets each session's matches apart from the one before.
+                if previous.is_some() {
+                    rows.push((Line::default(), None));
+                }
+                previous = Some(hit.session_id);
+                let age = age(hit.created_at_ms, now_ms);
+                // The title gives way to the age: `── `, a space and at least `──` before it, and
+                // ` ` and ` ─` around it.
+                let title = source_label(
+                    hit.session_name.as_deref(),
+                    hit.session_preview.as_deref(),
+                    width.saturating_sub(display_width(&age) + 9),
+                );
+                // A session found by its name shows the phrase in its title too.
+                rows.push((
+                    rule(
+                        highlighted(
+                            &title,
+                            page.matched_phrase(),
+                            theme::fg("text").add_modifier(Modifier::BOLD),
+                        ),
+                        vec![Span::styled(age, theme::fg("dim"))],
+                        width,
                     ),
-                    vec![Span::styled(age, theme::fg("dim"))],
-                    width,
+                    None,
+                ));
+            }
+            let selected = index == page.selected;
+            let base = if selected {
+                theme::style(Some("text"), Some("selectedBg"))
+            } else {
+                theme::fg("text")
+            };
+            let mut spans = vec![
+                Span::styled(
+                    if selected { " → " } else { "   " },
+                    base.patch(theme::fg("accent")),
                 ),
-                None,
+                Span::styled(
+                    format!("{:<ROLE_WIDTH$}", role_label(hit.role)),
+                    base.patch(theme::fg(if selected { "muted" } else { "dim" })),
+                ),
+            ];
+            spans.extend(highlighted(
+                &sanitize_single_line(&hit.snippet),
+                page.matched_phrase(),
+                base,
             ));
+            let mut line = widgets::text::clip(
+                widgets::text::line(spans),
+                u16::try_from(width).unwrap_or(u16::MAX),
+            );
+            // The selection runs to the row's end in its own colour, even past a snippet that ends
+            // in a match.
+            let fill = width.saturating_sub(widgets::text::line_width(&line));
+            if selected && fill > 0 {
+                line.spans.push(Span::styled(" ".repeat(fill), base));
+            }
+            rows.push((line, Some(index)));
         }
-        let selected = index == page.selected;
-        let base = if selected {
-            theme::style(Some("text"), Some("selectedBg"))
-        } else {
-            theme::fg("text")
-        };
-        let mut spans = vec![
-            Span::styled(
-                if selected { " → " } else { "   " },
-                base.patch(theme::fg("accent")),
-            ),
-            Span::styled(
-                format!("{:<ROLE_WIDTH$}", role_label(hit.role)),
-                base.patch(theme::fg(if selected { "muted" } else { "dim" })),
-            ),
-        ];
-        spans.extend(highlighted(
-            &sanitize_single_line(&hit.snippet),
-            page.matched_phrase(),
-            base,
-        ));
-        let mut line = widgets::text::clip(
-            widgets::text::line(spans),
-            u16::try_from(width).unwrap_or(u16::MAX),
-        );
-        // The selection runs to the row's end in its own colour, even past a snippet that ends
-        // in a match.
-        let fill = width.saturating_sub(widgets::text::line_width(&line));
-        if selected && fill > 0 {
-            line.spans.push(Span::styled(" ".repeat(fill), base));
-        }
-        rows.push((line, Some(index)));
     }
     let visible = height.saturating_sub(RESULTS_TOP + 1);
     let selected_row = rows
@@ -1011,14 +1263,45 @@ mod tests {
         };
         page.query.insert(query);
         let id = page.begin(query);
-        page.finish(id, Ok(hits));
+        page.finish(id, Ok(HistoryResponse::Hits(hits)));
+        page
+    }
+
+    fn listed_session(
+        id: SessionId,
+        name: &str,
+        entries: usize,
+        last_message_at_ms: Option<u64>,
+        cwd: Option<&str>,
+    ) -> SessionPickerItem {
+        SessionPickerItem {
+            id,
+            name: name.to_owned(),
+            display_name: Some(name.to_owned()),
+            entries,
+            cwd: cwd.map(PathBuf::from),
+            last_message_at_ms,
+            path: None,
+            parent_session: None,
+            team: None,
+        }
+    }
+
+    /// A page showing the `/resume` session rows for an empty query.
+    fn browsed(sessions: Vec<SessionPickerItem>) -> Page {
+        let mut page = Page {
+            scope: "~/codes/vanora".to_owned(),
+            ..Page::default()
+        };
+        let id = page.begin("");
+        page.finish(id, Ok(HistoryResponse::Sessions(sessions)));
         page
     }
 
     type BrowserHarness = (
         Browser,
         sync_mpsc::Receiver<(u64, String)>,
-        sync_mpsc::Sender<(u64, Result<Vec<SessionSearchHit>>)>,
+        sync_mpsc::Sender<(u64, Result<HistoryResponse>)>,
     );
 
     /// A browser showing `query`'s results, with the worker's channels in the test's hands.
@@ -1070,7 +1353,7 @@ mod tests {
             SessionSearchRole::User,
             "a needle",
         );
-        page.finish(id, Ok(vec![found.clone()]));
+        page.finish(id, Ok(HistoryResponse::Hits(vec![found.clone()])));
         let Step::Open(pick) = page.handle_event(enter(), &keymap) else {
             panic!("Enter opens the selected match");
         };
@@ -1339,27 +1622,94 @@ mod tests {
             "a trailing space does not search again"
         );
 
-        // An emptied query clears the page at once, and the abandoned answer changes nothing.
+        // An emptied query asks for every saved session at once, and the abandoned answer
+        // changes nothing.
         for _ in 0.."gap two ".len() {
             browser.handle_event(
                 Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
                 &keymap,
             );
         }
-        assert!(!browser.tick(Instant::now() + SEARCH_DEBOUNCE));
         assert!(
-            requests.try_recv().is_err(),
-            "an emptied query searches nothing"
+            browser.tick(Instant::now()),
+            "an emptied query lists sessions without waiting for the typing pause"
         );
-        responses.send((id, Ok(Vec::new()))).unwrap();
+        let (empty_id, query) = requests.try_recv().expect("the empty query is sent");
+        assert_eq!(query, "");
+        responses
+            .send((id, Ok(HistoryResponse::Hits(Vec::new()))))
+            .unwrap();
+        browser.update();
+        let listed = listed_session(
+            SessionId::new(),
+            "Fix the footer",
+            3,
+            Some(NOW - 3_600_000),
+            None,
+        );
+        responses
+            .send((empty_id, Ok(HistoryResponse::Sessions(vec![listed]))))
+            .unwrap();
         browser.update();
         let screen = drawn_screen(&browser);
+        let rows = screen_rows(&screen);
         assert!(
-            !screen_rows(&screen)
-                .iter()
-                .any(|row| row.contains("gap one")),
-            "an emptied query clears the page at once"
+            rows.iter().any(|row| row.contains("Fix the footer")),
+            "the empty query lists every saved session: {rows:?}"
         );
+    }
+
+    #[test]
+    fn an_empty_query_lists_sessions_like_resume_and_enter_opens_one() {
+        crate::widgets::init_test_theme();
+        let first = SessionId::new();
+        let second = SessionId::new();
+        let mut page = browsed(vec![
+            listed_session(
+                first,
+                "Fix the footer",
+                12,
+                Some(NOW - 3_600_000),
+                Some("/work/vanora"),
+            ),
+            listed_session(
+                second,
+                "tidy the status band",
+                7,
+                Some(NOW - 2 * 86_400_000),
+                Some("/work/vanora"),
+            ),
+        ]);
+        page.current_session = Some(second);
+        let (lines, hit_rows) = results_lines(&page, 80, 16, NOW);
+        let rows = texts(&lines);
+        assert!(
+            rows[5].contains("2 sessions · newest first"),
+            "the status counts the sessions: {rows:?}"
+        );
+        assert!(
+            rows[7].starts_with("› Fix the footer") && rows[7].contains("/work/vanora 12 1h"),
+            "a listed session is a /resume row with its folder, entry count and age: {rows:?}"
+        );
+        assert!(
+            rows[8].contains("tidy the status band") && rows[8].contains("/work/vanora 7 2d"),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("title  Fix the footer")),
+            "a listed session is one row, not a group rule and a title hit: {rows:?}"
+        );
+        assert_eq!(hit_rows, [(7, 0), (8, 1)]);
+
+        let keymap = keymap::Keymap::defaults();
+        let Step::Open(pick) = page.handle_event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &keymap,
+        ) else {
+            panic!("Enter opens the selected session");
+        };
+        assert_eq!(pick.session_id, first);
+        assert!(pick.query.is_empty());
     }
 
     #[test]
@@ -1378,16 +1728,16 @@ mod tests {
         let second_id = page.begin(&second);
         page.finish(
             first_id,
-            Ok(vec![hit(
+            Ok(HistoryResponse::Hits(vec![hit(
                 SessionId::new(),
                 None,
                 None,
                 SessionSearchRole::User,
                 "ga",
-            )]),
+            )])),
         );
         assert!(page.hits.is_empty() && page.searched.is_none());
-        page.finish(second_id, Ok(Vec::new()));
+        page.finish(second_id, Ok(HistoryResponse::Hits(Vec::new())));
         assert_eq!(page.searched.as_deref(), Some("gap"));
     }
 

@@ -108,10 +108,15 @@ offline without provider credentials.
   in that named session.
 - **Interactive history search**: run `vanora search` without a query, or in
   the TUI use `/search [QUERY]`, **Search history**, or `Ctrl+Shift+H`
-  (`vanora.historySearch`). Queries debounce at 250 ms and reuse parsed session
-  caches for unchanged files. Pressing `Enter` (or clicking a hit) opens that
-  session focused on the match with conversation search active; pressing `Esc`
-  from the root view of a newly opened search tab returns to the search tab.
+  (`vanora.historySearch`). In the TUI the search opens in a tab of its own,
+  leaving the current session tab untouched; `Esc` closes the search tab. An
+  empty query lists saved sessions the way `/resume` does: every session on
+  this machine's Core, or the workspace's sessions on another host, with the
+  folder, entry count and age. Queries debounce at 250 ms and reuse parsed
+  session caches for unchanged files. Pressing `Enter` (or clicking a hit)
+  opens that session focused on the match with conversation search active, or
+  resumes a listed session without conversation search; pressing `Esc` from the
+  root view of a newly opened session tab returns to the search tab.
 - **In-conversation search**: `/find [TEXT]`, `Ctrl+F` (`Ctrl+Shift+F` outside
   Windows; `tui.altScreen.search`). `Enter`/`Shift+Enter` or `↓`/`↑` step
   through matches; `Esc` closes.

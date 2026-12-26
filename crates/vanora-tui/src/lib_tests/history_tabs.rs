@@ -129,6 +129,57 @@ fn a_pick_opens_the_search_in_the_tab_that_shows_its_session() {
 }
 
 #[test]
+fn the_search_tab_does_not_stand_for_the_session_it_searches() {
+    let session = SessionId::new();
+    let mut tabs = vec![test_tab(1), test_tab(2)];
+    tabs[0].remote_session_id = Some(session.to_string());
+    tabs[0].app.remote_access = Some(RemoteAccess::Owner);
+    let mut search = Tab::new_history_search(&tabs[0], 3);
+    search.app.history_search = Some(history_search::Browser::preview(
+        "~/codes/vanora",
+        "gap",
+        Vec::new(),
+    ));
+    tabs.push(search);
+
+    assert!(tabs[0].is_remote_session(None, &session.to_string()));
+    assert!(
+        !tabs[2].is_remote_session(None, &session.to_string()),
+        "the search tab borrows the session scope without becoming that session"
+    );
+
+    tabs[2].app.search_open = Some(history_search::HistoryPick {
+        session_id: session,
+        entry_id: EntryId::new(),
+        query: String::new(),
+    });
+    open_search_pick(&mut tabs, 3, 0, false);
+    assert!(tabs[0].app.search.is_none());
+    assert!(tabs[2].app.search_open.is_none());
+}
+
+#[test]
+fn a_pick_without_a_query_resumes_without_opening_conversation_search() {
+    let session = SessionId::new();
+    let pick = history_search::HistoryPick {
+        session_id: session,
+        entry_id: EntryId::new(),
+        query: String::new(),
+    };
+    let mut tabs = vec![test_tab(1), test_tab(2)];
+    tabs[1].remote_session_id = Some(session.to_string());
+
+    tabs[0].app.search_open = Some(pick);
+    open_search_pick(&mut tabs, 1, 1, true);
+    assert!(tabs[1].app.search.is_none());
+    assert_eq!(
+        tabs[1].app.return_to_search,
+        Some(1),
+        "Esc at the root still returns to the search"
+    );
+}
+
+#[test]
 fn esc_at_the_root_of_a_picked_session_tab_returns_to_the_search() {
     init_test_theme();
     let esc = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);

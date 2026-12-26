@@ -5975,6 +5975,7 @@ mod modal_ctrl_c_and_paste_tests {
             worker: None,
             interaction_worker: None,
             private_core: false,
+            history_search_tab: false,
         };
         let mode = RemoteSessionMode {
             host: None,

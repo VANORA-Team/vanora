@@ -840,13 +840,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "Search this project's saved conversations",
         "[query]",
         Session(|ctx, prompt, query| {
-            history_search::handle_command(
-                &mut ctx.tabs[ctx.active_tab],
-                ctx.mode,
-                ctx.event_tx,
-                prompt,
-                query,
-            )
+            history_search::handle_command(&mut ctx.tabs[ctx.active_tab], prompt, query)
         }),
     )
     .effect(CommandEffect::Ui)

@@ -554,7 +554,8 @@ pub async fn run(remote: RemoteCallbacks) -> Result<()> {
 }
 
 /// Resume the session of a match picked in the local history browser, with its conversation
-/// search open on the query and moved to the match.
+/// search open on the query and moved to the match. A session picked from the empty-query list
+/// resumes without opening the conversation search.
 pub async fn resume_local_session(
     pick: history_search::HistoryPick,
     tool_dir: PathBuf,
@@ -899,10 +900,11 @@ async fn run_with_args(
             workspace: workspace_path.clone(),
         });
         embedded_core = core.embedded;
-        // A conversation picked in the history search lands on the picked match.
+        // A conversation picked in the history search lands on the picked match; a session picked
+        // from the empty-query list opens as a plain resume.
         let history_anchor = search
             .as_ref()
-            .filter(|pick| pick.session_id.to_string() == session_id)
+            .filter(|pick| !pick.query.is_empty() && pick.session_id.to_string() == session_id)
             .map(|pick| pick.entry_id);
         let tab = Tab::new_remote(
             initial_tab_id,
@@ -974,9 +976,11 @@ async fn run_with_args(
     let mut tabs = vec![initial_tab];
     tabs[0].app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
     // A match picked in the history search opens its conversation with the search on the query.
-    // The history load moves it to the match once the transcript is laid out.
+    // The history load moves it to the match once the transcript is laid out. A session picked
+    // from the empty-query list opens without a conversation search.
     if let Some(pick) = search.as_ref().filter(|pick| {
-        tabs[0].remote_session_id.as_deref() == Some(pick.session_id.to_string().as_str())
+        !pick.query.is_empty()
+            && tabs[0].remote_session_id.as_deref() == Some(pick.session_id.to_string().as_str())
     }) {
         input::open_transcript_search(&mut tabs[0].app, &pick.query);
     }
@@ -1321,12 +1325,33 @@ async fn run_with_args(
             {
                 match browser.handle_event(terminal_event, &app.keymap.current()) {
                     history_search::BrowserAction::Continue => {}
-                    history_search::BrowserAction::Close => app.history_search = None,
+                    history_search::BrowserAction::Close => {
+                        if tabs[active_tab].history_search_tab {
+                            let mode = hosts.mode(&tabs[active_tab]);
+                            if close_tab_at(
+                                active_tab,
+                                &mut tabs,
+                                &mut active_tab,
+                                mode,
+                                &event_tx,
+                                &mut event_rx,
+                                &mut deferred_events,
+                                &mut next_tab_id,
+                            )
+                            .await?
+                            {
+                                break 'session;
+                            }
+                        } else {
+                            tabs[active_tab].app.history_search = None;
+                        }
+                    }
                     history_search::BrowserAction::Open(pick) => {
                         // The picked session opens in a tab of its own, with its conversation
                         // search on the query and moved to the match; the search stays open here
-                        // for that tab to come back to. A session already open in a tab is shown
-                        // there, with the search open on the query.
+                        // for that tab to come back to. A session picked from the empty-query list
+                        // opens as a plain resume. A session already open in a tab is shown there,
+                        // with the search open on the query.
                         let search_tab = tabs[active_tab].id;
                         let existing = {
                             let host = tabs[active_tab].host.as_deref();
@@ -1339,7 +1364,7 @@ async fn run_with_args(
                             select_tab(&mut tabs, &mut active_tab, position, None);
                             open_search_pick(&mut tabs, search_tab, position, false);
                         } else {
-                            let entry = pick.entry_id;
+                            let anchor = (!pick.query.is_empty()).then_some(pick.entry_id);
                             let session = pick.session_id;
                             tabs[active_tab].app.search_open = Some(pick);
                             let mode = hosts.mode(&tabs[active_tab]);
@@ -1347,7 +1372,7 @@ async fn run_with_args(
                                 &mut tabs,
                                 &mut active_tab,
                                 SessionResumeTarget::Id(session),
-                                Some(entry),
+                                anchor,
                                 &mut next_tab_id,
                                 &event_tx,
                             );
@@ -1401,19 +1426,29 @@ async fn run_with_args(
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
-                    let tab = &mut tabs[active_tab];
-                    if request_guard.holds_back(tab.id, &mut tab.app, &key, Instant::now()) {
-                        continue;
-                    }
-                    if history_search::available(tab)
-                        && prompt_editor_active(&tab.app)
-                        && tab
-                            .app
-                            .keymap
-                            .current()
-                            .matches(&key, keymap::HISTORY_SEARCH)
-                    {
-                        history_search::open(tab, hosts.mode(tab), &event_tx, "");
+                    let open_history = {
+                        let tab = &mut tabs[active_tab];
+                        if request_guard.holds_back(tab.id, &mut tab.app, &key, Instant::now()) {
+                            continue;
+                        }
+                        history_search::available(tab)
+                            && prompt_editor_active(&tab.app)
+                            && tab
+                                .app
+                                .keymap
+                                .current()
+                                .matches(&key, keymap::HISTORY_SEARCH)
+                    };
+                    if open_history {
+                        let mode = hosts.mode(&tabs[active_tab]);
+                        history_search::open_tab(
+                            &mut tabs,
+                            &mut active_tab,
+                            &mut next_tab_id,
+                            mode,
+                            &event_tx,
+                            "",
+                        );
                         continue;
                     }
                     if !Arc::ptr_eq(
@@ -1787,6 +1822,17 @@ async fn run_with_args(
                                     target,
                                     &mut next_tab_id,
                                     &event_tx,
+                                );
+                            }
+                            if let Some(query) = tabs[active_tab].app.pending_history_search.take()
+                            {
+                                history_search::open_tab(
+                                    &mut tabs,
+                                    &mut active_tab,
+                                    &mut next_tab_id,
+                                    mode,
+                                    &event_tx,
+                                    &query,
                                 );
                             }
                         }
@@ -3222,8 +3268,15 @@ async fn run_with_args(
                                 .history_search
                                 .is_some_and(|(start, end)| (start..=end).contains(&mouse.column))
                         {
-                            let tab = &mut tabs[active_tab];
-                            history_search::open(tab, hosts.mode(tab), &event_tx, "");
+                            let mode = hosts.mode(&tabs[active_tab]);
+                            history_search::open_tab(
+                                &mut tabs,
+                                &mut active_tab,
+                                &mut next_tab_id,
+                                mode,
+                                &event_tx,
+                                "",
+                            );
                         } else if mouse.row == last_rows.tab_strip_row
                             && last_rows
                                 .new_tab

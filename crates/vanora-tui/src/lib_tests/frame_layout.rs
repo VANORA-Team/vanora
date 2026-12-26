@@ -143,20 +143,37 @@ async fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
     );
 
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    history_search::open(&mut tab, &mode, &event_tx, "");
+    let mut tabs = vec![tab];
+    let mut active_tab = 0;
+    let mut next_tab_id = 2;
+    assert!(history_search::open_tab(
+        &mut tabs,
+        &mut active_tab,
+        &mut next_tab_id,
+        &mode,
+        &event_tx,
+        "",
+    ));
+    // The search gets its own tab: the original session tab keeps its title, draft and view.
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(active_tab, 1);
+    assert_eq!(tabs[0].app.prompt, "Keep this draft");
+    assert_eq!(tabs[0].title, "Tab 1");
+    assert!(tabs[0].app.history_search.is_none());
+    assert!(tabs[1].history_search_tab);
+    assert!(tabs[1].app.history_search.is_some());
     let mut frame = terminal.get_frame();
-    let drawn = draw(
-        &tab.app,
-        std::slice::from_ref(&tab),
-        0,
-        &mut frame,
-        ImageProtocol::Off,
-    );
-    // The page is the tab's: the tab strip stays above it, the tab is titled after the search,
-    // and the strip has no button to open the search the tab already shows.
+    let drawn = draw(&tabs[1].app, &tabs, 1, &mut frame, ImageProtocol::Off);
+    // The page is the search tab's: the tab strip stays above it, the tab is titled after the
+    // search, and the strip has no button to open the search this tab already shows.
     assert!(drawn.history_search.is_none());
-    assert_eq!(drawn.tabs.len(), 1, "the strip's tabs still take presses");
-    assert_eq!(tab.app.prompt, "Keep this draft");
+    assert_eq!(drawn.tabs.len(), 2, "the strip's tabs still take presses");
+    let mut frame = terminal.get_frame();
+    let drawn = draw(&tabs[0].app, &tabs, 0, &mut frame, ImageProtocol::Off);
+    assert!(
+        drawn.history_search.is_some(),
+        "the original session tab still offers the search button"
+    );
 }
 
 #[test]

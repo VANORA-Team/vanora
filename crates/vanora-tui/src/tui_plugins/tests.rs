@@ -59,6 +59,7 @@ fn make_tab(id: usize, workspace: &Path) -> Tab {
         worker: None,
         interaction_worker: None,
         private_core: false,
+        history_search_tab: false,
     }
 }
 

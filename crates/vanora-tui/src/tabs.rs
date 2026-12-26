@@ -28,15 +28,63 @@ pub(crate) struct Tab {
     /// The conversation runs in a Core this process hosts (`--no-daemon`),
     /// which no other client reaches: closing the tab ends what it started.
     pub(crate) private_core: bool,
+    /// This tab shows the history search page instead of a conversation; it borrows the source
+    /// tab's host and session scope but is not a view of that session.
+    pub(crate) history_search_tab: bool,
 }
 
 impl Tab {
     pub(crate) fn branch_source_id(&self) -> Option<SessionId> {
+        if self.history_search_tab {
+            return None;
+        }
         self.session_id.or_else(|| {
             self.remote_session_id
                 .as_deref()
                 .and_then(|id| id.parse().ok())
         })
+    }
+
+    /// A tab that hosts the history search page opened from `source`, leaving `source` itself
+    /// untouched.
+    pub(crate) fn new_history_search(source: &Tab, id: usize) -> Self {
+        let mut app = App::new(
+            "Remote server",
+            None,
+            "server-configured model",
+            String::new(),
+            source.remote_session_id.clone(),
+        );
+        app.keymap = source.app.keymap.clone();
+        app.remote_access = source.app.remote_access.clone();
+        app.workspace_root = source.app.workspace_root.clone();
+        app.local_core = source.app.local_core;
+        app.host_autocomplete_items = Arc::clone(&source.app.host_autocomplete_items);
+        let (queue_tx, _) = mpsc::unbounded_channel();
+        let (dequeue_tx, _) = mpsc::unbounded_channel();
+        let (setting_tx, _) = mpsc::unbounded_channel();
+        let (cancel_tx, _) = tokio::sync::watch::channel(CancelCommand::Idle);
+        Self {
+            id,
+            title: "Search history".to_owned(),
+            app,
+            autocomplete_root: source.autocomplete_root.clone(),
+            git_branch: source.git_branch.clone(),
+            session_id: None,
+            host: source.host.clone(),
+            remote_workspace: source.remote_workspace.clone(),
+            remote_session_id: source.remote_session_id.clone(),
+            prompt_tx: None,
+            queue_tx,
+            dequeue_tx,
+            setting_tx,
+            remote_interaction_tx: None,
+            cancel_tx,
+            worker: None,
+            interaction_worker: None,
+            private_core: false,
+            history_search_tab: true,
+        }
     }
 
     pub(crate) fn new_remote(
@@ -164,11 +212,14 @@ impl Tab {
                 .local
                 .as_ref()
                 .is_some_and(|local| local.shared.is_none()),
+            history_search_tab: false,
         }
     }
 
     pub(crate) fn is_remote_session(&self, host: Option<&str>, session_id: &str) -> bool {
-        self.host.as_deref() == host && self.remote_session_id.as_deref() == Some(session_id)
+        !self.history_search_tab
+            && self.host.as_deref() == host
+            && self.remote_session_id.as_deref() == Some(session_id)
     }
 
     pub(crate) fn set_session_title(&mut self, name: &str) {
@@ -559,8 +610,9 @@ pub(crate) const IMPORT_LOADING_STATUS: &str = "Importing session…";
 
 /// Opens the conversation search of the tab at `position` on the history search match the tab
 /// `requester` picked, when that tab is the pick's session. The search lands on the match once
-/// the tab is laid out (see `App::pending_search_anchor`). A tab opened for the pick goes back to
-/// the search on Esc at its root; a tab that was already open stays the reader's own.
+/// the tab is laid out (see `App::pending_search_anchor`). A session picked from the empty-query
+/// list opens without a conversation search. A tab opened for the pick goes back to the search on
+/// Esc at its root; a tab that was already open stays the reader's own.
 pub(crate) fn open_search_pick(tabs: &mut [Tab], requester: usize, position: usize, opened: bool) {
     let Some(requesting) = tabs.iter_mut().find(|tab| tab.id == requester) else {
         return;
@@ -575,7 +627,9 @@ pub(crate) fn open_search_pick(tabs: &mut [Tab], requester: usize, position: usi
     if !tab.is_remote_session(host.as_deref(), &pick.session_id.to_string()) {
         return;
     }
-    input::open_transcript_search(&mut tab.app, &pick.query);
+    if !pick.query.is_empty() {
+        input::open_transcript_search(&mut tab.app, &pick.query);
+    }
     if opened {
         tab.app.return_to_search = Some(requester);
     }
@@ -763,10 +817,8 @@ pub(crate) fn place_remote_tab(
             let requester_is_active = tabs[*active_tab].id == requester;
             finish_resume_loading(tabs, requester);
             tabs.push(tab);
-            if history_anchor.is_some() {
-                let position = tabs.len() - 1;
-                open_search_pick(tabs, requester, position, true);
-            }
+            let position = tabs.len() - 1;
+            open_search_pick(tabs, requester, position, true);
             if requester_is_active {
                 *active_tab = tabs.len() - 1;
             }

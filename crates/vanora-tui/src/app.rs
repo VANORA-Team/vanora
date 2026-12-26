@@ -403,6 +403,8 @@ pub(crate) struct App {
     pub(crate) search: Option<TranscriptSearch>,
     /// The standalone project history page displayed in this tab.
     pub(crate) history_search: Option<history_search::Browser>,
+    /// A `/search` query waiting for the event loop to open its own history search tab.
+    pub(crate) pending_history_search: Option<String>,
     /// Set when the search opens before the frame that reports the text it matches against.
     pub(crate) search_pending_refresh: bool,
     /// The search match the last left press landed inside, by index, which the release makes the
@@ -817,6 +819,7 @@ impl App {
             transcript_last_click: None,
             search: None,
             history_search: None,
+            pending_history_search: None,
             search_pending_refresh: false,
             search_match_press: None,
             pending_search_anchor: None,
