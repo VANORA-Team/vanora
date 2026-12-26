@@ -163,7 +163,7 @@ async fn serve(
                             && let Ok(id) = params.session_id.parse()
                             && let Some(session) = active.get(&id)
                         {
-                            session.cancel_prompt();
+                            session.cancel();
                         }
                         continue;
                     }

@@ -68,9 +68,14 @@ settings.
   Saved threads use Vanora session IDs and can be listed and reopened for
   the workspace. Closing a thread detaches it. Deleting a thread removes its
   stored history. Each saved session allows one active ACP writer.
+- **Background work:**
+  Vanora continues by itself when a background command or subagent finishes, or
+  when you answer a question after its turn. The thread shows that work and its
+  approval requests as they happen. A prompt you send meanwhile runs next, and
+  the thread can be reloaded once the work ends.
 - **[Cancellation](https://agentclientprotocol.com/protocol/v1/prompt-turn):**
-  Stopping a turn from the Agent Panel cancels active work
-  and withdraws pending approval requests.
+  Stopping a turn from the Agent Panel cancels active work, including work that
+  Vanora continued by itself, and withdraws pending approval requests.
 
 ## Troubleshooting
 

@@ -76,6 +76,16 @@ impl Client {
             .unwrap_or_else(|error| panic!("invalid ACP stdout frame {frame:?}: {error}"))
     }
 
+    /// The next frame that `wanted` accepts; the ones before it are dropped.
+    async fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let frame = self.next().await;
+            if wanted(&frame) {
+                return frame;
+            }
+        }
+    }
+
     async fn response(&mut self, id: &str) -> (Value, Vec<Value>) {
         let mut updates = Vec::new();
         loop {
@@ -148,6 +158,12 @@ async fn reply(socket: &mut TcpStream, deltas: Vec<Value>, finish: &str) {
     let end = json!({"id":"fixture", "model":"test-model", "choices":[{"index":0,"delta":{}, "finish_reason":finish}]});
     body.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+}
+
+/// Fail a model request in a way that is not worth retrying.
+async fn refuse(socket: &mut TcpStream, message: &str) {
+    let body = json!({"error": {"message": message, "type": "invalid_request_error"}}).to_string();
+    socket.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
 }
 
 fn test_models(root: &Path, listener: &TcpListener) -> std::path::PathBuf {
@@ -489,104 +505,277 @@ async fn editor_approval_rejection_and_cancellation_leave_files_unchanged() {
     client.close_process().await;
 }
 
-/// A question the model asks without waiting can be answered after its turn
-/// has ended: the answer reaches the conversation at once and resumes it,
-/// without the editor sending another prompt.
-#[tokio::test]
-async fn an_answer_given_after_its_turn_resumes_the_conversation() {
-    let project = TempDir::new().unwrap();
-    let home = TempDir::new().unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let models = test_models(project.path(), &listener);
-    // The model calls `ask` directly instead of loading it first.
-    std::fs::create_dir(home.path().join(".vanora")).unwrap();
-    std::fs::write(
-        home.path().join(".vanora/settings.json"),
-        r#"{"toolExposure":"full"}"#,
-    )
-    .unwrap();
-    let mut client = Client::start(home.path(), &models);
-    client.init(json!({"elicitation": {"form": {}}})).await;
-    client
-        .request(
-            "new",
-            "session/new",
-            json!({"cwd":project.path(),"mcpServers":[]}),
-        )
-        .await;
-    let session = client.result("new").await["sessionId"].clone();
-    client
-        .request(
-            "ask",
-            "session/prompt",
-            json!({"sessionId":session,"prompt":[{"type":"text","text":"Ask me for a color"}]}),
-        )
-        .await;
+/// An editor session whose model asks a question without waiting for the
+/// answer, so that answering it after the turn starts a run that no
+/// `session/prompt` asked for.
+struct ResumableSession {
+    client: Client,
+    listener: TcpListener,
+    session: Value,
+    project: TempDir,
+    _home: TempDir,
+}
 
-    // The model asks without waiting for the answer, then ends its turn.
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    request_body(&mut socket).await;
-    reply(
-        &mut socket,
-        vec![tool_delta(
-            "ask-color",
-            "ask",
-            json!({"questions":[{"question":"Which color?"}],"blocking":false}),
-        )],
-        "tool_calls",
-    )
-    .await;
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    request_body(&mut socket).await;
-    reply(
-        &mut socket,
-        vec![json!({"role":"assistant","content":"I asked."})],
-        "stop",
-    )
-    .await;
-
-    // The editor answers only once the turn is over.
-    let mut question = None;
-    let mut done = None;
-    while question.is_none() || done.is_none() {
-        let frame = client.next().await;
-        if frame["method"] == "elicitation/create" {
-            question = Some(frame);
-        } else if frame["id"] == "ask" {
-            done = Some(frame);
-        } else {
-            assert_eq!(frame["method"], "session/update", "{frame}");
+impl ResumableSession {
+    async fn start() -> Self {
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let models = test_models(project.path(), &listener);
+        std::fs::create_dir(home.path().join(".vanora")).unwrap();
+        // The model calls `ask` directly instead of loading it first.
+        for (file, contents) in [
+            ("settings.json", r#"{"toolExposure":"full"}"#),
+            ("permissions.json", r#"{"ask":["Write"]}"#),
+        ] {
+            std::fs::write(home.path().join(".vanora").join(file), contents).unwrap();
+        }
+        let mut client = Client::start(home.path(), &models);
+        client.init(json!({"elicitation": {"form": {}}})).await;
+        client
+            .request(
+                "new",
+                "session/new",
+                json!({"cwd":project.path(),"mcpServers":[]}),
+            )
+            .await;
+        let session = client.result("new").await["sessionId"].clone();
+        Self {
+            client,
+            listener,
+            session,
+            project,
+            _home: home,
         }
     }
-    let done = done.unwrap();
-    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
-    client
-        .send(json!({"jsonrpc":"2.0","id":question.unwrap()["id"],
-            "result":{"action":"accept","content":{"answer0":"blue"}}}))
+
+    async fn prompt(&mut self, id: &str, text: &str) {
+        self.client
+            .request(
+                id,
+                "session/prompt",
+                json!({"sessionId":self.session,"prompt":[{"type":"text","text":text}]}),
+            )
+            .await;
+    }
+
+    /// The model's next request, and the connection that waits for its reply.
+    async fn model_request(&self) -> (Value, TcpStream) {
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), self.listener.accept())
+            .await
+            .expect("the conversation did not call the model")
+            .unwrap();
+        (request_body(&mut socket).await, socket)
+    }
+
+    /// Answer a question once its turn is over. Returns the model request of
+    /// the run this starts, and the message that ended the turn before it.
+    async fn resume(&mut self) -> (TcpStream, Value) {
+        self.prompt("ask", "Ask me for a color").await;
+        let (_, mut socket) = self.model_request().await;
+        reply(
+            &mut socket,
+            vec![tool_delta(
+                "ask-color",
+                "ask",
+                json!({"questions":[{"question":"Which color?"}],"blocking":false}),
+            )],
+            "tool_calls",
+        )
+        .await;
+        let (_, mut socket) = self.model_request().await;
+        reply(
+            &mut socket,
+            vec![json!({"role":"assistant","content":"I asked."})],
+            "stop",
+        )
         .await;
 
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
-        .await
-        .expect("the answer did not resume the conversation")
-        .unwrap();
-    let resumed = request_body(&mut socket).await;
-    assert!(
-        resumed["messages"].to_string().contains("blue"),
-        "{resumed}"
-    );
+        let mut question = None;
+        let mut asked = None;
+        let mut done = None;
+        while question.is_none() || done.is_none() {
+            let frame = self.client.next().await;
+            if frame["method"] == "elicitation/create" {
+                question = Some(frame);
+            } else if frame["id"] == "ask" {
+                done = Some(frame);
+            } else {
+                assert_eq!(frame["method"], "session/update", "{frame}");
+                if frame["params"]["update"]["content"]["text"] == "I asked." {
+                    asked = Some(frame["params"]["update"].clone());
+                }
+            }
+        }
+        let done = done.unwrap();
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        self.client
+            .send(json!({"jsonrpc":"2.0","id":question.unwrap()["id"],
+                "result":{"action":"accept","content":{"answer0":"blue"}}}))
+            .await;
+        let (resumed, socket) = self.model_request().await;
+        assert!(
+            resumed["messages"].to_string().contains("blue"),
+            "{resumed}"
+        );
+        (socket, asked.expect("the turn's last message"))
+    }
+
+    /// Resume the conversation with a run that waits for the editor to allow
+    /// it to write `blue.txt`. Returns the permission request.
+    async fn resume_until_approval(&mut self) -> Value {
+        let (mut socket, _) = self.resume().await;
+        reply(
+            &mut socket,
+            vec![tool_delta(
+                "write-blue",
+                "write",
+                json!({"path":"blue.txt","content":"blue"}),
+            )],
+            "tool_calls",
+        )
+        .await;
+        self.client
+            .until(|frame| frame["method"] == "session/request_permission")
+            .await
+    }
+}
+
+/// A question the model asks without waiting can be answered after its turn
+/// has ended: the answer reaches the conversation at once and resumes it, and
+/// the editor shows the reply, without sending another prompt.
+#[tokio::test]
+async fn an_answer_given_after_its_turn_resumes_the_conversation() {
+    let mut editor = ResumableSession::start().await;
+    let (mut socket, asked) = editor.resume().await;
     reply(
         &mut socket,
         vec![json!({"role":"assistant","content":"Blue it is."})],
         "stop",
     )
     .await;
-    client.close_process().await;
+    let resumed = editor
+        .client
+        .until(|frame| frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .await;
+    let resumed = &resumed["params"]["update"];
+    assert_eq!(resumed["content"]["text"], "Blue it is.");
+    // Nothing the editor shows separates the two replies, so their IDs must.
+    assert!(resumed["messageId"].is_string(), "{resumed}");
+    assert_ne!(resumed["messageId"], asked["messageId"]);
+    editor.client.close_process().await;
+}
+
+/// The editor decides what a run it did not start may do, and a prompt it
+/// sends meanwhile runs after that run instead of being refused.
+#[tokio::test]
+async fn a_prompt_waits_for_a_run_the_editor_did_not_start() {
+    let mut editor = ResumableSession::start().await;
+    let permission = editor.resume_until_approval().await;
+    editor.prompt("next", "Start the next task").await;
+    editor
+        .client
+        .send(json!({"jsonrpc":"2.0","id":permission["id"],
+            "result":{"outcome":{"outcome":"selected","optionId":"once"}}}))
+        .await;
+
+    let (resumed, mut socket) = editor.model_request().await;
+    assert!(
+        !resumed.to_string().contains("Start the next task"),
+        "{resumed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(editor.project.path().join("blue.txt")).unwrap(),
+        "blue"
+    );
+    reply(&mut socket, vec![json!({"content":"Saved."})], "stop").await;
+    let (next, mut socket) = editor.model_request().await;
+    assert!(next.to_string().contains("Start the next task"), "{next}");
+    reply(&mut socket, vec![json!({"content":"Started."})], "stop").await;
+
+    let (done, updates) = editor.client.response("next").await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    let text = updates
+        .iter()
+        .filter(|record| record["update"]["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|record| record["update"]["content"]["text"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(text, ["Saved.", "Started."]);
+    editor.client.close_process().await;
+}
+
+/// The editor learns why a run failed: from the reply to the prompt that
+/// started it, or in the thread when no prompt did.
+#[tokio::test]
+async fn a_failed_run_tells_the_editor_why() {
+    let mut editor = ResumableSession::start().await;
+    let (mut socket, _) = editor.resume().await;
+    refuse(&mut socket, "The fixture refuses the answer").await;
+    let failure = editor
+        .client
+        .until(|frame| frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .await;
+    assert!(
+        failure
+            .to_string()
+            .contains("The fixture refuses the answer"),
+        "{failure}"
+    );
+
+    editor.prompt("prompt", "Carry on").await;
+    let (_, mut socket) = editor.model_request().await;
+    refuse(&mut socket, "The fixture refuses the prompt").await;
+    let (done, _) = editor.client.response("prompt").await;
+    assert!(
+        done["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("The fixture refuses the prompt")),
+        "{done}"
+    );
+    editor.client.close_process().await;
+}
+
+/// Cancelling stops the run in progress even when no prompt started it, and
+/// drops a prompt that waits for that run.
+#[tokio::test]
+async fn cancel_stops_a_run_the_editor_did_not_start() {
+    let mut editor = ResumableSession::start().await;
+    for prompt_waits in [false, true] {
+        editor.resume_until_approval().await;
+        if prompt_waits {
+            editor.prompt("waiting", "Never start this").await;
+        }
+        let session = editor.session.clone();
+        editor
+            .client
+            .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}))
+            .await;
+        if prompt_waits {
+            let done = editor.client.until(|frame| frame["id"] == "waiting").await;
+            assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
+        } else {
+            editor
+                .client
+                .until(|frame| {
+                    let update = &frame["params"]["update"];
+                    update["status"] == "failed"
+                        && update["toolCallId"]
+                            .as_str()
+                            .is_some_and(|id| id.ends_with("write-blue"))
+                })
+                .await;
+        }
+
+        editor.prompt("after", "Carry on").await;
+        let (after, mut socket) = editor.model_request().await;
+        assert!(after.to_string().contains("Carry on"), "{after}");
+        assert!(!after.to_string().contains("Never start this"), "{after}");
+        reply(&mut socket, vec![json!({"content":"Carrying on."})], "stop").await;
+        let done = editor.client.until(|frame| frame["id"] == "after").await;
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        assert!(!editor.project.path().join("blue.txt").exists());
+    }
+    editor.client.close_process().await;
 }
 
 /// A call that waits for an answer fails when the editor declines the form or

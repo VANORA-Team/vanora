@@ -29,6 +29,10 @@ pub(super) struct TurnEvents {
     client: ClientFeatures,
     tools: BTreeMap<String, String>,
     turn_id: crate::runtime::SessionId,
+    /// The assistant message being streamed. A run that starts by itself can
+    /// follow another reply with nothing shown between them, so a client
+    /// needs the ID to keep the two apart.
+    message_id: crate::runtime::SessionId,
     streamed_text: bool,
     streamed_thought: bool,
     stop_reason: Option<&'static str>,
@@ -52,6 +56,7 @@ impl TurnEvents {
             client,
             tools: BTreeMap::new(),
             turn_id: crate::runtime::SessionId::new(),
+            message_id: crate::runtime::SessionId::new(),
             streamed_text: false,
             streamed_thought: false,
             stop_reason: None,
@@ -70,21 +75,24 @@ impl TurnEvents {
                 self.streamed_thought = false;
             }
             AgentEvent::MessageStart { message } if message["role"] == "assistant" => {
+                self.message_id = crate::runtime::SessionId::new();
                 self.streamed_text = false;
                 self.streamed_thought = false;
             }
             AgentEvent::TextDelta { text } if !text.is_empty() => {
                 self.streamed_text = true;
-                return vec![chunk("agent_message_chunk", &text)];
+                let id = self.message_id.to_string();
+                return vec![message_chunk("agent_message_chunk", &text, &id)];
             }
             AgentEvent::AssistantStream {
                 event: AssistantStreamEvent::ThinkingDelta { delta, .. },
             } if !delta.is_empty() => {
                 self.streamed_thought = true;
-                return vec![chunk("agent_thought_chunk", &delta)];
+                let id = self.message_id.to_string();
+                return vec![message_chunk("agent_thought_chunk", &delta, &id)];
             }
             AgentEvent::MessageEnd { message } if message["role"] == "assistant" => {
-                return message_chunks(&message, None)
+                return message_chunks(&message, &self.message_id.to_string())
                     .into_iter()
                     .filter(|update| {
                         (update["sessionUpdate"] == "agent_message_chunk" && !self.streamed_text)
@@ -219,9 +227,16 @@ impl TurnEvents {
             }
             AgentEvent::TurnEnd {
                 stop_reason,
+                error_message,
                 tool_calls: 0,
                 ..
             } => {
+                // A failed turn can be followed by a successful retry.
+                self.error = (stop_reason.as_deref() == Some("error")).then(|| {
+                    error_message
+                        .filter(|message| !message.is_empty())
+                        .unwrap_or_else(|| "the model request failed".to_owned())
+                });
                 self.stop_reason = match stop_reason.as_deref() {
                     Some("length" | "max_tokens" | "max_output_tokens") => Some("max_tokens"),
                     Some("refusal" | "content_filter") => Some("refusal"),
@@ -250,6 +265,30 @@ impl TurnEvents {
             stop_reason: if cancelled { "cancelled" } else { stop },
             error: self.error.take(),
         }
+    }
+
+    /// The updates that end a run no prompt of the client's started. No reply
+    /// reports how it ended, so they also say that it failed.
+    pub(super) fn settle(&mut self, error: Option<&str>) -> Vec<Value> {
+        let TurnCompletion {
+            mut updates,
+            stop_reason,
+            error: reported,
+        } = self.complete(false);
+        if stop_reason != "cancelled"
+            && let Some(error) = reported.as_deref().or(error)
+        {
+            updates.push(if self.client.notices {
+                json!({"sessionUpdate": "notice", "severity": "error", "title": "Vanora", "description": error})
+            } else {
+                message_chunk(
+                    "agent_message_chunk",
+                    &format!("Vanora could not continue: {error}"),
+                    &crate::runtime::SessionId::new().to_string(),
+                )
+            });
+        }
+        updates
     }
 
     pub(super) fn interaction(
@@ -399,7 +438,11 @@ impl TurnEvents {
                 }
             }
             InteractionKind::Question { question, .. } => Interaction {
-                updates: vec![chunk("agent_message_chunk", question)],
+                updates: vec![message_chunk(
+                    "agent_message_chunk",
+                    question,
+                    &format!("vanora-interaction-{}", request.id),
+                )],
                 call: None,
             },
             _ => Interaction {
@@ -590,7 +633,7 @@ pub(super) fn replay(
             "message" => {
                 let message_id = entry.id.to_string();
                 let message = crate::runtime::session_message_event_value(entry)?;
-                updates.extend(message_chunks(&message, Some(&message_id)));
+                updates.extend(message_chunks(&message, &message_id));
                 if message["role"] == "assistant" {
                     for block in message["content"].as_array().into_iter().flatten() {
                         if matches!(block["type"].as_str(), Some("toolCall" | "tool_call"))
@@ -654,27 +697,21 @@ pub(super) fn replay(
     Ok(updates)
 }
 
-fn message_chunks(message: &Value, id: Option<&str>) -> Vec<Value> {
+fn message_chunks(message: &Value, id: &str) -> Vec<Value> {
     let mut updates = Vec::new();
     let update = match message["role"].as_str() {
         Some("user") => "user_message_chunk",
         Some("assistant") => "agent_message_chunk",
         _ => return updates,
     };
-    let with_id = |mut chunk: Value| {
-        if let Some(id) = id {
-            chunk["messageId"] = json!(id);
-        }
-        chunk
-    };
     if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
-        updates.push(with_id(chunk(update, text)));
+        updates.push(message_chunk(update, text, id));
     }
     for block in message["content"].as_array().into_iter().flatten() {
         match block["type"].as_str() {
             Some("text") => {
                 if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
-                    updates.push(with_id(chunk(update, text)));
+                    updates.push(message_chunk(update, text, id));
                 }
             }
             Some("thinking") if update == "agent_message_chunk" => {
@@ -683,11 +720,11 @@ fn message_chunks(message: &Value, id: Option<&str>) -> Vec<Value> {
                     .or_else(|| block["text"].as_str())
                     .filter(|thought| !thought.is_empty())
                 {
-                    updates.push(with_id(chunk("agent_thought_chunk", thought)));
+                    updates.push(message_chunk("agent_thought_chunk", thought, id));
                 }
             }
             Some("image") if block["data"].is_string() && block["mimeType"].is_string() => {
-                updates.push(with_id(json!({"sessionUpdate": update, "content": {"type": "image", "data": block["data"], "mimeType": block["mimeType"]}})));
+                updates.push(json!({"sessionUpdate": update, "messageId": id, "content": {"type": "image", "data": block["data"], "mimeType": block["mimeType"]}}));
             }
             _ => {}
         }
@@ -803,8 +840,9 @@ fn permission_option(id: &str, name: &str, kind: &str) -> Value {
     json!({"optionId": id, "name": name, "kind": kind})
 }
 
-fn chunk(update: &str, text: &str) -> Value {
-    json!({"sessionUpdate": update, "content": text_block(text)})
+/// Part of the message `id`. A client starts a new message when the ID changes.
+fn message_chunk(update: &str, text: &str, id: &str) -> Value {
+    json!({"sessionUpdate": update, "messageId": id, "content": text_block(text)})
 }
 
 fn tool_text(text: &str) -> Value {
