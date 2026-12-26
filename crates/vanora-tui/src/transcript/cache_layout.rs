@@ -172,10 +172,12 @@ impl CachedBlock {
     }
     /// The block a local notice paints at byte `offset` of the text.
     ///
-    /// It covers no text, so the blocks around it keep the ranges the parser gave them.
+    /// It covers no text, so the blocks around it keep the ranges the parser gave them, while
+    /// preserving the parse checkpoint at `offset` for tail refreshes and region splices.
     pub(crate) fn notice(
         rows: Vec<Line<'static>>,
         offset: usize,
+        state: &TranscriptParseState,
         key: &RenderKey,
         is_last: bool,
     ) -> Self {
@@ -195,19 +197,19 @@ impl CachedBlock {
             line_band,
             mappings,
             links,
-            markdown_before: MarkdownLayout::default(),
-            in_markdown_before: false,
-            in_user_message_band_before: false,
-            carried_style_before: CarriedStyle::default(),
+            markdown_before: state.markdown.clone(),
+            in_markdown_before: state.in_markdown,
+            in_user_message_band_before: state.in_user_message_band,
+            carried_style_before: state.carried_style,
             tools: Vec::new(),
             streaming_tool: None,
             live_bash_revision: 0,
             expanded: false,
             focused: false,
             hide_thinking: key.hide_thinking,
-            thinking_before: ThinkingParsePoint::default(),
+            thinking_before: state.thinking,
             thinking_run: None,
-            summary_card_before: None,
+            summary_card_before: state.summary_card,
             summary_card: None,
             notice: true,
         }

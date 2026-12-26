@@ -5,20 +5,37 @@ use super::*;
 use vanora_tui_sdk::markdown::RowMapping;
 
 impl Transcript {
-    /// Parses the transcript text between `from` and `limit` into cached blocks.
+    /// All local notices clamped to `text.len()` and sorted by offset, keeping arrival order for
+    /// ties.
+    pub(super) fn sorted_notices(&self) -> Vec<(usize, &StreamNotice)> {
+        let len = self.text.len();
+        let mut notices = self
+            .stream_notices
+            .iter()
+            .map(|notice| (notice.offset.min(len), notice))
+            .collect::<Vec<_>>();
+        notices.sort_by_key(|(offset, _)| *offset);
+        notices
+    }
+
+    /// Parses the transcript text between `from` and `limit` into cached blocks, interleaving the
+    /// exact local `notices` owned by this range.
     ///
     /// `split_blank_lines` ends a block at every markdown cut, a blank line outside a fence or a
     /// line inside one, which is what makes a streamed segment re-parse one block per frame
     /// instead of whole: the settled blocks are retained and only the block after the last cut is
     /// parsed again.
-    pub(crate) fn parse_transcript_blocks(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn parse_transcript_blocks_with_notices(
         &self,
         text: &str,
         from: usize,
         limit: usize,
+        notices: &[(usize, &StreamNotice)],
         state: &mut TranscriptParseState,
         key: &RenderKey,
         split_blank_lines: bool,
+        is_last: bool,
     ) -> Vec<CachedBlock> {
         let limit = limit.min(text.len());
         if from > limit {
@@ -26,13 +43,6 @@ impl Transcript {
         }
         // A local notice is a block of its own at the point of the text it was recorded at, so
         // the text is parsed up to each of them in turn.
-        let mut notices = self
-            .stream_notices
-            .iter()
-            .map(|notice| (notice.offset, notice))
-            .filter(|(offset, _)| *offset >= from && *offset <= limit)
-            .collect::<Vec<_>>();
-        notices.sort_by_key(|(offset, _)| *offset);
         if notices.is_empty() {
             return self.parse_transcript_range(
                 text,
@@ -41,12 +51,13 @@ impl Transcript {
                 state,
                 key,
                 split_blank_lines,
-                true,
+                is_last,
             );
         }
         let mut blocks = Vec::new();
         let mut segment = from;
-        for (offset, notice) in notices {
+        for &(offset, notice) in notices {
+            let offset = offset.clamp(segment, limit);
             let range = self.parse_transcript_range(
                 text,
                 segment,
@@ -58,23 +69,30 @@ impl Transcript {
             );
             blocks.extend(range);
             let rows = notice_rows(notice.foreground, &notice.message, key.width);
-            blocks.push(CachedBlock::notice(rows, offset, key, offset == limit));
+            blocks.push(CachedBlock::notice(rows, offset, state, key, false));
             segment = offset;
         }
-        blocks.extend(self.parse_transcript_range(
+        let tail = self.parse_transcript_range(
             text,
             segment,
             limit,
             state,
             key,
             split_blank_lines,
-            true,
-        ));
+            is_last,
+        );
+        if tail.is_empty() {
+            if is_last && let Some(last) = blocks.last_mut() {
+                last.set_lines(key.width, true);
+            }
+        } else {
+            blocks.extend(tail);
+        }
         blocks
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn parse_transcript_range(
+    pub(super) fn parse_transcript_range(
         &self,
         text: &str,
         from: usize,
@@ -92,6 +110,52 @@ impl Transcript {
         let mut open: Option<OpenBlock> = None;
         let mut offset = from;
         while offset < limit {
+            if state
+                .thinking
+                .current
+                .is_some_and(|run| !key.shows_thinking_content(run))
+            {
+                // A notice or incremental cut interrupted a collapsed thinking run after its label
+                // was painted. Suppress the rest of the run until its end marker arrives.
+                let rest = &text[offset..limit];
+                match rest.find(THINKING_END_MARKER) {
+                    Some(end) => {
+                        let start = transcript_block_start(&open, state);
+                        let atom_end = offset + end + THINKING_END_MARKER.len();
+                        let mut atom =
+                            TranscriptAtom::new(offset, atom_end, TranscriptBlockKind::Thinking);
+                        atom.summary_card = state.summary_card;
+                        state.thinking.current = None;
+                        state.in_markdown = false;
+                        state.markdown = MarkdownLayout::default();
+                        push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                        offset = atom_end;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if state
+                .summary_card
+                .is_some_and(|card| !key.shows_summary_card_content(card))
+            {
+                let rest = &text[offset..limit];
+                match rest.find(SUMMARY_CARD_END_MARKER) {
+                    Some(end) => {
+                        let start = transcript_block_start(&open, state);
+                        let atom_end = offset + end + SUMMARY_CARD_END_MARKER.len();
+                        let atom =
+                            TranscriptAtom::new(offset, atom_end, TranscriptBlockKind::RawText);
+                        state.summary_card = None;
+                        state.in_markdown = false;
+                        state.markdown = MarkdownLayout::default();
+                        push_transcript_atom(&mut blocks, &mut open, start, atom, state, key);
+                        offset = atom_end;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
             let content_width = transcript_content_width(key.width, state.in_user_message_band);
             let rest = &text[offset..limit];
             let marker = next_transcript_marker(rest);
@@ -412,8 +476,8 @@ impl Transcript {
                     let run = state.thinking.runs;
                     state.thinking.runs += 1;
                     atom.thinking_run = Some(run);
+                    state.thinking.current = Some(run);
                     if key.shows_thinking_content(run) {
-                        state.thinking.current = Some(run);
                         atom.text_end = marker_start + THINKING_START_MARKER.len();
                     } else {
                         // A collapsed run renders as one row, so the whole run is consumed here.
@@ -424,12 +488,16 @@ impl Transcript {
                         let after_start = &marker_rest[THINKING_START_MARKER.len()..];
                         atom.text_end = match after_start.find(THINKING_END_MARKER) {
                             Some(end) => {
+                                state.thinking.current = None;
+                                state.in_markdown = false;
+                                state.markdown = MarkdownLayout::default();
                                 marker_start
                                     + THINKING_START_MARKER.len()
                                     + end
                                     + THINKING_END_MARKER.len()
                             }
-                            // Still streaming: the row stands in for the run received so far.
+                            // Still streaming or split by a notice: keep `state.thinking.current`
+                            // open so the rest of the run after `limit` stays hidden.
                             None => limit,
                         };
                     }
@@ -474,10 +542,16 @@ impl Transcript {
                             // A collapsed card renders as its label and one summary row, so the
                             // whole card is consumed here.
                             atom.summary_card = Some(card.id);
+                            state.summary_card = Some(card.id);
                             atom.append(&summary_card_collapsed_rows(&card, &key.tool_details_key));
                             let after_marker = &text[atom.text_end..limit];
                             atom.text_end = match after_marker.find(SUMMARY_CARD_END_MARKER) {
-                                Some(end) => atom.text_end + end + SUMMARY_CARD_END_MARKER.len(),
+                                Some(end) => {
+                                    state.summary_card = None;
+                                    state.in_markdown = false;
+                                    state.markdown = MarkdownLayout::default();
+                                    atom.text_end + end + SUMMARY_CARD_END_MARKER.len()
+                                }
                                 None => limit,
                             };
                         }

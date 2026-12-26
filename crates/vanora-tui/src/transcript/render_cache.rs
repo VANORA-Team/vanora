@@ -2,6 +2,23 @@
 
 use super::*;
 
+fn ends_with_blank_row(block: &CachedBlock) -> bool {
+    block
+        .content
+        .rows
+        .last()
+        .is_some_and(widgets::text::is_blank_row)
+}
+
+/// Whether the last transcript block before `index` (ignoring local notices, whose frame rows do
+/// not alter the text stream's newline state) ended on a blank row.
+fn accumulated_ends_with_newline_before(blocks: &[CachedBlock], index: usize) -> bool {
+    blocks[..index]
+        .iter()
+        .rfind(|block| !block.notice)
+        .is_some_and(ends_with_blank_row)
+}
+
 /// Whether every notice the layout was built with is still a block of its own.
 ///
 /// A notice falls between the blocks the parser settled. One inside a block the layout kept
@@ -42,7 +59,8 @@ impl Transcript {
             toggled_summary_cards: &toggled_summary_cards,
             tool_details_key,
         };
-        let key = RenderKey::new(&request);
+        let mut key = RenderKey::new(&request);
+        key.notices = self.notice_offsets();
         self.refresh_render_cache(&key);
         let cache = self.layout.borrow();
         let cache = cache.as_ref().expect("render cache was refreshed");
@@ -241,15 +259,18 @@ impl Transcript {
 
     pub(crate) fn build_render_cache(&self, key: &RenderKey) -> TranscriptLayout {
         let mut state = TranscriptParseState::default();
-        let blocks = self.parse_transcript_blocks(
+        let notices = self.sorted_notices();
+        let blocks = self.parse_transcript_blocks_with_notices(
             &self.text,
             0,
             self.text.len(),
+            &notices,
             &mut state,
             key,
             // A full build reads the whole text once; a later tail refresh splits the streamed
             // segment it re-parses.
             false,
+            true,
         );
         let mut cache = TranscriptLayout {
             key: key.clone(),
@@ -300,20 +321,21 @@ impl Transcript {
             carried_style: cache.carried_style,
             thinking: cache.thinking,
             summary_card: cache.summary_card,
-            accumulated_ends_with_newline: cache.blocks.last().is_some_and(|block| {
-                block
-                    .content
-                    .rows
-                    .last()
-                    .is_some_and(widgets::text::is_blank_row)
-            }),
+            accumulated_ends_with_newline: accumulated_ends_with_newline_before(
+                &cache.blocks,
+                cache.blocks.len(),
+            ),
         };
-        let tail = self.parse_transcript_blocks(
+        let kept_notices = cache.blocks.iter().filter(|block| block.notice).count();
+        let notices = self.sorted_notices();
+        let tail = self.parse_transcript_blocks_with_notices(
             &self.text,
             consumed,
             self.text.len(),
+            notices.get(kept_notices..).unwrap_or(&[]),
             &mut state,
             key,
+            true,
             true,
         );
         if kept > 0
@@ -579,13 +601,6 @@ impl Transcript {
     ) -> bool {
         /// How many cached blocks past the stretch the parse may go to line up again.
         const MAX_EXTRA_BLOCKS: usize = 8;
-        let ends_with_blank_row = |block: &CachedBlock| {
-            block
-                .content
-                .rows
-                .last()
-                .is_some_and(widgets::text::is_blank_row)
-        };
         let state_before =
             |block: &CachedBlock, accumulated_ends_with_newline: bool| TranscriptParseState {
                 markdown: block.markdown_before.clone(),
@@ -597,12 +612,14 @@ impl Transcript {
                 summary_card: block.summary_card_before,
                 accumulated_ends_with_newline,
             };
-        let starts_closed = first
-            .checked_sub(1)
-            .and_then(|previous| cache.blocks.get(previous))
-            .is_some_and(ends_with_blank_row);
+        let starts_closed = accumulated_ends_with_newline_before(&cache.blocks, first);
         let mut start = cache.blocks[first].text_start;
         let mut state = state_before(&cache.blocks[first], starts_closed);
+        let notices = self.sorted_notices();
+        let mut notice_cursor = cache.blocks[..first]
+            .iter()
+            .filter(|block| block.notice)
+            .count();
         let mut parsed: Vec<CachedBlock> = Vec::new();
         for _ in 0..=MAX_EXTRA_BLOCKS {
             let Some(next) = cache.blocks.get(end) else {
@@ -615,15 +632,22 @@ impl Transcript {
             if limit >= self.text.len() || !ends_with_blank_row(&cache.blocks[end - 1]) {
                 return false;
             }
-            let mut blocks =
-                self.parse_transcript_blocks(&self.text, start, limit, &mut state, key, true);
-            if blocks.last().is_some_and(ends_with_blank_row)
-                && let Some(last) = blocks.last_mut()
-            {
-                // The parse stopped at `limit`, so it wrapped its last block as the transcript's
-                // last; blocks follow it here.
-                last.set_lines(key.width, false);
-            }
+            let notices_until_end = cache.blocks[..end]
+                .iter()
+                .filter(|block| block.notice)
+                .count();
+            let region_notices = notices.get(notice_cursor..notices_until_end).unwrap_or(&[]);
+            let blocks = self.parse_transcript_blocks_with_notices(
+                &self.text,
+                start,
+                limit,
+                region_notices,
+                &mut state,
+                key,
+                true,
+                false,
+            );
+            notice_cursor = notices_until_end;
             parsed.extend(blocks);
             let next = &cache.blocks[end];
             let closed = parsed.last().is_some_and(ends_with_blank_row);
@@ -645,7 +669,10 @@ impl Transcript {
                 // The parse stopped inside a block, which is parsed again from its start
                 // together with the next cached block.
                 start = open.text_start;
-                let open_starts_closed = parsed.last().map_or(starts_closed, ends_with_blank_row);
+                let open_starts_closed = parsed
+                    .iter()
+                    .rfind(|block| !block.notice)
+                    .map_or(starts_closed, ends_with_blank_row);
                 state = state_before(&open, open_starts_closed);
             } else {
                 start = limit;
@@ -657,16 +684,9 @@ impl Transcript {
 
     /// Renders block `index` again from its own text range, with the parse state it started from.
     fn rerender_cached_block(&self, cache: &mut TranscriptLayout, index: usize, key: &RenderKey) {
-        let accumulated_ends_with_newline = index
-            .checked_sub(1)
-            .and_then(|previous| cache.blocks.get(previous))
-            .is_some_and(|block| {
-                block
-                    .content
-                    .rows
-                    .last()
-                    .is_some_and(widgets::text::is_blank_row)
-            });
+        debug_assert!(!cache.blocks[index].notice);
+        let accumulated_ends_with_newline =
+            accumulated_ends_with_newline_before(&cache.blocks, index);
         let rendered =
             self.render_cached_block(&cache.blocks[index], key, accumulated_ends_with_newline);
         let is_last = index + 1 == cache.blocks.len();
@@ -730,12 +750,13 @@ impl Transcript {
             summary_card: block.summary_card_before,
             accumulated_ends_with_newline,
         };
-        let blocks = self.parse_transcript_blocks(
+        let blocks = self.parse_transcript_range(
             &self.text,
             block.text_start,
             block.text_end,
             &mut state,
             key,
+            false,
             false,
         );
         let mut content = BlockRows::default();

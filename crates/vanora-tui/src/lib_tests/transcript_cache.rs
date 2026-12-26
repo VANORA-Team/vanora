@@ -2288,3 +2288,286 @@ fn prepending_history_preserves_and_renumbers_bash_blocks() {
         "each box keeps its own command and output: {texts:?}"
     );
 }
+
+#[test]
+fn stream_notice_mid_thinking_preserves_thinking_style_folding_and_adjacent_cards() {
+    init_test_theme();
+    let render = |app: &App| -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+        let key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
+        let request = conversation_request(app, 80, &key);
+        app.transcript.with_rendered(&request, |rendered| {
+            let rows = (0..rendered.line_count())
+                .map(|index| rendered.line(index).clone())
+                .collect::<Vec<_>>();
+            (rows, rendered.thinking_hit_lines().to_vec())
+        })
+    };
+    let thinking_fg = theme::fg("thinkingText").fg;
+    let prose_fg = theme::fg("text").fg;
+    let span_for = |rows: &[Line<'static>], row_needle: &str, span_needle: &str| {
+        let row = rows
+            .iter()
+            .find(|line| line_text(line).contains(row_needle))
+            .unwrap_or_else(|| {
+                let texts = rows.iter().map(line_text).collect::<Vec<_>>();
+                panic!("row containing {row_needle:?} missing: {texts:?}")
+            });
+        row.spans
+            .iter()
+            .find(|span| span.content.contains(span_needle))
+            .unwrap_or_else(|| panic!("span {span_needle:?} missing in row {row:?}"))
+            .clone()
+    };
+
+    // 1. Mid-thinking /goal notice keeps gray italic Markdown thinking style and hit lines.
+    let mut app = test_app_with_active_goal();
+    app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    });
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "First **bold** thought.".to_owned(),
+        },
+    });
+    let _ = render(&app);
+    assert!(handle_tui_goal_command(&mut app, None, "/goal"));
+    let _ = render(&app);
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: " Second **bold** thought.\n\nStill thinking.".to_owned(),
+        },
+    });
+
+    // Check during streaming before ThinkingEnd, then again after ThinkingEnd + final reply.
+    let (streaming_rows, streaming_hits) = render(&app);
+    let second_streaming = span_for(&streaming_rows, "Second", "Second");
+    assert_eq!(
+        second_streaming.style.fg, thinking_fg,
+        "{second_streaming:?}"
+    );
+    assert!(
+        second_streaming
+            .style
+            .add_modifier
+            .contains(Modifier::ITALIC),
+        "{second_streaming:?}"
+    );
+    let second_bold = span_for(&streaming_rows, "Second", "bold");
+    assert_eq!(second_bold.style.fg, thinking_fg, "{second_bold:?}");
+    assert!(
+        second_bold.style.add_modifier.contains(Modifier::BOLD),
+        "Markdown formatting continues after a notice: {second_bold:?}"
+    );
+    assert!(
+        !line_text(
+            streaming_rows
+                .iter()
+                .find(|line| line_text(line).contains("Second"))
+                .unwrap()
+        )
+        .contains("**"),
+        "raw markdown delimiters should not leak after a notice"
+    );
+    let still_streaming = span_for(&streaming_rows, "Still thinking.", "Still thinking.");
+    assert_eq!(still_streaming.style.fg, thinking_fg, "{still_streaming:?}");
+    assert!(
+        still_streaming
+            .style
+            .add_modifier
+            .contains(Modifier::ITALIC),
+        "{still_streaming:?}"
+    );
+    let streaming_texts = streaming_rows.iter().map(line_text).collect::<Vec<_>>();
+    let first_row = streaming_texts
+        .iter()
+        .position(|line| line.contains("First"))
+        .unwrap();
+    let goal_row = streaming_texts
+        .iter()
+        .position(|line| line.contains("Objective: Ship /goal"))
+        .unwrap();
+    let second_row = streaming_texts
+        .iter()
+        .position(|line| line.contains("Second"))
+        .unwrap();
+    let still_row = streaming_texts
+        .iter()
+        .position(|line| line.contains("Still thinking."))
+        .unwrap();
+    assert!(first_row < goal_row && goal_row < second_row && second_row < still_row);
+    assert!(
+        streaming_hits.contains(&(0, first_row)),
+        "{streaming_hits:?}"
+    );
+    assert!(
+        streaming_hits.contains(&(0, second_row)),
+        "{streaming_hits:?}"
+    );
+    assert!(
+        streaming_hits.contains(&(0, still_row)),
+        "{streaming_hits:?}"
+    );
+    assert!(
+        !streaming_hits.iter().any(|(_, row)| *row == goal_row),
+        "notice rows must not be clickable thinking rows: {streaming_hits:?}"
+    );
+
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::ThinkingEnd {
+            content_index: 0,
+            content: "First **bold** thought. Second **bold** thought.\n\nStill thinking."
+                .to_owned(),
+        },
+    });
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "Visible reply.".to_owned(),
+    });
+    let (expanded_rows, _) = render(&app);
+    let reply_span = span_for(&expanded_rows, "Visible reply.", "Visible reply.");
+    assert_eq!(reply_span.style.fg, prose_fg, "{reply_span:?}");
+    assert!(
+        !reply_span.style.add_modifier.contains(Modifier::ITALIC),
+        "{reply_span:?}"
+    );
+
+    // 2. Collapsing the thinking run hides both halves without hiding the /goal notice, and
+    // expanding restores the exact output of a fresh layout build.
+    app.toggled_thinking_runs.insert(0);
+    let (collapsed_rows, _) = render(&app);
+    let collapsed_text = collapsed_rows
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        collapsed_text.matches("Thinking…").count(),
+        1,
+        "{collapsed_text}"
+    );
+    assert!(
+        collapsed_text.contains("Objective: Ship /goal"),
+        "{collapsed_text}"
+    );
+    assert!(
+        collapsed_text.contains("Visible reply."),
+        "{collapsed_text}"
+    );
+    assert!(!collapsed_text.contains("First"), "{collapsed_text}");
+    assert!(!collapsed_text.contains("Second"), "{collapsed_text}");
+    assert!(
+        !collapsed_text.contains("Still thinking."),
+        "{collapsed_text}"
+    );
+
+    app.toggled_thinking_runs.remove(&0);
+    let (reexpanded_rows, _) = render(&app);
+    app.transcript.drop_render_cache();
+    let (fresh_rows, _) = render(&app);
+    assert_eq!(reexpanded_rows, fresh_rows);
+
+    // 3. Streaming thinking while hide_thinking is active never leaks deltas after a /goal notice.
+    let mut hidden_app = test_app_with_active_goal();
+    hidden_app.show_thinking_blocks = false;
+    hidden_app.handle_agent_event(AgentEvent::AgentStart);
+    hidden_app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    });
+    hidden_app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "Hidden part one.".to_owned(),
+        },
+    });
+    let _ = render(&hidden_app);
+    assert!(handle_tui_goal_command(&mut hidden_app, None, "/goal"));
+    let _ = render(&hidden_app);
+    hidden_app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: " Hidden part two.".to_owned(),
+        },
+    });
+    let (hidden_streaming_rows, _) = render(&hidden_app);
+    let hidden_streaming_text = hidden_streaming_rows
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        hidden_streaming_text.matches("Thinking…").count(),
+        1,
+        "{hidden_streaming_text}"
+    );
+    assert_eq!(
+        hidden_streaming_text
+            .matches("Objective: Ship /goal")
+            .count(),
+        1,
+        "{hidden_streaming_text}"
+    );
+    assert!(
+        !hidden_streaming_text.contains("Hidden part one.")
+            && !hidden_streaming_text.contains("Hidden part two."),
+        "collapsed thinking must not leak across a notice: {hidden_streaming_text}"
+    );
+    hidden_app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::ThinkingEnd {
+            content_index: 0,
+            content: "Hidden part one. Hidden part two.".to_owned(),
+        },
+    });
+    hidden_app.handle_agent_event(AgentEvent::TextDelta {
+        text: "After hidden thinking.".to_owned(),
+    });
+    let (hidden_done_rows, _) = render(&hidden_app);
+    let hidden_done_text = hidden_done_rows
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        hidden_done_text.contains("After hidden thinking."),
+        "{hidden_done_text}"
+    );
+    assert!(
+        !hidden_done_text.contains("Hidden part"),
+        "{hidden_done_text}"
+    );
+
+    // 4. Updating or expanding a tool card immediately after a /goal notice does not duplicate it.
+    let mut tool_app = test_app_with_active_goal();
+    assert!(handle_tui_goal_command(&mut tool_app, None, "/goal"));
+    let _ = render(&tool_app);
+    tool_app.handle_agent_event(AgentEvent::ToolCallStart {
+        id: "call-1".to_owned(),
+        name: "bash".to_owned(),
+        input: json!({"command": "echo hi"}),
+        arguments_error: None,
+    });
+    let _ = render(&tool_app);
+    tool_app.handle_agent_event(AgentEvent::ToolCallEnd {
+        id: "call-1".to_owned(),
+        name: "bash".to_owned(),
+        content: "hi\n".to_owned(),
+        is_error: false,
+        duration_ms: Some(10),
+        details: None,
+    });
+    let _ = render(&tool_app);
+    let detail_id = tool_app.transcript.call_detail_ids["call-1"];
+    tool_app.expanded_tool_details.insert(detail_id);
+    let (tool_rows, _) = render(&tool_app);
+    let tool_text = tool_rows
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        tool_text.matches("Objective: Ship /goal").count(),
+        1,
+        "re-rendering an adjacent tool card must not duplicate the notice: {tool_text}"
+    );
+}
