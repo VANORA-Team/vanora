@@ -16,6 +16,8 @@ use crate::runtime::{
 
 const ENDPOINT: &str = "https://vanora.dev/v1/bug-reports";
 const MAX_JSON_BYTES: usize = 512 * 1024;
+/// Maximum characters kept from provider error text in diagnostics.
+const MAX_DIAGNOSTIC_TEXT_CHARS: usize = 2000;
 
 /// Submit a private report after the caller has obtained the user's consent.
 /// A locally configured Vanora credential attributes the report when available.
@@ -87,7 +89,25 @@ async fn upload(
                 })
             })
             .collect::<Vec<_>>();
-        let failure = json!({
+        let error_message = replay["errorMessage"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                payload["error_message"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+            })
+            .or_else(|| {
+                payload["errorMessage"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+            })
+            .map(|text| bounded_redacted_text(text, key));
+        let raw_stop_reason = replay["rawStopReason"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| bounded_redacted_text(text, key));
+        let mut failure = json!({
             "entryId": entry.id,
             "timestamp": entry.created_at_ms,
             "provider": response_field("provider"),
@@ -95,6 +115,12 @@ async fn upload(
             "stopReason": reason.map(|text| redact(text, key)),
             "diagnostics": diagnostics,
         });
+        if let Some(error_message) = error_message {
+            failure["errorMessage"] = json!(error_message);
+        }
+        if let Some(raw_stop_reason) = raw_stop_reason {
+            failure["rawStopReason"] = json!(raw_stop_reason);
+        }
         let size = serde_json::to_vec(&failure)?.len() + 1;
         if diagnostics_bytes + size <= MAX_JSON_BYTES - 1024 {
             diagnostics_bytes += size;
@@ -198,6 +224,13 @@ async fn upload(
     Ok(id)
 }
 
+fn bounded_redacted_text(text: &str, key: &str) -> String {
+    redact(text, key)
+        .chars()
+        .take(MAX_DIAGNOSTIC_TEXT_CHARS)
+        .collect()
+}
+
 fn json_part(name: &str, value: &Value) -> Result<multipart::Part> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= MAX_JSON_BYTES, "{name} exceeds 512 KiB");
@@ -218,6 +251,7 @@ mod tests {
     #[tokio::test]
     async fn posts_private_diagnostics_anonymously_and_attaches_text_only_by_choice() -> Result<()>
     {
+        const CREDENTIAL: &str = "sk-supportcredential1234567890";
         let workspace = tempfile::tempdir()?;
         let store = SessionStore::project(workspace.path());
         let session = store.create(SessionMetadata::empty())?;
@@ -231,8 +265,31 @@ mod tests {
             "payload": {
                 "text": "private model answer",
                 "replay": {"provider":"fixture", "model":"model", "api":"fixture", "stopReason":"error",
-                    "errorMessage":"request for fixture@example.invalid failed with opaque-fixture-credential",
+                    "errorMessage":"provider request failed: password=fixture-password api_key=fixture-api-key https://fixture-user:fixture-url-secret@api.example.test/v1 sk-fixturetoken1234567890 vgr_0123456789abcdef0123456789abcdef",
+                    "rawStopReason":"content_filter",
                     "diagnostics":[{"type":"failure","details":{"status":502,"body":"private response body"}}]},
+            },
+        }))?;
+        let long_fallback = format!(
+            "fallback request password=fallback-secret {} tail-sentinel",
+            "x".repeat(3000)
+        );
+        store.append(session.id, "message", json!({
+            "type": "assistant",
+            "payload": {
+                "text": "",
+                "stop_reason": "error",
+                "error_message": long_fallback,
+                "replay": {"provider":"fixture", "model":"model", "api":"fixture", "stopReason":"error"},
+            },
+        }))?;
+        store.append(session.id, "message", json!({
+            "type": "assistant",
+            "payload": {
+                "text": "",
+                "stop_reason": "error",
+                "errorMessage": "camel fallback password=camel-secret",
+                "replay": {"provider":"fixture", "model":"model", "api":"fixture", "stopReason":"error"},
             },
         }))?;
         let snapshot = store.load(session.id)?;
@@ -252,7 +309,7 @@ mod tests {
                         assert!(headers.starts_with("post /v1/bug-reports "));
                         assert!(headers.contains("content-type: multipart/form-data; boundary="));
                         assert_eq!(
-                            headers.contains("authorization: bearer fixture-vanora-key"),
+                            headers.contains(&format!("authorization: bearer {CREDENTIAL}")),
                             include_session
                         );
                         assert_eq!(headers.contains("authorization:"), include_session);
@@ -277,12 +334,24 @@ mod tests {
                 assert!(body.contains("\"model\":\"model\""));
                 assert!(body.contains("\"status\":502"));
                 assert!(body.contains("\"stopReason\":\"error\""));
+                assert!(body.contains("\"rawStopReason\":\"content_filter\""));
+                assert!(body.contains(
+                    "\"errorMessage\":\"provider request failed: password=[redacted] api_key=[redacted] https://[redacted]@api.example.test/v1 [redacted] [redacted]\""
+                ));
+                assert!(body.contains("\"errorMessage\":\"fallback request password=[redacted] "));
+                assert!(body.contains("\"errorMessage\":\"camel fallback password=[redacted]\""));
                 assert!(body.contains("Reproduction password=[redacted]"));
-                assert!(!body.contains("fixture-password"));
+                assert!(!body.contains("description-secret"));
                 assert!(!body.contains("\"vanoraEnvironmentVariables\""));
-                assert!(!body.contains("\"errorMessage\""));
-                assert!(!body.contains("fixture@example.invalid"));
-                assert!(!body.contains("opaque-fixture-credential"));
+                assert!(!body.contains("fixture-password"));
+                assert!(!body.contains("fixture-api-key"));
+                assert!(!body.contains("fixture-user"));
+                assert!(!body.contains("fixture-url-secret"));
+                assert!(!body.contains("sk-fixturetoken"));
+                assert!(!body.contains("vgr_0123456789abcdef0123456789abcdef"));
+                assert!(!body.contains("fallback-secret"));
+                assert!(!body.contains("camel-secret"));
+                assert!(!body.contains("tail-sentinel"));
                 assert!(!body.contains("private response body"));
                 assert_eq!(
                     body.contains("name=\"session.jsonl\"; filename=\"session.jsonl\""),
@@ -298,7 +367,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let description = "Reproduction password=fixture-password";
+        let description = "Reproduction password=description-secret";
         assert_eq!(
             upload(&endpoint, None, Some(&snapshot), description, false).await?,
             "receipt"
@@ -306,7 +375,7 @@ mod tests {
         assert_eq!(
             upload(
                 &endpoint,
-                Some("fixture-vanora-key"),
+                Some(CREDENTIAL),
                 Some(&snapshot),
                 description,
                 true
