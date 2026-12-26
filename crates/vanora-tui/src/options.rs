@@ -210,7 +210,7 @@ impl ThinkingArg {
             Self::High => ThinkingSelection::Level(ThinkingLevel::High),
             Self::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
             Self::Max => ThinkingSelection::Level(ThinkingLevel::Max),
-            Self::Persistent => ThinkingSelection::Persistent,
+            Self::Persistent => ThinkingSelection::Level(ThinkingLevel::Persistent),
         }
     }
 }

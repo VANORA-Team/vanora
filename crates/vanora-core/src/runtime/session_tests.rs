@@ -1998,7 +1998,7 @@ mod session_initialization_tests {
         };
         let mut session = AgentSession::create(config.clone(), store.clone())?;
         session.provider = provider()?;
-        session.set_thinking_selection(ThinkingSelection::Persistent)?;
+        session.set_thinking_selection(ThinkingSelection::Level(ThinkingLevel::Persistent))?;
         session.set_compaction_trigger_percent(Some(50));
         let mut compacted = false;
         session
@@ -2026,7 +2026,7 @@ mod session_initialization_tests {
         drop(session);
         let mut session = AgentSession::resume(config.clone(), store, id)?;
         session.provider = provider()?;
-        session.set_thinking_selection(ThinkingSelection::Persistent)?;
+        session.set_thinking_selection(ThinkingSelection::Level(ThinkingLevel::Persistent))?;
         session.set_auto_compaction_enabled(false)?;
         session
             .prompt("Continue after resume".to_owned(), &mut |_| Ok(()))
@@ -2113,7 +2113,7 @@ mod session_initialization_tests {
         std::fs::write(directory.path().join("note.txt"), "fixture")?;
         let mut config = run_config(directory.path());
         config.model = "gpt-6.3-astra".into();
-        config.thinking_selection = ThinkingSelection::Persistent;
+        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Persistent);
         let deadline = json!({"type":"reasoning_deadline","reason":"activated","deadline":"2030-01-02T10:00:00Z"});
         let call = |id: &str| json!({"type":"function_call","call_id":id,"name":"read","arguments":r#"{"path":"note.txt"}"#});
         let transport = MockTransport::with_responses(vec![
@@ -2136,6 +2136,7 @@ mod session_initialization_tests {
             .await?;
         let summary = transport.request_body(2);
         assert!(summary["reasoning"].get("experimental").is_none());
+        assert_eq!(summary["reasoning"]["effort"], "medium");
         let next = transport.request_body(3);
         let input = next["input"].as_array().unwrap();
         assert!(!input.iter().any(|item| item["call_id"] == "first_read"));
@@ -5539,6 +5540,60 @@ mod session_initialization_tests {
             .find(|entry| entry.kind == "thinking_level_change")
             .unwrap();
         assert_eq!(thinking.data, json!({"thinkingLevel": "off"}));
+
+        // Switching away from a persistent-capable model falls back to the
+        // target model's default thinking level (configured default or medium),
+        // rather than clamping persistent down to max.
+        let mut persistent_config = run_config(directory.path());
+        persistent_config.model = "gpt-6.3-astra".to_owned();
+        persistent_config.api_key_override = Some("test-key".to_owned());
+        persistent_config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Persistent);
+        let mut persistent_session = AgentSession::new(persistent_config.clone()).unwrap();
+        assert_eq!(
+            persistent_session.thinking_selection(),
+            ThinkingSelection::Level(ThinkingLevel::Persistent)
+        );
+        persistent_session
+            .set_model("openai", "gpt-5.4")
+            .await
+            .unwrap();
+        assert_eq!(
+            persistent_session.thinking_selection(),
+            ThinkingSelection::Level(ThinkingLevel::Medium)
+        );
+
+        let mut model_with_default =
+            model_catalog::find_model("openai", "gpt-5.4").expect("gpt-5.4 in catalog");
+        model_with_default
+            .extra
+            .insert("defaultThinkingLevel".to_owned(), json!("xhigh"));
+        assert_eq!(
+            model_with_default.declared_default_thinking_selection(),
+            Some(ThinkingSelection::Level(ThinkingLevel::Xhigh))
+        );
+        assert_eq!(
+            model_selection::normalized_thinking_selection(
+                ThinkingSelection::Level(ThinkingLevel::Persistent),
+                Some(&model_with_default),
+            ),
+            ThinkingSelection::Level(ThinkingLevel::Xhigh)
+        );
+
+        std::fs::create_dir_all(directory.path().join(".vanora")).unwrap();
+        std::fs::write(
+            directory.path().join(".vanora/settings.json"),
+            r#"{"defaultThinkingLevel":"high"}"#,
+        )
+        .unwrap();
+        let mut custom_default_session = AgentSession::new(persistent_config).unwrap();
+        custom_default_session
+            .set_model("openai", "gpt-5.4")
+            .await
+            .unwrap();
+        assert_eq!(
+            custom_default_session.thinking_selection(),
+            ThinkingSelection::Level(ThinkingLevel::High)
+        );
     }
 
     #[tokio::test]
@@ -5612,12 +5667,6 @@ mod session_initialization_tests {
         assert!(!session.has_nonpersistent_runtime_state());
 
         let pending = session.pending_switch_handle();
-        assert!(
-            pending
-                .request_thinking(ThinkingSelection::Persistent)
-                .is_err()
-        );
-        assert!(!session.has_nonpersistent_runtime_state());
         pending.request_thinking(ThinkingSelection::Off).unwrap();
         assert!(session.has_nonpersistent_runtime_state());
 

@@ -911,6 +911,12 @@ fn clamp_google_thinking_level(
     model: &ModelRecord,
     requested: ThinkingLevel,
 ) -> Result<ThinkingLevel> {
+    if requested == ThinkingLevel::Persistent {
+        if google_level_is_supported(model, ThinkingLevel::Persistent) {
+            return Ok(ThinkingLevel::Persistent);
+        }
+        return clamp_google_thinking_level(model_id, model, ThinkingLevel::Medium);
+    }
     let levels = [
         None,
         Some(ThinkingLevel::Minimal),
@@ -948,7 +954,10 @@ fn google_level_is_supported(model: &ModelRecord, level: ThinkingLevel) -> bool 
     {
         Some(None) => false,
         Some(Some(_)) => true,
-        None => !matches!(level, ThinkingLevel::Xhigh | ThinkingLevel::Max),
+        None => !matches!(
+            level,
+            ThinkingLevel::Xhigh | ThinkingLevel::Max | ThinkingLevel::Persistent
+        ),
     }
 }
 

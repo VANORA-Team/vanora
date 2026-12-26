@@ -2740,10 +2740,11 @@ fn gateway_catalog(project: &TestProject, key: &str, ids: &[&str], reasoning: bo
     .unwrap();
 }
 
-// A gateway alias can enable the hosted clock independently of the model name.
-// Exercise the CLI flag and RPC model switch against the same account snapshot.
+// A gateway alias can advertise `persistent` as a model thinking level
+// independently of the model name. Exercise the CLI flag, cycling, and RPC
+// model switching against the same account snapshot.
 #[tokio::test]
-async fn rpc_gateway_persistent_is_explicit_and_follows_the_model() {
+async fn rpc_gateway_persistent_is_a_model_thinking_level_that_follows_the_model() {
     let project = TestProject::new();
     gateway_catalog(&project, "local-a", &["alias", "standard"], true, 1);
     let db = rusqlite::Connection::open(project.1.join(".vanora/cache/cache.sqlite")).unwrap();
@@ -2766,9 +2767,11 @@ async fn rpc_gateway_persistent_is_explicit_and_follows_the_model() {
             br#"{"type":"get_state","id":"initial"}
 {"type":"set_thinking_level","id":"max","level":"max"}
 {"type":"cycle_thinking_level","id":"cycle"}
+{"type":"cycle_thinking_level","id":"wrap"}
 {"type":"set_thinking_level","id":"enable","level":"persistent"}
 {"type":"set_model","id":"switch","provider":"vanora","modelId":"standard"}
-{"type":"set_thinking_level","id":"reject","level":"persistent"}
+{"type":"get_state","id":"switched"}
+{"type":"set_thinking_level","id":"clamp","level":"persistent"}
 {"type":"get_state","id":"end"}
 "#,
             &project.0.join("models.json"),
@@ -2777,10 +2780,12 @@ async fn rpc_gateway_persistent_is_explicit_and_follows_the_model() {
     let reply = |id| rpc_response_with_id(&records, id);
     assert_eq!(reply("initial")["data"]["thinkingLevel"], "persistent");
     assert_eq!(reply("max")["success"], true);
-    assert_eq!(reply("cycle")["data"]["level"], "low");
+    assert_eq!(reply("cycle")["data"]["level"], "persistent");
+    assert_eq!(reply("wrap")["data"]["level"], "low");
     assert_eq!(reply("enable")["success"], true);
     assert_eq!(reply("switch")["success"], true);
-    assert_eq!(reply("reject")["success"], false);
+    assert_eq!(reply("switched")["data"]["thinkingLevel"], "medium");
+    assert_eq!(reply("clamp")["success"], true);
     assert_eq!(reply("end")["data"]["thinkingLevel"], "medium");
 }
 

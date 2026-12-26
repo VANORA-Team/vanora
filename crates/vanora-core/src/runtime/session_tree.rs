@@ -544,12 +544,8 @@ impl AgentSession {
         let session_name = snapshot.display_name().map(str::to_owned);
         let persisted_selection = persisted_thinking_selection(&snapshot)?;
         let requested_selection = config.thinking_selection;
-        // The account may no longer offer a saved Persistent selection. Resolve
-        // it against the new client without rejecting access to the transcript.
-        let restore_persistent = requested_selection == ThinkingSelection::Unspecified
-            && persisted_selection == ThinkingSelection::Persistent;
         config.thinking_selection = match requested_selection {
-            ThinkingSelection::Unspecified if !restore_persistent => persisted_selection,
+            ThinkingSelection::Unspecified => persisted_selection,
             explicit => explicit,
         };
         let (
@@ -566,12 +562,6 @@ impl AgentSession {
         let mut start = config.with_session_defaults(settings);
         start.host_task_checkout = host_task_checkout;
         let mut session = Self::new(start)?;
-        if restore_persistent {
-            session.apply_thinking_selection(session_model::selection_to_store(
-                &session.provider,
-                persisted_selection,
-            ));
-        }
         // Older branches can lack a level or carry an `off` recorded when the model was
         // missing from the catalog. Recover the workspace default without editing history.
         let (provider_id, _, model_id) = session.provider.history_identity();

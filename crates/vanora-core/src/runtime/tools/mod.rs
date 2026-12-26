@@ -4309,8 +4309,9 @@ fn definition_thinking_level(definition: &SubagentDefinition) -> Result<Option<T
         "high" => ThinkingLevel::High,
         "xhigh" => ThinkingLevel::Xhigh,
         "max" => ThinkingLevel::Max,
+        "persistent" => ThinkingLevel::Persistent,
         other => bail!(
-            "subagent {:?} has unsupported model_reasoning_effort {other:?}; expected minimal, low, medium, high, xhigh, or max",
+            "subagent {:?} has unsupported model_reasoning_effort {other:?}; expected minimal, low, medium, high, xhigh, max, or persistent",
             definition.name
         ),
     };
@@ -4522,6 +4523,8 @@ async fn drive_child_agent(
         });
     if let Some(level) = definition_thinking_level(&definition)? {
         child_request_options.reasoning = Some(level);
+    } else {
+        provider.downgrade_persistent_to_model_default(&mut child_request_options);
     }
     let max_turns = definition.max_turns;
     let mut limit_reached = false;

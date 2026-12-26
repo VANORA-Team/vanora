@@ -307,8 +307,16 @@ pub(crate) enum ModelThinkingStage {
 }
 
 /// The thinking levels the per-model override picker offers, in effort order.
-pub(crate) const MODEL_THINKING_LEVEL_NAMES: [&str; 7] =
-    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub(crate) const MODEL_THINKING_LEVEL_NAMES: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 /// One row of the per-model thinking level list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

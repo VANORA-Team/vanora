@@ -1806,10 +1806,22 @@ fn clamp_completions_reasoning(
     if !model_supports_reasoning {
         return None;
     }
+    if requested == ThinkingLevel::Persistent {
+        if matches!(
+            thinking_level_map.and_then(|map| map.get("persistent")),
+            Some(Some(_))
+        ) {
+            return Some("persistent");
+        }
+        return clamp_completions_reasoning(
+            ThinkingLevel::Medium,
+            model_supports_reasoning,
+            thinking_level_map,
+        );
+    }
     let levels = ["minimal", "low", "medium", "high", "xhigh", "max"];
-    let requested_index = levels
-        .iter()
-        .position(|level| *level == thinking_level_key(requested))?;
+    let requested_key = thinking_level_key(requested);
+    let requested_index = levels.iter().position(|level| *level == requested_key)?;
     let is_supported = |level: &str| match thinking_level_map.and_then(|map| map.get(level)) {
         Some(None) => false,
         Some(Some(_)) => true,
@@ -1837,6 +1849,7 @@ fn thinking_level_key(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 

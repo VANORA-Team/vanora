@@ -716,10 +716,14 @@ impl AgentSession {
         subagent_config.codemode_mode = defaults.codemode_mode;
         subagent_config.codemode_inline_budget = defaults.codemode_inline_budget;
         let provider = subagent_config.provider_client(None)?;
-        // The picker can have a different account's catalog. Validate against the model
-        // that will receive the request before recording the initial level in the session.
-        if config.thinking_selection == ThinkingSelection::Persistent {
-            provider.validate_persistent()?;
+        if config.thinking_selection == ThinkingSelection::Level(ThinkingLevel::Persistent)
+            && let Some(record) = provider.model_record()
+        {
+            config.thinking_selection = model_selection::resolve_inherited_thinking_for_model(
+                config.thinking_selection,
+                record,
+                &subagent_config,
+            );
         }
         let configured_reasoning = config.request_options.reasoning;
         let thinking_selection =
@@ -1578,11 +1582,9 @@ impl AgentSession {
 
         self.pending_switch.clear_thinking();
         self.refresh_request_model()?;
-        if selection == ThinkingSelection::Persistent {
-            self.provider.validate_persistent()?;
-        }
         let selection = session_model::selection_to_store(&self.provider, selection);
         if self.thinking_selection.requested() == selection {
+            self.apply_thinking_selection(selection);
             return Ok(());
         }
         if let Some(data) = thinking_selection_entry(selection) {

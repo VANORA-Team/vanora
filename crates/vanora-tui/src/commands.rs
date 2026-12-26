@@ -4648,7 +4648,7 @@ pub(crate) fn thinking_selection_label(selection: ThinkingSelection) -> &'static
         ThinkingSelection::Level(ThinkingLevel::High) => "high",
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => "xhigh",
         ThinkingSelection::Level(ThinkingLevel::Max) => "max",
-        ThinkingSelection::Persistent => "persistent",
+        ThinkingSelection::Level(ThinkingLevel::Persistent) => "persistent",
     }
 }
 
@@ -4661,7 +4661,7 @@ pub(crate) fn parse_thinking_level_name(level: &str) -> Option<ThinkingSelection
         "high" => Some(ThinkingSelection::Level(ThinkingLevel::High)),
         "xhigh" => Some(ThinkingSelection::Level(ThinkingLevel::Xhigh)),
         "max" => Some(ThinkingSelection::Level(ThinkingLevel::Max)),
-        "persistent" => Some(ThinkingSelection::Persistent),
+        "persistent" => Some(ThinkingSelection::Level(ThinkingLevel::Persistent)),
         _ => None,
     }
 }
@@ -4674,9 +4674,7 @@ pub(crate) fn thinking_theme_token(selection: ThinkingSelection) -> &'static str
         ThinkingSelection::Level(ThinkingLevel::Medium) => "thinkingMedium",
         ThinkingSelection::Level(ThinkingLevel::High) => "thinkingHigh",
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => "thinkingXhigh",
-        ThinkingSelection::Level(ThinkingLevel::Max) | ThinkingSelection::Persistent => {
-            "thinkingMax"
-        }
+        ThinkingSelection::Level(ThinkingLevel::Max | ThinkingLevel::Persistent) => "thinkingMax",
     }
 }
 
@@ -4690,7 +4688,7 @@ pub(crate) fn rpc_thinking_selection(level: Option<RpcThinkingLevel>) -> Thinkin
         Some(RpcThinkingLevel::High) => ThinkingSelection::Level(ThinkingLevel::High),
         Some(RpcThinkingLevel::Xhigh) => ThinkingSelection::Level(ThinkingLevel::Xhigh),
         Some(RpcThinkingLevel::Max) => ThinkingSelection::Level(ThinkingLevel::Max),
-        Some(RpcThinkingLevel::Persistent) => ThinkingSelection::Persistent,
+        Some(RpcThinkingLevel::Persistent) => ThinkingSelection::Level(ThinkingLevel::Persistent),
     }
 }
 
@@ -4704,7 +4702,7 @@ pub(crate) fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThin
         ThinkingSelection::Level(ThinkingLevel::High) => Some(RpcThinkingLevel::High),
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => Some(RpcThinkingLevel::Xhigh),
         ThinkingSelection::Level(ThinkingLevel::Max) => Some(RpcThinkingLevel::Max),
-        ThinkingSelection::Persistent => Some(RpcThinkingLevel::Persistent),
+        ThinkingSelection::Level(ThinkingLevel::Persistent) => Some(RpcThinkingLevel::Persistent),
     }
 }
 
@@ -4746,10 +4744,6 @@ pub(crate) fn request_thinking_selection(
 ) -> bool {
     if app.is_view_only() {
         app.status = "View-only guest · thinking level changes are disabled".to_owned();
-        return false;
-    }
-    if selection == ThinkingSelection::Persistent && !app.supports_persistent() {
-        app.status = "Persistent thinking is unavailable for the current model".to_owned();
         return false;
     }
     if app.has_pending_session_operation() {
@@ -4807,9 +4801,6 @@ pub(crate) fn send_thinking_selection(
 }
 
 pub(crate) fn thinking_save_status(selection: ThinkingSelection, settings_path: &Path) -> String {
-    if selection == ThinkingSelection::Persistent {
-        return "Persistent is available for the current session only".to_owned();
-    }
     if selection == ThinkingSelection::Unspecified {
         return format!(
             "Thinking level is {} for this session · choose an explicit level before saving it as the defaultThinkingLevel setting",
@@ -4852,43 +4843,6 @@ pub(crate) fn handle_tui_thinking_command(
             app.status = message;
             return true;
         }
-    };
-    request_thinking_selection(app, setting_tx, selection, prompt.trim());
-    true
-}
-
-pub(crate) fn handle_tui_persistent_command(
-    app: &mut App,
-    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
-    prompt: &str,
-) -> bool {
-    let Some(argument) = prompt.trim().strip_prefix("/persistent") else {
-        return false;
-    };
-    let current = app.next_run_thinking.unwrap_or(app.thinking_selection);
-    let active = current == ThinkingSelection::Persistent;
-    let enable = match argument.trim().to_ascii_lowercase().as_str() {
-        "" => !active,
-        "on" => true,
-        "off" => false,
-        _ => {
-            app.status = "Use /persistent [on|off]".to_owned();
-            return true;
-        }
-    };
-    if active == enable {
-        clear_submitted_command(app, prompt);
-        return true;
-    }
-    let selection = if enable {
-        ThinkingSelection::Persistent
-    } else if app.next_run_thinking.is_some() {
-        app.thinking_selection
-    } else {
-        // A resumed tab can start in Persistent without a previous level to restore.
-        app.persistent_thinking_restore
-            .filter(|level| *level != ThinkingSelection::Unspecified)
-            .unwrap_or(ThinkingSelection::Level(ThinkingLevel::Medium))
     };
     request_thinking_selection(app, setting_tx, selection, prompt.trim());
     true

@@ -12,8 +12,6 @@ pub enum ThinkingSelection {
     Off,
     /// Use a concrete reasoning level.
     Level(ThinkingLevel),
-    /// Allow the model to manage its time across attempts within one user turn.
-    Persistent,
 }
 
 /// The active selection is shared with readers while the agent owns a turn. A transcript
@@ -162,7 +160,9 @@ pub(crate) fn selection_to_store(
     client: &provider::ProviderClient,
     requested: ThinkingSelection,
 ) -> ThinkingSelection {
-    if client.vanora_account.is_some() && requested != ThinkingSelection::Persistent {
+    if client.vanora_account.is_some()
+        && requested != ThinkingSelection::Level(ThinkingLevel::Persistent)
+    {
         requested
     } else {
         normalized_thinking_selection(requested, client.model_record())
@@ -253,50 +253,44 @@ impl ModelRecord {
             .thinking_level_map
             .as_ref()
             .and_then(|levels| levels.get("persistent"));
-        if matches!(declared, Some(None)) {
-            return false;
-        }
-        match self.api.as_str() {
-            "openai-codex-responses" => {
-                self.provider == "openai-codex"
-                    && provider::codex_tiers::persistent_budget(self).is_some()
-            }
-            "openai-responses" => {
-                match declared {
-                    Some(mapping) => mapping.as_deref() == Some("persistent"),
-                    None => {
-                        // Catalog metadata decides for renamed and custom
-                        // models; the documented Astra family only covers the
-                        // official model list, which omits reasoning levels.
-                        let on_official_endpoint = base_url.is_none_or(|url| {
-                            url.trim_end_matches('/') == "https://api.openai.com/v1"
-                        });
-                        if let Some(supported) = self
-                            .compat
-                            .as_ref()
-                            .and_then(|compat| compat.get("supportsPersistent"))
-                            .and_then(Value::as_bool)
-                        {
-                            return supported && self.provider == "openai" && on_official_endpoint;
-                        }
-                        self.provider == "openai"
-                            && on_official_endpoint
-                            && (self.id == "gpt-6.3-astra"
-                                || self
-                                    .id
-                                    .strip_prefix("gpt-6.3-astra-")
-                                    .is_some_and(|suffix| {
-                                        suffix.len() == 10
+        match declared {
+            Some(None) => false,
+            Some(Some(mapping)) => !mapping.is_empty(),
+            None => match self.api.as_str() {
+                "openai-codex-responses" => {
+                    self.provider == "openai-codex"
+                        && provider::codex_tiers::persistent_budget(self).is_some()
+                }
+                "openai-responses" => {
+                    // Catalog metadata decides for renamed and custom models; the documented
+                    // Astra family only covers the official OpenAI Responses endpoint.
+                    let on_official_endpoint = base_url
+                        .is_none_or(|url| url.trim_end_matches('/') == "https://api.openai.com/v1");
+                    if let Some(supported) = self
+                        .compat
+                        .as_ref()
+                        .and_then(|compat| compat.get("supportsPersistent"))
+                        .and_then(Value::as_bool)
+                    {
+                        return supported && self.provider == "openai" && on_official_endpoint;
+                    }
+                    self.provider == "openai"
+                        && on_official_endpoint
+                        && (self.id == "gpt-6.3-astra"
+                            || self
+                                .id
+                                .strip_prefix("gpt-6.3-astra-")
+                                .is_some_and(|suffix| {
+                                    suffix.len() == 10
                                         && time::Date::parse(
                                             suffix,
                                             &time::format_description::well_known::Iso8601::DATE,
                                         )
                                         .is_ok()
-                                    }))
-                    }
+                                }))
                 }
-            }
-            _ => false,
+                _ => false,
+            },
         }
     }
 
@@ -356,7 +350,6 @@ pub(crate) struct PendingModelSwitch {
     pub(crate) provider_id: String,
     pub(crate) model_id: String,
     pub(crate) speed: ModelSpeed,
-    supports_persistent: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -501,7 +494,6 @@ impl PendingSwitchHandle {
             provider_id: model.provider.clone(),
             model_id: model.id.clone(),
             speed,
-            supports_persistent: model.supports_persistent(),
         });
         state.model_cycle = None;
         Ok(value)
@@ -519,25 +511,13 @@ impl PendingSwitchHandle {
         state.model_cycle = Some(direction);
     }
 
-    /// Validate against the queued model when both changes target the same turn.
+    /// Remember a thinking selection for the next turn. Unsupported levels
+    /// clamp to the active model when the switch is applied.
     pub fn request_thinking(&self, selection: ThinkingSelection) -> Result<()> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if selection == ThinkingSelection::Persistent
-            && !state.model.as_ref().map_or_else(
-                || {
-                    self.catalog
-                        .thinking_levels()
-                        .iter()
-                        .any(|level| level == "persistent")
-                },
-                |model| model.supports_persistent,
-            )
-        {
-            bail!("Persistent reasoning is unavailable for the selected model");
-        }
         state.thinking = Some(selection);
         state.cycle_thinking = false;
         Ok(())
@@ -655,7 +635,6 @@ impl AgentSession {
         };
         let inherited_level = match self.thinking_selection() {
             ThinkingSelection::Off => "off",
-            ThinkingSelection::Persistent => "persistent",
             ThinkingSelection::Level(level) => thinking_level_name(level),
             ThinkingSelection::Unspecified => self
                 .configured_reasoning
@@ -665,16 +644,19 @@ impl AgentSession {
         };
         let requested_level = match pinned_thinking_level {
             Some(ThinkingSelection::Off) => "off".to_owned(),
-            Some(ThinkingSelection::Persistent) => "persistent".to_owned(),
             Some(ThinkingSelection::Level(level)) => thinking_level_name(level).to_owned(),
             Some(ThinkingSelection::Unspecified) | None => inherited_level.to_owned(),
         };
         let model = self.set_model(&provider_id, &model_id).await?;
 
-        let levels = self.available_thinking_levels()?;
-        let available: Vec<_> = levels.iter().map(String::as_str).collect();
-        let thinking_level = clamp_thinking_level(&requested_level, &available);
-        self.set_thinking_selection(thinking_selection_from_name(thinking_level))?;
+        if pinned_thinking_level.is_some_and(|level| level != ThinkingSelection::Unspecified)
+            || self.thinking_selection() == ThinkingSelection::Unspecified
+        {
+            let levels = self.available_thinking_levels()?;
+            let available: Vec<_> = levels.iter().map(String::as_str).collect();
+            let thinking_level = clamp_thinking_level(&requested_level, &available);
+            self.set_thinking_selection(thinking_selection_from_name(thinking_level))?;
+        }
         let thinking_level =
             model_selection::thinking_selection_level_name(self.thinking_selection())
                 .unwrap_or("off");
@@ -781,6 +763,11 @@ impl AgentSession {
         } else {
             self.thinking_selection.requested()
         };
+        let inherited = model_selection::resolve_inherited_thinking_for_model(
+            inherited,
+            &switch.model,
+            &switch.subagent_config,
+        );
         let effective_selection = normalized_thinking_selection(inherited, Some(&switch.model));
         let stored = session_model::selection_to_store(&switch.provider_client, inherited);
         apply_thinking_selection(

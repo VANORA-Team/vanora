@@ -80,6 +80,9 @@ pub struct VanoraSettings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub default_thinking_level: Option<ThinkingSelection>,
+    /// Whether `defaultThinkingLevel` was explicitly configured in settings
+    /// files (rather than using the built-in `medium` fallback).
+    pub default_thinking_level_explicit: bool,
     /// Per-model thinking levels from `modelThinkingLevels`, keyed by
     /// `provider/modelId`.
     pub model_thinking_levels: BTreeMap<String, ThinkingSelection>,
@@ -163,6 +166,7 @@ impl Default for VanoraSettings {
             default_provider: None,
             default_model: None,
             default_thinking_level: Some(ThinkingSelection::Level(ThinkingLevel::Medium)),
+            default_thinking_level_explicit: false,
             model_thinking_levels: BTreeMap::new(),
             session_dir: None,
             compaction_model_overrides: BTreeMap::new(),
@@ -292,17 +296,58 @@ impl VanoraSettings {
         settings.plugins.unwrap_or_default()
     }
 
-    /// Resolve the thinking selection for a model. A per-model
-    /// `modelThinkingLevels` entry takes precedence over the global
-    /// `defaultThinkingLevel`.
+    /// Resolve the thinking selection for a model. Precedence:
+    /// 1. Per-model `modelThinkingLevels` entry in settings
+    /// 2. Explicit global `defaultThinkingLevel` in settings
+    /// 3. Model's own catalog / `models.json` / `/codex/models` default
+    /// 4. Built-in fallback (`medium`)
     pub fn default_thinking_selection_for_model(
         &self,
         provider_id: &str,
         model_id: &str,
     ) -> Option<ThinkingSelection> {
-        self.model_thinking_levels
+        if let Some(level) = self
+            .model_thinking_levels
             .get(&model_key(provider_id, model_id))
             .copied()
+        {
+            return Some(level);
+        }
+        if self.default_thinking_level_explicit {
+            return self.default_thinking_level;
+        }
+        let mut record =
+            crate::runtime::model_selection::model_record_for_identity(provider_id, model_id)
+                .ok()
+                .flatten();
+        if provider_id == "openai-codex"
+            && let Some(model) = record.as_mut()
+        {
+            crate::runtime::provider::codex_tiers::apply(std::slice::from_mut(model), None, None);
+        }
+        self.default_thinking_selection_for_model_record(provider_id, model_id, record.as_ref())
+    }
+
+    /// Resolve the thinking selection for a model when the caller already has
+    /// its [`crate::runtime::ModelRecord`].
+    pub fn default_thinking_selection_for_model_record(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        model: Option<&crate::runtime::ModelRecord>,
+    ) -> Option<ThinkingSelection> {
+        if let Some(level) = self
+            .model_thinking_levels
+            .get(&model_key(provider_id, model_id))
+            .copied()
+        {
+            return Some(level);
+        }
+        if self.default_thinking_level_explicit {
+            return self.default_thinking_level;
+        }
+        model
+            .and_then(crate::runtime::ModelRecord::declared_default_thinking_selection)
             .or(self.default_thinking_level)
     }
 
@@ -542,10 +587,11 @@ impl VanoraSettings {
             path,
             "defaultThinkingLevel",
             fields.get("defaultThinkingLevel"),
-            "off, minimal, low, medium, high, xhigh, or max",
+            "off, minimal, low, medium, high, xhigh, max, or persistent",
             read_thinking_level,
         ) {
             self.default_thinking_level = Some(level);
+            self.default_thinking_level_explicit = true;
         }
         if let Some(levels) = fields.get("modelThinkingLevels") {
             match levels.as_object() {
@@ -555,7 +601,7 @@ impl VanoraSettings {
                             path,
                             &format!("modelThinkingLevels[{model}]"),
                             Some(value),
-                            "off, minimal, low, medium, high, xhigh, or max",
+                            "off, minimal, low, medium, high, xhigh, max, or persistent",
                             read_thinking_level,
                         ) {
                             self.model_thinking_levels.insert(model.clone(), level);
@@ -1424,7 +1470,7 @@ pub fn read_model_thinking_levels_at(path: &Path) -> Result<BTreeMap<String, Thi
             path,
             &format!("modelThinkingLevels[{model}]"),
             Some(value),
-            "off, minimal, low, medium, high, xhigh, or max",
+            "off, minimal, low, medium, high, xhigh, max, or persistent",
             read_thinking_level,
         ) {
             levels_by_model.insert(model.clone(), level);
@@ -1463,9 +1509,6 @@ fn thinking_selection_setting_value(selection: ThinkingSelection) -> Result<Stri
     let value = match selection {
         ThinkingSelection::Unspecified => {
             bail!("the provider default is not a per-model thinking level")
-        }
-        ThinkingSelection::Persistent => {
-            bail!("Persistent must be enabled for the current conversation")
         }
         ThinkingSelection::Off => return Ok("off".to_owned()),
         ThinkingSelection::Level(level) => level,

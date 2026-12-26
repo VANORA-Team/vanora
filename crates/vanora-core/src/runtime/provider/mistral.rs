@@ -901,7 +901,14 @@ fn clamp_mistral_thinking_level(
     requested: ThinkingLevel,
     level_map: &BTreeMap<String, Option<String>>,
 ) -> &'static str {
+    if requested == ThinkingLevel::Persistent {
+        if matches!(level_map.get("persistent"), Some(Some(_))) {
+            return "persistent";
+        }
+        return clamp_mistral_thinking_level(ThinkingLevel::Medium, level_map);
+    }
     let all_levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let requested_name = thinking_level_name(requested);
     let available = all_levels
         .iter()
         .copied()
@@ -915,7 +922,7 @@ fn clamp_mistral_thinking_level(
         .collect::<Vec<_>>();
     let requested_index = all_levels
         .iter()
-        .position(|level| *level == thinking_level_name(requested))
+        .position(|level| *level == requested_name)
         .unwrap_or_default();
     if let Some(level) = available.iter().copied().find(|level| {
         all_levels
@@ -947,6 +954,7 @@ fn thinking_level_name(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 

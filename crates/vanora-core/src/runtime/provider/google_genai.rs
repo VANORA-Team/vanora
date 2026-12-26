@@ -1702,6 +1702,7 @@ pub(super) fn thinking_level_name(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 
@@ -1710,6 +1711,15 @@ fn clamp_google_thinking_level<'a>(
     requested: &'a str,
     level_map: Option<&std::collections::BTreeMap<String, Option<String>>>,
 ) -> &'a str {
+    if requested == "persistent" {
+        if matches!(
+            level_map.and_then(|map| map.get("persistent")),
+            Some(Some(_))
+        ) {
+            return "persistent";
+        }
+        return clamp_google_thinking_level("medium", level_map);
+    }
     let requested_index = GOOGLE_THINKING_LEVELS
         .iter()
         .position(|level| *level == requested)

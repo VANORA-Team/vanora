@@ -1216,7 +1216,7 @@ fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
         RpcThinkingLevel::High => ThinkingSelection::Level(ThinkingLevel::High),
         RpcThinkingLevel::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
         RpcThinkingLevel::Max => ThinkingSelection::Level(ThinkingLevel::Max),
-        RpcThinkingLevel::Persistent => ThinkingSelection::Persistent,
+        RpcThinkingLevel::Persistent => ThinkingSelection::Level(ThinkingLevel::Persistent),
     }
 }
 
@@ -1231,13 +1231,13 @@ fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> 
     match selection {
         ThinkingSelection::Unspecified => None,
         ThinkingSelection::Off => Some(RpcThinkingLevel::Off),
-        ThinkingSelection::Persistent => Some(RpcThinkingLevel::Persistent),
         ThinkingSelection::Level(ThinkingLevel::Minimal) => Some(RpcThinkingLevel::Minimal),
         ThinkingSelection::Level(ThinkingLevel::Low) => Some(RpcThinkingLevel::Low),
         ThinkingSelection::Level(ThinkingLevel::Medium) => Some(RpcThinkingLevel::Medium),
         ThinkingSelection::Level(ThinkingLevel::High) => Some(RpcThinkingLevel::High),
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => Some(RpcThinkingLevel::Xhigh),
         ThinkingSelection::Level(ThinkingLevel::Max) => Some(RpcThinkingLevel::Max),
+        ThinkingSelection::Level(ThinkingLevel::Persistent) => Some(RpcThinkingLevel::Persistent),
     }
 }
 

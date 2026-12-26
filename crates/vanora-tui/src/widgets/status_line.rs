@@ -154,7 +154,7 @@ pub(crate) fn thinking_glyph(selection: ThinkingSelection) -> &'static str {
         ThinkingSelection::Level(ThinkingLevel::High) => "◒",
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => "◕",
         ThinkingSelection::Level(ThinkingLevel::Max) => "◉",
-        ThinkingSelection::Persistent => "∞",
+        ThinkingSelection::Level(ThinkingLevel::Persistent) => "∞",
     }
 }
 
@@ -169,7 +169,7 @@ fn thinking_short_label(selection: ThinkingSelection) -> Option<&'static str> {
         ThinkingSelection::Level(ThinkingLevel::High) => Some("high"),
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => Some("xhigh"),
         ThinkingSelection::Level(ThinkingLevel::Max) => Some("max"),
-        ThinkingSelection::Persistent => Some("Persistent"),
+        ThinkingSelection::Level(ThinkingLevel::Persistent) => Some("persistent"),
     }
 }
 
@@ -342,7 +342,7 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
     let mut level = thinking_short_label(app.thinking_selection)
         .map(|label| format!(" {label}"))
         .unwrap_or_default();
-    if app.thinking_selection == ThinkingSelection::Persistent
+    if app.thinking_selection == ThinkingSelection::Level(ThinkingLevel::Persistent)
         && matches!(app.state, RunState::Running | RunState::AwaitingInteraction)
         && let Some(deadline) = app.reasoning_deadline_ms
     {

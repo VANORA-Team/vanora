@@ -353,19 +353,15 @@ directory for configuration, credentials, and sessions.
   pass `fast: true` to `set_model` for a model with `supportsFast: true`.
   Fast requests the `priority` tier and may increase usage or API costs.
 - **Thinking level:** `defaultThinkingLevel` accepts `off`, `minimal`, `low`,
-  `medium` (default), `high`, `xhigh`, or `max`. `modelThinkingLevels` sets
-  per-model defaults keyed by `provider/modelId`. `--thinking` overrides for
+  `medium` (default), `high`, `xhigh`, `max`, or `persistent` (on supported
+  OpenAI Responses and Codex models such as `gpt-6.3-astra`).
+  `modelThinkingLevels` sets per-model defaults keyed by `provider/modelId`,
+  and model definitions in `models.json` (or remote catalogs) can also declare
+  a per-model `defaultThinkingLevel`. `--thinking` overrides for
   the invocation. In the TUI `/thinking` picker, `Enter` applies to the session
   and `Ctrl+S` saves as default. OpenAI Responses and Codex models that
   accept mid-conversation effort changes use the first level as the request
   baseline and send only subsequent changes as `configuration_update` items.
-- **Persistent reasoning** lets a supported model manage its time across tool
-  calls and verification attempts. Select `--thinking persistent` or use
-  `/thinking persistent` in the TUI. Vanora API and OpenAI Responses use a
-  [hosted clock and a 24-hour window](https://developers.openai.com/api/docs/guides/persistent-reasoning).
-  Codex uses the time budget in your account's model catalog. A task can finish
-  early. Longer runs can consume more tokens and increase costs. This choice
-  is saved with the session and skipped when cycling through fixed levels.
 - **Compaction:** triggers when estimated usage exceeds
   `contextWindow - reserveTokens`, or at `compaction.triggerPercent` (`1–100`,
   or `null` to restore reserve-based calculation; configurable in `/settings` →

@@ -76,13 +76,13 @@ pub fn pi_thinking_level(
             }
         }
         ThinkingSelection::Off => RpcThinkingLevel::Off,
-        ThinkingSelection::Persistent => RpcThinkingLevel::Persistent,
         ThinkingSelection::Level(ThinkingLevel::Minimal) => RpcThinkingLevel::Minimal,
         ThinkingSelection::Level(ThinkingLevel::Low) => RpcThinkingLevel::Low,
         ThinkingSelection::Level(ThinkingLevel::Medium) => RpcThinkingLevel::Medium,
         ThinkingSelection::Level(ThinkingLevel::High) => RpcThinkingLevel::High,
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => RpcThinkingLevel::Xhigh,
         ThinkingSelection::Level(ThinkingLevel::Max) => RpcThinkingLevel::Max,
+        ThinkingSelection::Level(ThinkingLevel::Persistent) => RpcThinkingLevel::Persistent,
     }
 }
 

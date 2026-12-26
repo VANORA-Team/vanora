@@ -28,7 +28,6 @@ impl From<&ScopedModel> for crate::protocol::RpcScopedModel {
         let thinking_level = match model.thinking_level {
             None | Some(ThinkingSelection::Unspecified) => None,
             Some(ThinkingSelection::Off) => Some(RpcThinkingLevel::Off),
-            Some(ThinkingSelection::Persistent) => Some(RpcThinkingLevel::Persistent),
             Some(ThinkingSelection::Level(level)) => Some(match level {
                 ThinkingLevel::Minimal => RpcThinkingLevel::Minimal,
                 ThinkingLevel::Low => RpcThinkingLevel::Low,
@@ -36,6 +35,7 @@ impl From<&ScopedModel> for crate::protocol::RpcScopedModel {
                 ThinkingLevel::High => RpcThinkingLevel::High,
                 ThinkingLevel::Xhigh => RpcThinkingLevel::Xhigh,
                 ThinkingLevel::Max => RpcThinkingLevel::Max,
+                ThinkingLevel::Persistent => RpcThinkingLevel::Persistent,
             }),
         };
         Self {
@@ -54,13 +54,13 @@ impl From<crate::protocol::RpcScopedModel> for ScopedModel {
             model_id: model.model_id,
             thinking_level: model.thinking_level.map(|level| match level {
                 RpcThinkingLevel::Off => ThinkingSelection::Off,
-                RpcThinkingLevel::Persistent => ThinkingSelection::Persistent,
                 RpcThinkingLevel::Minimal => ThinkingSelection::Level(ThinkingLevel::Minimal),
                 RpcThinkingLevel::Low => ThinkingSelection::Level(ThinkingLevel::Low),
                 RpcThinkingLevel::Medium => ThinkingSelection::Level(ThinkingLevel::Medium),
                 RpcThinkingLevel::High => ThinkingSelection::Level(ThinkingLevel::High),
                 RpcThinkingLevel::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
                 RpcThinkingLevel::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+                RpcThinkingLevel::Persistent => ThinkingSelection::Level(ThinkingLevel::Persistent),
             }),
         }
     }
@@ -603,13 +603,13 @@ fn split_thinking_suffix(text: &str) -> Option<(&str, ThinkingSelection)> {
 fn thinking_level_from_name(name: &str) -> Option<ThinkingSelection> {
     match name {
         "off" => Some(ThinkingSelection::Off),
-        "persistent" => Some(ThinkingSelection::Persistent),
         "minimal" => Some(ThinkingSelection::Level(ThinkingLevel::Minimal)),
         "low" => Some(ThinkingSelection::Level(ThinkingLevel::Low)),
         "medium" => Some(ThinkingSelection::Level(ThinkingLevel::Medium)),
         "high" => Some(ThinkingSelection::Level(ThinkingLevel::High)),
         "xhigh" => Some(ThinkingSelection::Level(ThinkingLevel::Xhigh)),
         "max" => Some(ThinkingSelection::Level(ThinkingLevel::Max)),
+        "persistent" => Some(ThinkingSelection::Level(ThinkingLevel::Persistent)),
         _ => None,
     }
 }

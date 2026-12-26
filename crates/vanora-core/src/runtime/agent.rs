@@ -1878,7 +1878,8 @@ async fn run_prompt_body(
             };
             loop {
                 {
-                    if request_options.persistent {
+                    if request_options.reasoning == Some(crate::runtime::ThinkingLevel::Persistent)
+                    {
                         persistent::restore_hosted_deadline(
                             provider,
                             messages,

@@ -162,6 +162,19 @@ impl OpenAiProvider {
         })
     }
 
+    fn supports_persistent(&self) -> bool {
+        self.model_record
+            .as_ref()
+            .is_some_and(crate::runtime::ModelRecord::supports_persistent)
+    }
+
+    fn default_non_persistent_level(&self) -> ThinkingLevel {
+        self.model_record
+            .as_ref()
+            .and_then(crate::runtime::ModelRecord::default_non_persistent_thinking_level)
+            .unwrap_or(ThinkingLevel::Medium)
+    }
+
     /// Effort carried by configuration_update items, or `None` when the model
     /// does not accept them. Used for the request body and the start snapshot.
     pub(crate) fn configuration_update_effort(
@@ -185,6 +198,8 @@ impl OpenAiProvider {
             self.thinking_level_map.as_ref(),
             options,
             is_chatgpt_sign_in,
+            self.supports_persistent(),
+            self.default_non_persistent_level(),
         )
     }
 
@@ -245,15 +260,23 @@ impl OpenAiProvider {
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
         let configuration_update_effort = self.configuration_update_effort(options);
+        let supports_persistent = self.supports_persistent();
+        let default_level = self.default_non_persistent_level();
+        let is_persistent = self.supports_reasoning
+            && requested_reasoning_effort(
+                options,
+                self.thinking_level_map.as_ref(),
+                supports_persistent,
+                default_level,
+            )
+            .as_deref()
+                == Some("persistent");
         // Replaying a Persistent prefix after turning it off requires an explicit
         // switch back to fixed effort. Side questions cannot use the hosted clock.
-        let replay_persistent = options.persistent
+        let replay_persistent = is_persistent
             || (configuration_update_effort.is_some()
                 && options.tool_choice != Some(ToolChoice::None)
-                && self
-                    .model_record
-                    .as_ref()
-                    .is_some_and(|record| record.supports_persistent()));
+                && supports_persistent);
         let replay_messages = prepare_responses_messages(messages);
         let supports_images = self.model_record.as_ref().is_some_and(|record| {
             record
@@ -444,7 +467,7 @@ impl OpenAiProvider {
         )?;
         // A replay can start in one mode and switch in either direction. A clock
         // must be present for each Persistent segment, including the baseline.
-        let includes_persistent = options.persistent
+        let includes_persistent = is_persistent
             || effort_baseline.as_deref() == Some("persistent")
             || input.iter().any(|item| {
                 item["type"] == "configuration_update"
@@ -492,6 +515,8 @@ impl OpenAiProvider {
             request_body: &mut request_body,
             provider: self.provider.as_str(),
             supports_reasoning: self.supports_reasoning,
+            supports_persistent,
+            default_level,
             thinking_level_map: self.thinking_level_map.as_ref(),
             compat: self.compat.as_ref(),
             options,
@@ -1887,6 +1912,8 @@ struct ApplyResponsesOptionsParams<'a> {
     request_body: &'a mut Value,
     provider: &'a str,
     supports_reasoning: bool,
+    supports_persistent: bool,
+    default_level: ThinkingLevel,
     thinking_level_map: Option<&'a BTreeMap<String, Option<String>>>,
     compat: Option<&'a Value>,
     options: &'a ProviderRequestOptions,
@@ -1899,6 +1926,8 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
         request_body,
         provider,
         supports_reasoning,
+        supports_persistent,
+        default_level,
         thinking_level_map,
         compat,
         options,
@@ -1947,7 +1976,12 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
         let effort = if let Some(baseline) = effort_baseline {
             Some(baseline.to_owned())
         } else {
-            requested_reasoning_effort(options, thinking_level_map)
+            requested_reasoning_effort(
+                options,
+                thinking_level_map,
+                supports_persistent,
+                default_level,
+            )
         };
         if let Some(effort) = effort {
             request_body["reasoning"] = responses_reasoning(&effort);
@@ -1994,13 +2028,17 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
 fn requested_reasoning_effort(
     options: &ProviderRequestOptions,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    supports_persistent: bool,
+    default_level: ThinkingLevel,
 ) -> Option<String> {
-    if options.persistent {
-        return Some("persistent".to_owned());
-    }
     if let Some(level) = options.reasoning {
-        return clamp_responses_reasoning(level, thinking_level_map)
-            .filter(|effort| effort != "persistent");
+        let effort = clamp_responses_reasoning(
+            level,
+            thinking_level_map,
+            supports_persistent,
+            default_level,
+        )?;
+        return (level == ThinkingLevel::Persistent || effort != "persistent").then_some(effort);
     }
     // A summary alone selects literal medium, bypassing the model's level map.
     options
@@ -2024,6 +2062,8 @@ fn responses_configuration_update_effort(
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
     options: &ProviderRequestOptions,
     is_chatgpt_sign_in: bool,
+    supports_persistent: bool,
+    default_level: ThinkingLevel,
 ) -> Option<String> {
     if is_chatgpt_sign_in
         || compat
@@ -2035,8 +2075,13 @@ fn responses_configuration_update_effort(
     }
     // Turning reasoning off also changes effort. Preserve the original
     // baseline and emit the model's disabled setting at this turn boundary.
-    requested_reasoning_effort(options, thinking_level_map)
-        .or_else(|| disabled_reasoning_effort(thinking_level_map).map(str::to_owned))
+    requested_reasoning_effort(
+        options,
+        thinking_level_map,
+        supports_persistent,
+        default_level,
+    )
+    .or_else(|| disabled_reasoning_effort(thinking_level_map).map(str::to_owned))
 }
 
 fn resolve_responses_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {
@@ -2086,7 +2131,26 @@ fn clamp_responses_prompt_cache_key(value: &str) -> String {
 fn clamp_responses_reasoning(
     requested: ThinkingLevel,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    supports_persistent: bool,
+    default_level: ThinkingLevel,
 ) -> Option<String> {
+    if requested == ThinkingLevel::Persistent {
+        if supports_persistent {
+            return Some(
+                thinking_level_map
+                    .and_then(|map| map.get("persistent"))
+                    .and_then(Option::as_deref)
+                    .unwrap_or("persistent")
+                    .to_owned(),
+            );
+        }
+        let fallback = if default_level == ThinkingLevel::Persistent {
+            ThinkingLevel::Medium
+        } else {
+            default_level
+        };
+        return clamp_responses_reasoning(fallback, thinking_level_map, false, fallback);
+    }
     let levels = [
         ThinkingLevel::Minimal,
         ThinkingLevel::Low,
@@ -2134,6 +2198,7 @@ fn responses_thinking_level_key(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 
@@ -2671,7 +2736,9 @@ mod tests {
                 Some(&compat),
                 Some(&thinking_level_map),
                 &options,
-                false
+                false,
+                false,
+                ThinkingLevel::Medium
             )
             .as_deref(),
             Some("custom-high")
@@ -2686,7 +2753,9 @@ mod tests {
                 Some(&compat),
                 Some(&thinking_level_map),
                 &options,
-                false
+                false,
+                false,
+                ThinkingLevel::Medium
             )
             .as_deref(),
             Some("custom-high")

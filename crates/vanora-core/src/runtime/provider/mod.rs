@@ -813,6 +813,19 @@ impl ProviderClient {
 
     fn effective_sampling_thinking_level(&self, requested: Option<ThinkingLevel>) -> &'static str {
         const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+        if requested == Some(ThinkingLevel::Persistent) {
+            if self
+                .model_record()
+                .is_some_and(ModelRecord::supports_persistent)
+            {
+                return "persistent";
+            }
+            let fallback = self.model_record().map_or(
+                Some(ThinkingLevel::Medium),
+                ModelRecord::default_non_persistent_thinking_level,
+            );
+            return self.effective_sampling_thinking_level(fallback);
+        }
         let requested = match requested {
             None => "off",
             Some(ThinkingLevel::Minimal) => "minimal",
@@ -821,6 +834,7 @@ impl ProviderClient {
             Some(ThinkingLevel::High) => "high",
             Some(ThinkingLevel::Xhigh) => "xhigh",
             Some(ThinkingLevel::Max) => "max",
+            Some(ThinkingLevel::Persistent) => unreachable!(),
         };
         let available = LEVELS
             .into_iter()
@@ -1150,6 +1164,37 @@ impl ProviderClient {
     /// implements the preference.
     const PREFERENCE_REQUEST_OPTIONS: &'static [&'static str] = &["transport"];
 
+    /// Resolve `options` for a non-root request (side question, compaction
+    /// summary, auto-review, or inherited subagent baseline) so `Persistent`
+    /// stays scoped to the root conversation turn and falls back to this
+    /// model's own default thinking level.
+    pub(crate) fn downgrade_persistent_to_model_default(
+        &self,
+        options: &mut ProviderRequestOptions,
+    ) {
+        if options.reasoning == Some(ThinkingLevel::Persistent) {
+            options.reasoning = self.model_record().map_or(
+                Some(ThinkingLevel::Medium),
+                ModelRecord::default_non_persistent_thinking_level,
+            );
+        }
+    }
+
+    fn is_active_persistent(&self, options: &ProviderRequestOptions) -> bool {
+        if options.reasoning != Some(ThinkingLevel::Persistent) {
+            return false;
+        }
+        match self.api {
+            ChatApi::OpenAiResponses => self
+                .model_record()
+                .is_some_and(ModelRecord::supports_persistent),
+            ChatApi::OpenAiCodexResponses => {
+                super::agent::persistent::codex_budget(self, options).is_some()
+            }
+            _ => false,
+        }
+    }
+
     /// The options for a request made on the side of the conversation, from the conversation's
     /// own: no tool may be called, and no provider-side continuation state is read or written,
     /// so the side request neither joins the conversation nor disturbs the turn it runs beside.
@@ -1159,7 +1204,7 @@ impl ProviderClient {
         conversation: &ProviderRequestOptions,
     ) -> ProviderRequestOptions {
         let mut options = self.request_options_without_continuation(conversation);
-        options.persistent = false;
+        self.downgrade_persistent_to_model_default(&mut options);
         options.tool_choice = Some(ToolChoice::None);
         options.mid_convo = None;
         options.deferred = None;
@@ -1184,27 +1229,7 @@ impl ProviderClient {
         options
     }
 
-    pub(crate) fn validate_persistent(&self) -> Result<()> {
-        if !self
-            .model_record()
-            .is_some_and(|model| model.api == self.api.as_str() && model.supports_persistent())
-        {
-            bail!(
-                "Persistent reasoning is unavailable for {}/{}",
-                self.provider_id,
-                self.model
-            );
-        }
-        Ok(())
-    }
-
     fn ensure_supported_request_options(&self, options: &ProviderRequestOptions) -> Result<()> {
-        if options.persistent {
-            self.validate_persistent()?;
-            if options.reasoning.is_some() {
-                bail!("Persistent reasoning cannot be combined with a fixed effort");
-            }
-        }
         let supported = self.supported_request_option_names();
         let unsupported = options
             .non_default_option_names()
@@ -1542,11 +1567,7 @@ impl ProviderClient {
             || self.model_sampling_params_by_thinking_level.is_some())
         {
             let mut sampling_params = self.model_sampling_params.clone().unwrap_or_default();
-            let thinking_level = if options.persistent {
-                "persistent"
-            } else {
-                self.effective_sampling_thinking_level(options.reasoning)
-            };
+            let thinking_level = self.effective_sampling_thinking_level(options.reasoning);
             if let Some(level_params) = self
                 .model_sampling_params_by_thinking_level
                 .as_ref()
@@ -1626,7 +1647,7 @@ impl ProviderClient {
         let options = &effective_options;
         self.ensure_supported_request_options(options)?;
         let persistent_prompt;
-        let system = if options.persistent {
+        let system = if self.is_active_persistent(options) {
             persistent_prompt = format!("{system}\n\n{}", super::agent::PERSISTENT_INSTRUCTIONS);
             &persistent_prompt
         } else {
@@ -4150,7 +4171,8 @@ mod tests {
             .get_or_insert_default()
             .insert("persistent".into(), Some("persistent".into()));
         config.provider = config.provider.with_discovered_models(vec![model]);
-        config.thinking_selection = crate::runtime::ThinkingSelection::Persistent;
+        config.thinking_selection =
+            crate::runtime::ThinkingSelection::Level(crate::runtime::ThinkingLevel::Persistent);
         config.base_url = Some(format!("http://{}/v1", listener.local_addr()?));
         config.api_key_override = Some(config.api_key.clone());
         config.request_options.transport = Some(PreferredTransport::WebsocketCached);

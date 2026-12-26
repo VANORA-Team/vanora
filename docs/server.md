@@ -824,12 +824,8 @@ sessions as `sessionConnections`.
     `get_available_models`, send `fast: true` with `set_model` to request the
     priority tier. This may increase usage or API costs. Omit `fast` or set it
     to `false` to select standard speed.
-  - When `get_available_thinking_levels` includes `persistent`, send
-    `{"type":"set_thinking_level","level":"persistent"}` to enable time-budgeted
-    reasoning. `cycle_thinking_level` skips this choice. Select a fixed level to
-    leave it. Unsupported models reject an explicit Persistent request.
-    `{"type":"set_thinking_level","level":"default"}` returns to the model's
-    own level, which then follows the model when it changes.
+  - `{"type":"set_thinking_level","level":"default"}` returns to the model's
+    own default thinking level, which then follows the model when it changes.
   - Idle `set_model` / `set_thinking_level` apply immediately and emit
     `session_model_changed` / `session_thinking_level_changed`. Reselecting the
     active model refreshes provider credentials without emitting an event.

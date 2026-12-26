@@ -2113,9 +2113,12 @@ pub(super) enum SummaryResult {
 /// and no continuation state from the main conversation request. A caller
 /// session ID is reused for routing; otherwise a fresh routing ID is generated,
 /// matching Pi's `sessionId ?? uuidv7()` fallback.
-fn summary_request_options(request_options: &ProviderRequestOptions) -> ProviderRequestOptions {
+fn summary_request_options(
+    provider: &ProviderClient,
+    request_options: &ProviderRequestOptions,
+) -> ProviderRequestOptions {
     let mut summary_options = request_options.clone();
-    summary_options.persistent = false;
+    provider.downgrade_persistent_to_model_default(&mut summary_options);
     summary_options.tool_choice = None;
     summary_options.max_tokens = None;
     summary_options.responses_compaction = None;
@@ -2474,7 +2477,7 @@ async fn generate_summary_from_messages(
     auto_retry_enabled: bool,
     retry_policy: super::RetryPolicy,
 ) -> Result<SummaryResult> {
-    let summary_options = summary_request_options(request_options);
+    let summary_options = summary_request_options(provider, request_options);
     let mut on_text = |_text: &str| Ok(());
     let mut retry_attempt = 0_u32;
     let completion = loop {

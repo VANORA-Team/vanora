@@ -85,6 +85,8 @@ struct ModelDefinition {
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
     reasoning: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    default_thinking_level: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
     input: Option<Vec<String>>,
@@ -119,6 +121,8 @@ struct ModelOverride {
     label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
     reasoning: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    default_thinking_level: Option<String>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
     thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
@@ -493,6 +497,11 @@ impl ModelConfig {
                 );
             }
             validate_modalities(provider_id, &definition.id, definition.input.as_deref())?;
+            validate_default_thinking_level(
+                provider_id,
+                &definition.id,
+                definition.default_thinking_level.as_deref(),
+            )?;
             validate_thinking_level_map(
                 provider_id,
                 &definition.id,
@@ -530,6 +539,11 @@ impl ModelConfig {
                 );
             }
             validate_modalities(provider_id, model_id, override_config.input.as_deref())?;
+            validate_default_thinking_level(
+                provider_id,
+                model_id,
+                override_config.default_thinking_level.as_deref(),
+            )?;
             validate_thinking_level_params(
                 provider_id,
                 model_id,
@@ -568,6 +582,79 @@ impl ModelRecord {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// Model-specific default thinking level declared by the catalog,
+    /// `models.json`, or `/codex/models` (`default_reasoning_level`).
+    pub fn declared_default_thinking_selection(&self) -> Option<crate::runtime::ThinkingSelection> {
+        let raw = self
+            .extra
+            .get("defaultThinkingLevel")
+            .or_else(|| self.extra.get("defaultReasoningLevel"))
+            .or_else(|| self.extra.get("default_reasoning_level"))
+            .and_then(Value::as_str)?
+            .trim()
+            .to_ascii_lowercase();
+        match raw.as_str() {
+            "off" | "none" => Some(crate::runtime::ThinkingSelection::Off),
+            "minimal" => Some(crate::runtime::ThinkingSelection::Level(
+                crate::runtime::ThinkingLevel::Minimal,
+            )),
+            "low" => Some(crate::runtime::ThinkingSelection::Level(
+                crate::runtime::ThinkingLevel::Low,
+            )),
+            "medium" => Some(crate::runtime::ThinkingSelection::Level(
+                crate::runtime::ThinkingLevel::Medium,
+            )),
+            "high" => Some(crate::runtime::ThinkingSelection::Level(
+                crate::runtime::ThinkingLevel::High,
+            )),
+            "xhigh" => Some(crate::runtime::ThinkingSelection::Level(
+                crate::runtime::ThinkingLevel::Xhigh,
+            )),
+            "max" => Some(crate::runtime::ThinkingSelection::Level(
+                crate::runtime::ThinkingLevel::Max,
+            )),
+            "persistent" => Some(crate::runtime::ThinkingSelection::Level(
+                crate::runtime::ThinkingLevel::Persistent,
+            )),
+            _ => None,
+        }
+    }
+
+    /// This model's default non-persistent thinking selection, normalized to
+    /// its supported levels. Falls back to `medium` (or `off` for non-reasoning
+    /// models) when the model does not declare its own default.
+    pub fn default_non_persistent_thinking_selection(&self) -> crate::runtime::ThinkingSelection {
+        if !self.capabilities.reasoning {
+            return crate::runtime::ThinkingSelection::Off;
+        }
+        let target = self
+            .declared_default_thinking_selection()
+            .filter(|selection| {
+                *selection
+                    != crate::runtime::ThinkingSelection::Level(
+                        crate::runtime::ThinkingLevel::Persistent,
+                    )
+            })
+            .unwrap_or(crate::runtime::ThinkingSelection::Level(
+                crate::runtime::ThinkingLevel::Medium,
+            ));
+        let level_name =
+            crate::runtime::model_selection::thinking_selection_level_name(target).unwrap_or("off");
+        let supported = crate::runtime::model_selection::supported_thinking_levels(self);
+        let clamped = crate::runtime::model_selection::clamp_thinking_level(level_name, &supported);
+        crate::runtime::model_selection::thinking_selection_from_name(clamped)
+    }
+
+    pub(crate) fn default_non_persistent_thinking_level(
+        &self,
+    ) -> Option<crate::runtime::ThinkingLevel> {
+        match self.default_non_persistent_thinking_selection() {
+            crate::runtime::ThinkingSelection::Level(level) => Some(level),
+            crate::runtime::ThinkingSelection::Unspecified
+            | crate::runtime::ThinkingSelection::Off => None,
+        }
     }
 }
 
@@ -673,6 +760,12 @@ fn model_from_config(
     validate_modalities(provider_id, &definition.id, definition.input.as_deref())?;
     let mut extra = BTreeMap::new();
     set_model_presentation(&mut extra, definition.rank, definition.label.as_deref());
+    if let Some(level) = &definition.default_thinking_level {
+        extra.insert(
+            "defaultThinkingLevel".to_owned(),
+            Value::String(level.clone()),
+        );
+    }
     if let Some(params) = &definition.sampling_params {
         extra.insert(
             "samplingParams".to_owned(),
@@ -735,6 +828,13 @@ fn apply_model_override(
     }
     if let Some(reasoning) = override_config.reasoning {
         model.capabilities.reasoning = reasoning;
+    }
+    if let Some(level) = &override_config.default_thinking_level {
+        validate_default_thinking_level(provider_id, &model.id, Some(level))?;
+        model.extra.insert(
+            "defaultThinkingLevel".to_owned(),
+            Value::String(level.clone()),
+        );
     }
     if let Some(level_map) = &override_config.thinking_level_map {
         validate_thinking_level_map(provider_id, &model.id, Some(level_map))?;
@@ -894,6 +994,24 @@ fn validate_thinking_level_params(
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_default_thinking_level(
+    provider_id: &str,
+    model_id: &str,
+    level: Option<&str>,
+) -> Result<()> {
+    if let Some(level) = level
+        && !matches!(
+            level,
+            "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"
+        )
+    {
+        bail!(
+            "provider {provider_id:?}, model {model_id:?}: invalid defaultThinkingLevel {level:?}"
+        );
     }
     Ok(())
 }

@@ -99,6 +99,13 @@ impl ModelRecord {
     pub fn to_pi_model_value(&self) -> serde_json::Result<Value> {
         if let Some(original) = self.original_pi_catalog_entry() {
             let mut value = original.clone();
+            if let Some(level) = self
+                .extra
+                .get("defaultThinkingLevel")
+                .and_then(Value::as_str)
+            {
+                value["defaultThinkingLevel"] = Value::String(level.to_owned());
+            }
             if self.supports_persistent() {
                 value["supportsPersistent"] = Value::Bool(true);
             }

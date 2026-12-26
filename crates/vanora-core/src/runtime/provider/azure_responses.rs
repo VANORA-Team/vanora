@@ -1575,6 +1575,15 @@ fn clamp_azure_reasoning(
     requested: ThinkingLevel,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
 ) -> Result<ThinkingLevel> {
+    if requested == ThinkingLevel::Persistent {
+        if matches!(
+            thinking_level_map.and_then(|mapping| mapping.get("persistent")),
+            Some(Some(_))
+        ) {
+            return Ok(ThinkingLevel::Persistent);
+        }
+        return clamp_azure_reasoning(ThinkingLevel::Medium, thinking_level_map);
+    }
     let levels = [
         ThinkingLevel::Minimal,
         ThinkingLevel::Low,
@@ -1625,6 +1634,7 @@ fn thinking_level_key(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 

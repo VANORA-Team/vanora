@@ -726,36 +726,44 @@ fn scoped_models_editor_search_filters_rows_and_clamps_the_selection() {
     );
 }
 
-// A direct toggle needs to restore the previous level even when a remote session
-// reports the same selection more than once. The picker only sets explicit levels.
 #[test]
-fn persistent_toggle_uses_the_current_models_levels() {
+fn persistent_is_a_model_thinking_level_without_a_dedicated_toggle() {
+    assert!(crate::slash_commands::find_command("persistent").is_none());
+
     let mut app = test_app();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let high = ThinkingSelection::Level(ThinkingLevel::High);
+    let (tx, _rx) = mpsc::unbounded_channel();
     app.update_model_info(&json!({"reasoning":true,"supportsPersistent":true}));
-    app.update_thinking_selection(high);
-    for expected in [ThinkingSelection::Persistent, high] {
-        assert!(handle_tui_persistent_command(&mut app, &tx, "/persistent"));
-        let SessionSettingRequest::Thinking(request) = rx.try_recv().unwrap() else {
-            panic!("expected a thinking selection")
-        };
-        assert_eq!(request.selection, expected);
-        app.handle_worker_event(UiEvent::ThinkingLevelFinished {
-            command: request.command,
-            selection: Some(expected),
-            error: None,
-            uncertain: false,
-        });
-        app.update_thinking_selection(expected);
-    }
+    assert!(handle_tui_thinking_command(&mut app, &tx, "/thinking"));
+    assert!(
+        app.thinking_picker
+            .as_ref()
+            .expect("picker opens")
+            .items
+            .iter()
+            .any(|item| item.value == "persistent")
+    );
+
     app.update_model_info(&json!({"reasoning":true}));
-    assert!(handle_tui_thinking_command(
-        &mut app,
-        &tx,
-        "/thinking persistent"
-    ));
-    assert!(rx.try_recv().is_err());
+    assert!(handle_tui_thinking_command(&mut app, &tx, "/thinking"));
+    assert!(
+        !app.thinking_picker
+            .as_ref()
+            .expect("picker opens")
+            .items
+            .iter()
+            .any(|item| item.value == "persistent")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let status = thinking_save_status(
+        ThinkingSelection::Level(ThinkingLevel::Persistent),
+        &settings_path,
+    );
+    assert!(status.contains("saved as the defaultThinkingLevel setting"));
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["defaultThinkingLevel"], "persistent");
 }
 
 #[test]

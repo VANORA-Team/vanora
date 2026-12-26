@@ -229,6 +229,21 @@ impl OpenAiCodexResponsesProvider {
         });
     }
 
+    fn is_persistent(&self, options: &ProviderRequestOptions) -> bool {
+        options.reasoning == Some(ThinkingLevel::Persistent)
+            && self
+                .model_record
+                .as_ref()
+                .is_some_and(|record| super::codex_tiers::persistent_budget(record).is_some())
+    }
+
+    fn default_non_persistent_level(&self) -> ThinkingLevel {
+        self.model_record
+            .as_ref()
+            .and_then(crate::runtime::ModelRecord::default_non_persistent_thinking_level)
+            .unwrap_or(ThinkingLevel::Medium)
+    }
+
     /// Effort carried by configuration_update items, or `None` when the model
     /// does not accept them. Used for the request body and the start snapshot.
     pub(crate) fn configuration_update_effort(
@@ -242,6 +257,8 @@ impl OpenAiCodexResponsesProvider {
             self.supports_reasoning,
             self.thinking_level_map.as_ref(),
             options,
+            self.is_persistent(options),
+            self.default_non_persistent_level(),
         )
     }
 
@@ -307,12 +324,14 @@ impl OpenAiCodexResponsesProvider {
         if !system.is_empty() {
             input.push(json!({"role": instruction_role, "content": system}));
         }
+        let is_persistent = self.is_persistent(options);
+        let default_level = self.default_non_persistent_level();
         input.extend(codex_input(
             messages,
             &grammar_tool_input_properties,
             &self.model,
             supports_images,
-            options.persistent,
+            is_persistent,
             configuration_update_effort.as_deref(),
         )?);
         let supports_strict_mode = model_compat
@@ -375,6 +394,8 @@ impl OpenAiCodexResponsesProvider {
             self.thinking_level_map.as_ref(),
             request_effort_baseline.as_deref(),
             options,
+            is_persistent,
+            default_level,
         )?;
 
         let call_context = ProviderCallContext {
@@ -518,12 +539,14 @@ impl OpenAiCodexResponsesProvider {
         if !system.is_empty() {
             input.push(json!({"role": instruction_role, "content": system}));
         }
+        let is_persistent = self.is_persistent(options);
+        let default_level = self.default_non_persistent_level();
         input.extend(codex_input(
             messages,
             &grammar_tool_input_properties,
             &self.model,
             supports_images,
-            options.persistent,
+            is_persistent,
             configuration_update_effort.as_deref(),
         )?);
         let supports_strict_mode = model_compat
@@ -578,6 +601,8 @@ impl OpenAiCodexResponsesProvider {
             self.thinking_level_map.as_ref(),
             request_effort_baseline.as_deref(),
             &compaction_options,
+            is_persistent,
+            default_level,
         )?;
 
         let endpoint = codex_endpoint(self.base_url.as_deref())?;
@@ -1582,6 +1607,8 @@ fn codex_configuration_update_effort(
     supports_reasoning: bool,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
     options: &ProviderRequestOptions,
+    is_persistent: bool,
+    default_level: ThinkingLevel,
 ) -> Option<String> {
     if !supports_reasoning
         || compat
@@ -1591,11 +1618,11 @@ fn codex_configuration_update_effort(
     {
         return None;
     }
-    if options.persistent {
+    if is_persistent {
         return Some("disabled".to_owned());
     }
     match options.reasoning {
-        Some(level) => clamp_codex_reasoning(level, true, thinking_level_map),
+        Some(level) => clamp_codex_reasoning(level, true, thinking_level_map, default_level),
         None => match thinking_level_map.and_then(|map| map.get("off")) {
             Some(None) => None,
             Some(Some(effort)) => Some(effort.clone()),
@@ -1610,6 +1637,8 @@ fn apply_codex_generation_options(
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
     request_effort_baseline: Option<&str>,
     options: &ProviderRequestOptions,
+    is_persistent: bool,
+    default_level: ThinkingLevel,
 ) -> Result<()> {
     if let Some(temperature) = options.temperature {
         if !temperature.is_finite() {
@@ -1630,15 +1659,18 @@ fn apply_codex_generation_options(
     }
 
     // Codex uses its client-side turn budget with the wire effort `disabled`.
-    if let Some(effort) = request_effort_baseline.or(options.persistent.then_some("disabled")) {
+    if let Some(effort) = request_effort_baseline.or(is_persistent.then_some("disabled")) {
         request_body["reasoning"] = json!({
             "effort": effort,
             "summary": codex_reasoning_summary(options)?
         });
     } else if let Some(requested) = options.reasoning {
-        if let Some(effort) =
-            clamp_codex_reasoning(requested, supports_reasoning, thinking_level_map)
-        {
+        if let Some(effort) = clamp_codex_reasoning(
+            requested,
+            supports_reasoning,
+            thinking_level_map,
+            default_level,
+        ) {
             request_body["reasoning"] = json!({
                 "effort": effort,
                 "summary": codex_reasoning_summary(options)?
@@ -1675,9 +1707,21 @@ fn clamp_codex_reasoning(
     requested: ThinkingLevel,
     supports_reasoning: bool,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    default_level: ThinkingLevel,
 ) -> Option<String> {
     if !supports_reasoning {
         return None;
+    }
+    if requested == ThinkingLevel::Persistent {
+        if let Some(Some(mapped)) = thinking_level_map.and_then(|map| map.get("persistent")) {
+            return Some(mapped.clone());
+        }
+        let fallback = if default_level == ThinkingLevel::Persistent {
+            ThinkingLevel::Medium
+        } else {
+            default_level
+        };
+        return clamp_codex_reasoning(fallback, supports_reasoning, thinking_level_map, fallback);
     }
     let levels = [
         ThinkingLevel::Minimal,
@@ -1726,6 +1770,7 @@ fn codex_thinking_level_key(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 
@@ -2485,7 +2530,7 @@ mod tests {
             None,
             None,
         )?;
-        session.set_thinking_selection(ThinkingSelection::Persistent)?;
+        session.set_thinking_selection(ThinkingSelection::Level(ThinkingLevel::Persistent))?;
         session
             .prompt("Check the clock".into(), &mut |_| Ok(()))
             .await?;

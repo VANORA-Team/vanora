@@ -1,4 +1,4 @@
-//! Account-specific Fast and Persistent availability from the ChatGPT Codex model catalog.
+//! Account-specific Fast, Persistent, and default-reasoning metadata from the ChatGPT Codex model catalog.
 
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
@@ -25,6 +25,8 @@ struct Model {
     #[serde(default)]
     service_tiers: Vec<Tier>,
     #[serde(default)]
+    default_reasoning_level: Option<String>,
+    #[serde(default)]
     supported_reasoning_levels: Vec<Value>,
     model_messages: Option<ModelMessages>,
 }
@@ -47,6 +49,20 @@ const BUDGET_KEY: &str = "codexPersistentBudget";
 pub(crate) fn persistent_budget(model: &ModelRecord) -> Option<TurnBudget> {
     let budget: TurnBudget = serde_json::from_value(model.extra.get(BUDGET_KEY)?.clone()).ok()?;
     (budget.budget_seconds > 0).then_some(budget)
+}
+
+fn normalize_default_reasoning_level(level: Option<&str>) -> Option<&'static str> {
+    match level?.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some("off"),
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        "persistent" => Some("persistent"),
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,8 +100,13 @@ impl Catalog {
                             .iter()
                             .any(|level| level["effort"] == "persistent")
                 });
-            if fast.is_some() || budget.is_some() {
-                descriptions.insert(model.slug, json!({"fast":fast, "budget":budget}));
+            let default_level =
+                normalize_default_reasoning_level(model.default_reasoning_level.as_deref());
+            if fast.is_some() || budget.is_some() || default_level.is_some() {
+                descriptions.insert(
+                    model.slug,
+                    json!({"fast": fast, "budget": budget, "default": default_level}),
+                );
             }
         }
         // A successful empty result revokes any previously advertised tiers.
@@ -168,6 +189,7 @@ fn apply_cached(models: &mut [ModelRecord], source: Option<(&Path, &str)>) {
     for model in models {
         model.extra.remove("fastDescription");
         model.extra.remove(BUDGET_KEY);
+        model.extra.remove("defaultThinkingLevel");
         if official(model.base_url.as_deref())
             && let Some(entry) = tiers.as_ref().and_then(|map| map.get(&model.id))
         {
@@ -182,6 +204,12 @@ fn apply_cached(models: &mut [ModelRecord], source: Option<(&Path, &str)>) {
                     .extra
                     .insert(BUDGET_KEY.into(), entry["budget"].clone());
             }
+            if let Some(level) = normalize_default_reasoning_level(entry["default"].as_str()) {
+                model.extra.insert(
+                    "defaultThinkingLevel".into(),
+                    Value::String(level.to_owned()),
+                );
+            }
         }
     }
 }
@@ -189,10 +217,12 @@ fn apply_cached(models: &mut [ModelRecord], source: Option<(&Path, &str)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{ThinkingLevel, ThinkingSelection};
     use serde_json::json;
 
     #[test]
-    fn codex_fast_and_persistent_follow_account_catalog_across_refreshes() -> Result<()> {
+    fn codex_fast_persistent_and_default_level_follow_account_catalog_across_refreshes()
+    -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = cache::path(dir.path());
         let mut models = crate::runtime::model_catalog::parse_provider_catalog(
@@ -204,7 +234,9 @@ mod tests {
         )?;
         let catalog: Catalog = serde_json::from_value(json!({"models":[
             {"slug":"gpt-6.2-sol", "service_tiers":[{"id":"ultrafast"}]},
-            {"slug":"gpt-next", "service_tiers":[{"id":"priority","description":"account speed"}],
+            {"slug":"gpt-next",
+             "service_tiers":[{"id":"priority","description":"account speed"}],
+             "default_reasoning_level":"high",
              "supported_reasoning_levels":[{"effort":"persistent"}],
              "model_messages":{"persistent_turn_budget":{"budget_seconds":86400,"refresh_interval_seconds":43200}}}
         ]}))?;
@@ -213,14 +245,20 @@ mod tests {
         assert!(!models[0].supports_fast());
         assert_eq!(models[1].fast_description(), Some("account speed"));
         assert!(models[1].supports_persistent());
+        assert_eq!(
+            models[1].declared_default_thinking_selection(),
+            Some(ThinkingSelection::Level(ThinkingLevel::High))
+        );
         apply_cached(&mut models, Some((&path, "second")));
         assert!(!models[1].supports_fast());
         assert!(!models[1].supports_persistent());
+        assert_eq!(models[1].declared_default_thinking_selection(), None);
         let revoked: Catalog = serde_json::from_value(json!({"models":[{"slug":"gpt-next"}]}))?;
         revoked.save(&path, "first")?;
         apply_cached(&mut models, Some((&path, "first")));
         assert!(!models[1].supports_fast());
         assert!(!models[1].supports_persistent());
+        assert_eq!(models[1].declared_default_thinking_selection(), None);
         Ok(())
     }
 }

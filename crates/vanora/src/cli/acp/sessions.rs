@@ -417,7 +417,6 @@ pub(super) async fn config(agent: &AgentSession) -> Result<Vec<Value>> {
         thinking: match agent.thinking_selection() {
             ThinkingSelection::Unspecified => "default".to_owned(),
             ThinkingSelection::Off => "off".to_owned(),
-            ThinkingSelection::Persistent => "persistent".to_owned(),
             ThinkingSelection::Level(level) => {
                 serde_json::from_value(serde_json::to_value(level)?)?
             }

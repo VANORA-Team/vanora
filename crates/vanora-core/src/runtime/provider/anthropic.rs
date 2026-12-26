@@ -2974,6 +2974,7 @@ fn thinking_level_from_str(value: &str) -> Option<ThinkingLevel> {
         "high" => Some(ThinkingLevel::High),
         "xhigh" => Some(ThinkingLevel::Xhigh),
         "max" => Some(ThinkingLevel::Max),
+        "persistent" => Some(ThinkingLevel::Persistent),
         _ => None,
     }
 }
@@ -2989,10 +2990,11 @@ fn anthropic_effort(
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     };
     let default = match level {
         ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::Medium | ThinkingLevel::Persistent => "medium",
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
     };
     thinking_level_map
@@ -3006,13 +3008,13 @@ fn thinking_budget(level: ThinkingLevel, budgets: Option<&ThinkingBudgets>) -> u
     let defaults = match level {
         ThinkingLevel::Minimal => 1024,
         ThinkingLevel::Low => 2048,
-        ThinkingLevel::Medium => 8192,
+        ThinkingLevel::Medium | ThinkingLevel::Persistent => 8192,
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => 16384,
     };
     let configured = budgets.and_then(|budgets| match level {
         ThinkingLevel::Minimal => budgets.minimal,
         ThinkingLevel::Low => budgets.low,
-        ThinkingLevel::Medium => budgets.medium,
+        ThinkingLevel::Medium | ThinkingLevel::Persistent => budgets.medium,
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => budgets.high,
     });
     configured.unwrap_or(defaults)

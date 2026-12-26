@@ -231,6 +231,8 @@ pub enum ThinkingLevel {
     Xhigh,
     /// Maximum reasoning effort.
     Max,
+    /// Model-managed persistent reasoning effort on supported models (such as `gpt-6.3-astra`).
+    Persistent,
 }
 
 /// Native `prompt_mode` setting accepted by Mistral Conversations.
@@ -541,8 +543,6 @@ pub struct ProviderRequestOptions {
     pub responses_compaction: Option<ResponsesCompactionMode>,
     /// Provider-neutral reasoning effort.
     pub reasoning: Option<ThinkingLevel>,
-    /// Use time-budgeted reasoning on a compatible Responses model. Mutually exclusive with `reasoning`.
-    pub persistent: bool,
     /// Mistral-native prompt mode. Overrides the mode inferred from `reasoning`.
     pub mistral_prompt_mode: Option<MistralPromptMode>,
     /// Mistral-native reasoning effort, including an explicit `none` value.
@@ -655,7 +655,6 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("mid_convo", &self.mid_convo)
             .field("responses_compaction", &self.responses_compaction)
             .field("reasoning", &self.reasoning)
-            .field("persistent", &self.persistent)
             .field("mistral_prompt_mode", &self.mistral_prompt_mode)
             .field("mistral_reasoning_effort", &self.mistral_reasoning_effort)
             .field("google_thinking", &self.google_thinking)
@@ -709,11 +708,7 @@ pub struct DeferredFetchOptions {
 
 impl ProviderRequestOptions {
     pub(crate) fn thinking_name(&self) -> Option<&'static str> {
-        if self.persistent {
-            Some("persistent")
-        } else {
-            self.reasoning.map(crate::runtime::thinking_level_name)
-        }
+        self.reasoning.map(crate::runtime::thinking_level_name)
     }
 
     pub(crate) fn cache_key(&self, compat: Option<&Value>) -> Option<&str> {
@@ -813,7 +808,7 @@ impl ProviderRequestOptions {
         {
             names.push("mid_convo");
         }
-        if self.reasoning.is_some() || self.persistent {
+        if self.reasoning.is_some() {
             names.push("reasoning");
         }
         if self.mistral_prompt_mode.is_some() {

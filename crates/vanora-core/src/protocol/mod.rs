@@ -882,9 +882,9 @@ pub enum RpcTransport {
 
 /// Thinking level accepted by `set_thinking_level` and returned by `get_state`.
 ///
-/// `persistent` is a separate selection rather than a step in the reasoning
-/// ladder: models advertise it through `thinkingLevelMap`, and switching to it
-/// never happens through `cycle_thinking_level`.
+/// `persistent` is available on models that advertise it (such as `gpt-6.3-astra`
+/// or models with a `thinkingLevelMap.persistent` entry) and otherwise clamps to
+/// the highest supported level.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RpcThinkingLevel {

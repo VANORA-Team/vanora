@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use super::{assistant_message_from_completion, unix_timestamp_ms};
 use crate::runtime::{
-    ProviderRequestOptions,
+    ProviderRequestOptions, ThinkingLevel,
     model::{COMPACTION_CHECKPOINT_STOP_REASON, Completion, Message, PiAssistantMessage, ToolSpec},
     pi_iso_timestamp,
     provider::{MidConvoUpdate, ProviderClient, codex_tiers::TurnBudget},
@@ -31,7 +31,9 @@ pub(crate) fn codex_budget(
     provider: &ProviderClient,
     options: &ProviderRequestOptions,
 ) -> Option<TurnBudget> {
-    if !options.persistent || provider.history_identity().1 != "openai-codex-responses" {
+    if options.reasoning != Some(ThinkingLevel::Persistent)
+        || provider.history_identity().1 != "openai-codex-responses"
+    {
         return None;
     }
     crate::runtime::provider::codex_tiers::persistent_budget(provider.model_record()?)

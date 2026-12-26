@@ -73,7 +73,8 @@ impl AutoReviewer for ProviderAutoReviewer<'_> {
             // review is a standalone request and must not redirect continuations
             // for the user's next turn.
             let mut options = self.options.clone();
-            options.persistent = false;
+            self.provider
+                .downgrade_persistent_to_model_default(&mut options);
             options.session_id = None;
             options.prompt_cache_key = None;
             let response = async {

@@ -2321,6 +2321,7 @@ fn additional_model_request_fields(
         } else {
             let level = match reasoning {
                 ThinkingLevel::Xhigh | ThinkingLevel::Max => ThinkingLevel::High,
+                ThinkingLevel::Persistent => ThinkingLevel::Medium,
                 level => level,
             };
             let budget = thinking_adjustment
@@ -2358,14 +2359,14 @@ fn thinking_budget(level: ThinkingLevel, options: &ProviderRequestOptions) -> u3
         .and_then(|budgets| match level {
             ThinkingLevel::Minimal => budgets.minimal,
             ThinkingLevel::Low => budgets.low,
-            ThinkingLevel::Medium => budgets.medium,
+            ThinkingLevel::Medium | ThinkingLevel::Persistent => budgets.medium,
             ThinkingLevel::High => budgets.high,
             ThinkingLevel::Xhigh | ThinkingLevel::Max => budgets.high,
         });
     custom.unwrap_or(match level {
         ThinkingLevel::Minimal => 1_024,
         ThinkingLevel::Low => 2_048,
-        ThinkingLevel::Medium => 8_192,
+        ThinkingLevel::Medium | ThinkingLevel::Persistent => 8_192,
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => 16_384,
     })
 }
@@ -2428,7 +2429,7 @@ fn map_thinking_effort(
     }
     match level {
         ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_owned(),
-        ThinkingLevel::Medium => "medium".to_owned(),
+        ThinkingLevel::Medium | ThinkingLevel::Persistent => "medium".to_owned(),
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high".to_owned(),
     }
 }
@@ -2443,7 +2444,7 @@ fn map_gpt_effort(model: Option<&ModelRecord>, level: ThinkingLevel) -> String {
     }
     match level {
         ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_owned(),
-        ThinkingLevel::Medium => "medium".to_owned(),
+        ThinkingLevel::Medium | ThinkingLevel::Persistent => "medium".to_owned(),
         ThinkingLevel::High => "high".to_owned(),
         ThinkingLevel::Xhigh => "xhigh".to_owned(),
         ThinkingLevel::Max => "max".to_owned(),
@@ -2453,7 +2454,7 @@ fn map_gpt_effort(model: Option<&ModelRecord>, level: ThinkingLevel) -> String {
 fn map_gpt_oss_effort(level: ThinkingLevel) -> &'static str {
     match level {
         ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::Medium | ThinkingLevel::Persistent => "medium",
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
     }
 }
@@ -2468,7 +2469,7 @@ fn map_bedrock_kimi_effort(model: Option<&ModelRecord>, level: ThinkingLevel) ->
     }
     match level {
         ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_owned(),
-        ThinkingLevel::Medium => "medium".to_owned(),
+        ThinkingLevel::Medium | ThinkingLevel::Persistent => "medium".to_owned(),
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high".to_owned(),
     }
 }
@@ -2483,7 +2484,10 @@ fn map_bedrock_glm_effort(model: Option<&ModelRecord>, level: ThinkingLevel) -> 
     }
     match level {
         ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_owned(),
-        ThinkingLevel::Medium | ThinkingLevel::High | ThinkingLevel::Xhigh => "high".to_owned(),
+        ThinkingLevel::Medium
+        | ThinkingLevel::Persistent
+        | ThinkingLevel::High
+        | ThinkingLevel::Xhigh => "high".to_owned(),
         ThinkingLevel::Max => "max".to_owned(),
     }
 }
@@ -2496,6 +2500,7 @@ fn thinking_level_name(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::Xhigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 
