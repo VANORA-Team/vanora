@@ -269,7 +269,9 @@ In `--mode rpc`:
   `deny`. `get_state` reports the
   session's [`sandboxCapabilities`](sandbox.md#sandbox-status).
 - Long-running interactive `bash` calls return a session ID for `write_stdin`
-  (collect output, send input, or stop the process group). Exit status arrives
+  (collect output, send input, or stop the process group). `ps` lists this
+  session's background shell processes, including recently exited ones, so the
+  agent can recover a session ID or check its status. Exit status arrives
   as a `role: "custom"`, `customType: "runtime_notification"` message.
   Session history can also contain notifications with `display: false`, such
   as a permission change. They are meant for the agent, so clients should not

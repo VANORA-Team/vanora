@@ -202,7 +202,7 @@ rules cannot override a plan-mode refusal.
 ## Tool exposure
 
 Sessions default to `"toolExposure": "compact"`. Core tools such as `read`,
-`bash`, `edit`, `write`, `grep` and `find` are available directly. Other
+`bash`, `ps`, `edit`, `write`, `grep` and `find` are available directly. Other
 capabilities are discovered on demand. `tool_search` includes short capability
 hints and connected MCP sources. LSP tools require a trusted local workspace
 with LSP enabled.

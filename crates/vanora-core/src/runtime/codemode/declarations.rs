@@ -213,6 +213,15 @@ pub(super) fn tool_output_schema(name: &str) -> Value {
                 }
             ]
         }),
+        "ps" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "processes": {"type": "array", "items": {}},
+                "running": {"type": "number"},
+                "exited": {"type": "number"}
+            },
+            "required": ["processes", "running", "exited"]
+        }),
         "list_mcp_resources" | "list_mcp_resource_templates" => serde_json::json!({
             "type": "object",
             "properties": {

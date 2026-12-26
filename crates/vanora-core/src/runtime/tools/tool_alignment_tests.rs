@@ -1566,6 +1566,94 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn ps_lists_background_sessions_and_does_not_drain_their_output() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let mcp = McpClientManager::empty(root.clone());
+    let cancellation = CancellationToken::new();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let permissions = test_permissions(PermissionMode::Allow);
+    let run = async |name: &str, input: Value| -> Result<ToolResult> {
+        let call = tool_call(name, input);
+        let authorized = authorize_without_wait(&call, &root, &permissions, &HashSet::new())?
+            .context("an ordinary call needs no approval")?;
+        Ok(execute_parallel_tool(
+            authorized,
+            &root,
+            &workspace,
+            &executor,
+            None,
+            None,
+            &mcp,
+            &cancellation,
+            None,
+            &mut |_| Ok(()),
+        )
+        .await)
+    };
+    let empty = run("ps", json!({})).await?;
+    assert!(!empty.is_error, "{}", empty.content);
+    assert!(
+        empty.content.contains("No background shell processes"),
+        "{}",
+        empty.content
+    );
+
+    let started = run(
+        "bash",
+        json!({"command": "IFS= read -r line; printf 'kept output'; exit 7", "yieldMs": 250}),
+    )
+    .await?;
+    let id = started.details.as_ref().context("start details")?["sessionId"]
+        .as_str()
+        .context("running session ID")?
+        .to_owned();
+
+    let running = run("ps", json!({})).await?;
+    assert!(!running.is_error, "{}", running.content);
+    assert!(running.content.contains(&id), "{}", running.content);
+    assert!(running.content.contains("running"), "{}", running.content);
+    assert!(running.content.contains("IFS= read"), "{}", running.content);
+    assert_eq!(
+        running.codemode_value.as_ref().unwrap()["running"],
+        json!(1)
+    );
+    assert_eq!(running.codemode_value.as_ref().unwrap()["exited"], json!(0));
+
+    let mut read = run(
+        "write_stdin",
+        json!({"sessionId": id, "chars": "go\n", "yieldMs": 0}),
+    )
+    .await?;
+    let mut output = read.content.clone();
+    while read
+        .details
+        .as_ref()
+        .and_then(|details| details["status"].as_str())
+        == Some("running")
+    {
+        read = run("write_stdin", json!({"sessionId": id, "yieldMs": 30000})).await?;
+        output.push_str(&read.content);
+    }
+    assert!(output.contains("kept output"), "{output}");
+    assert!(read.is_error, "{}", read.content);
+
+    let exited = run("ps", json!({})).await?;
+    assert!(!exited.is_error, "{}", exited.content);
+    assert!(exited.content.contains(&id), "{}", exited.content);
+    assert!(
+        exited.content.contains("exited (code 7)"),
+        "{}",
+        exited.content
+    );
+    assert_eq!(exited.codemode_value.as_ref().unwrap()["running"], json!(0));
+    assert_eq!(exited.codemode_value.as_ref().unwrap()["exited"], json!(1));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn steering_releases_stdin_reads_without_replaying_input() -> Result<()> {
     use crate::runtime::queue::QueueRunState;
     use crate::runtime::tool_command::{SandboxPermissions, ToolCommandSessionStart};

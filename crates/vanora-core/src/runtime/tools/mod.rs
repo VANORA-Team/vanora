@@ -11,6 +11,7 @@ mod grep;
 pub(crate) mod host_coordination;
 mod image_generate;
 mod ls;
+mod ps;
 mod read;
 mod registry;
 mod schema_coerce;
@@ -47,6 +48,7 @@ use self::{
     find::find_files,
     grep::grep_files,
     ls::list_directory,
+    ps::run_ps,
     read::read_file,
     write::write_file,
     write_stdin::run_write_stdin,
@@ -1177,6 +1179,7 @@ pub(crate) fn is_stateless_tool(name: &str) -> bool {
                 | "write"
                 | "edit"
                 | "bash"
+                | "ps"
                 | "write_stdin"
                 | "ask"
                 | "lsp"
@@ -1593,6 +1596,12 @@ async fn dispatch_stateless(
                     }
                 },
             );
+        }
+        "ps" => {
+            return Some(match run_ps(&call.input, command_executor.as_ref()) {
+                Ok(result) => finalize_tool_result(result),
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            });
         }
         "write_stdin" => {
             return Some(

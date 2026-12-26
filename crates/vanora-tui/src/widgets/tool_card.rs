@@ -981,9 +981,10 @@ fn bash_timer(detail: &ToolCallDetails) -> Option<String> {
 }
 
 /// The tools whose expanded card paints the call's result instead of its JSON arguments.
-const RESULT_FIRST_TOOLS: [&str; 12] = [
+const RESULT_FIRST_TOOLS: [&str; 13] = [
     "bash",
     "write_stdin",
+    "ps",
     "read",
     "edit",
     "write",

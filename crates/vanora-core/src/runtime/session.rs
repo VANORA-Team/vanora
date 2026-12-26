@@ -2209,6 +2209,7 @@ impl AgentSession {
                 "ask",
                 "todo",
                 "bash",
+                "ps",
                 "write_stdin",
             ]
             .into_iter()

@@ -477,9 +477,8 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
             Some("defer") => ToolCapability::State,
             Some(_) => ToolCapability::Subagent,
         },
-        "task_list" | "task_get" | "list_agents" | "team_session_list" | "team_task_list" => {
-            ToolCapability::ReadOnly
-        }
+        "task_list" | "task_get" | "list_agents" | "team_session_list" | "team_task_list"
+        | "ps" => ToolCapability::ReadOnly,
         "team_task_create" | "team_task_update" | "team_task_claim" => ToolCapability::FileWrite,
         "subagent" => match input_action(input) {
             Some("list" | "workspaces" | "status" | "wait" | "result") => ToolCapability::ReadOnly,
@@ -2438,6 +2437,7 @@ mod tests {
             "lsp",
             "lsp_diagnostics",
             "history",
+            "ps",
         ] {
             assert_eq!(
                 classify_tool(name, &json!({})),

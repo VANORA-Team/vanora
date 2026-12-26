@@ -201,10 +201,20 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             name: "worker".to_owned(),
             builtin: true,
             description: "Implements a scoped change in the assigned working directory and reports the result to the parent.".to_owned(),
-            tools: ["read", "write", "edit", "bash", "write_stdin", "grep", "find", "ls"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            tools: [
+                "read",
+                "write",
+                "edit",
+                "bash",
+                "ps",
+                "write_stdin",
+                "grep",
+                "find",
+                "ls",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             model: None,
             isolation: SubagentIsolation::Worktree,
             disallowed_tools: Vec::new(),

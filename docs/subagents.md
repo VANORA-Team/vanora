@@ -402,7 +402,9 @@ The working row shows the number of background shell commands still running
 in the current session, even with the sidebar open. `Bash ●2` means two
 commands are running. Reading their output does not increase the count.
 The count disappears when the last command exits. Each Bash card shows
-its command's result.
+its command's result. The agent can list running and recently exited background
+shell sessions with `ps`, then use `write_stdin` with a returned session ID to
+read output, send input, or stop one.
 
 ```text
 ╭─ Agents · 3 working · 1 new ─────────╮

@@ -327,6 +327,37 @@ fn bash_card_ends_with_pis_timer_line() {
     }
 }
 #[test]
+fn ps_card_shows_its_process_list_without_arguments() {
+    init_test_theme();
+    let detail = with_output(
+        tool_detail("ps", json!({})),
+        "Background shell processes (1 running, 0 exited):\n- cmd-1  running  12s  cargo test",
+    );
+    let expanded = card_texts(&render(&detail, true, false, 80, None, "Ctrl+O"));
+    assert!(
+        expanded
+            .iter()
+            .any(|row| row.contains("Background shell processes")),
+        "{expanded:?}"
+    );
+    assert!(
+        !expanded.iter().any(|row| row.contains("Input:")),
+        "ps takes no arguments, so its expanded card shows the result: {expanded:?}"
+    );
+    assert!(
+        !expanded.iter().any(|row| row.contains("[Tool details:")),
+        "the process list is the result, not a second details dump: {expanded:?}"
+    );
+    let collapsed = card_texts(&render(&detail, false, false, 80, None, "Ctrl+O"));
+    assert!(
+        collapsed
+            .iter()
+            .any(|row| row.contains("Background shell processes")),
+        "{collapsed:?}"
+    );
+}
+
+#[test]
 fn background_bash_card_tracks_running_then_settled_state_and_write_stdin_title() {
     init_test_theme();
     let mut transcript = crate::Transcript::default();

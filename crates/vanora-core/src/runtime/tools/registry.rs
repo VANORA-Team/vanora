@@ -123,7 +123,7 @@ pub(crate) fn send_message_spec(team: bool) -> ToolSpec {
 /// the registry's description with the one for its current shell.
 pub(crate) fn bash_description(shell: &crate::runtime::tool_shell::ToolShell) -> String {
     format!(
-        "{} For ordinary workspace calls, pass just `command`. Omitted permissions default to `use_default`. If the user, a reviewer, or host policy refuses an operation, stop attempting it while that refusal is in force. It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Pass `expectedMs` to estimate how long the command will take; a backgrounded command is checked on at that time, then every 10 minutes while it is still running (the estimate is capped at 600000 ms). write_stdin accepts that ID to collect output, send input or stop the process group. A PTY supports terminal-oriented programs, while the default uses separate pipes. timeout is optional and measured in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.",
+        "{} For ordinary workspace calls, pass just `command`. Omitted permissions default to `use_default`. If the user, a reviewer, or host policy refuses an operation, stop attempting it while that refusal is in force. It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Pass `expectedMs` to estimate how long the command will take; a backgrounded command is checked on at that time, then every 10 minutes while it is still running (the estimate is capped at 600000 ms). write_stdin accepts that ID to collect output, send input or stop the process group. ps lists this session's background shell processes and their status. A PTY supports terminal-oriented programs, while the default uses separate pipes. timeout is optional and measured in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.",
         shell.bash_tool_summary()
     )
 }
@@ -216,6 +216,13 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "required": ["sessionId"],
                 "additionalProperties": false
             }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
+        ToolSpec {
+            name: "ps".to_owned(),
+            description: "Lists this session's background shell processes started by bash: session ID, status, exit code, elapsed time, working directory, and command. Use write_stdin with a session ID to read output, send input, or stop a running process. Exited processes are retained briefly; use this when you need a session ID you no longer have.".to_owned(),
+            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: None,
         },

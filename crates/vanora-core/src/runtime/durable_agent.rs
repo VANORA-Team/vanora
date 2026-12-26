@@ -803,7 +803,7 @@ impl DurableToolExecutor for Tools {
         // something outside the journal, and none of them receives a key the
         // external system would deduplicate, so none may claim idempotency.
         match tool_name {
-            "read" | "grep" | "find" | "ls" | "glob" | "tool_search" | "todo" | "goal" => {
+            "read" | "grep" | "find" | "ls" | "glob" | "tool_search" | "todo" | "goal" | "ps" => {
                 ToolReplayPolicy::ReplaySafe
             }
             _ => ToolReplayPolicy::AtLeastOnce,

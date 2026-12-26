@@ -2844,6 +2844,7 @@ async fn run_prompt_body(
                         | "write"
                         | "edit"
                         | "bash"
+                        | "ps"
                         | "write_stdin"
                         | "ask"
                         | "web_fetch"

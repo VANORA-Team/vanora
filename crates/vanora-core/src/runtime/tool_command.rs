@@ -606,7 +606,7 @@ const MAX_PROCESS_PREVIEW_BYTES: usize = 32 * 1024;
 const MAX_RETAINED_BACKGROUND_PROCESSES: usize = 32;
 const MAX_UNBACKGROUNDED_EXITED_PROCESSES: usize = 64;
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| {

@@ -734,7 +734,7 @@ fn message_chunks(message: &Value, id: &str) -> Vec<Value> {
 
 fn tool_call(cwd: &Path, id: &str, name: &str, input: &Value) -> Value {
     let kind = match name {
-        "read" | "ls" => "read",
+        "read" | "ls" | "ps" => "read",
         "write" | "edit" => "edit",
         "bash" | "write_stdin" | "process" => "execute",
         "find" | "grep" | "web_search" | "lsp" => "search",
