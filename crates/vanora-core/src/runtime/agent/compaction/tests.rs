@@ -1,5 +1,7 @@
 use super::*;
-use crate::runtime::model::ToolCall;
+use crate::runtime::model::{
+    PiAssistantMessage, PiStopReason, PiThinkingContent, PiUsage, ToolCall,
+};
 use serde_json::json;
 
 const LOCAL_IDENTITY: (&str, &str, &str) = ("openai", "openai-responses", "gpt-5.4");
@@ -85,6 +87,52 @@ fn codex_checkpoint_keeps_its_opaque_item_and_visible_tool_exchange() {
     // A different model can use the retained exchange without the opaque item.
     let switched = project_context_excluding(&messages, LOCAL_IDENTITY, &HashSet::from([3]));
     assert_messages(&switched, &[&messages[1], &messages[2], &messages[5]]);
+}
+
+// Replay thinking is part of the context a provider receives, so compaction
+// must count it even when the legacy assistant text projection is empty.
+#[test]
+fn replay_thinking_counts_toward_the_context_estimate() {
+    let thinking = "Reason about the checkpoint boundary. ".repeat(20);
+    let messages = [Message::Assistant {
+        text: String::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        stop_reason: Some("stop".to_owned()),
+        response_id: None,
+        replay: Some(PiAssistantMessage {
+            content: vec![PiAssistantContent::Thinking(PiThinkingContent {
+                thinking: thinking.clone(),
+                thinking_signature: None,
+                redacted: None,
+            })],
+            api: LOCAL_IDENTITY.1.to_owned(),
+            provider: LOCAL_IDENTITY.0.to_owned(),
+            model: LOCAL_IDENTITY.2.to_owned(),
+            response_model: None,
+            response_id: None,
+            provider_thinking_level: None,
+            thinking_level: None,
+            usage: PiUsage::default(),
+            stop_reason: PiStopReason::Stop,
+            error_message: None,
+            diagnostics: Vec::new(),
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp: 0,
+            duration_ms: None,
+            first_token_ms: None,
+            responses_timing: Vec::new(),
+            reasoning_deadline_ms: None,
+        }),
+    }];
+    let view = ContextView::new(&messages, LOCAL_IDENTITY, &HashSet::new());
+
+    assert_eq!(
+        view.estimated_tokens(&messages, &HashSet::new()),
+        estimate::estimate_text_tokens(&thinking)
+    );
 }
 
 fn tool_exchange() -> [Message; 2] {

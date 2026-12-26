@@ -71,6 +71,8 @@ pub(super) fn is_context_overflow_error(
         "context_window_exceeded",
         "too many tokens",
         "token limit exceeded",
+        "max_tokens is too large",
+        "max_completion_tokens is too large",
     ];
     if CONTEXT_OVERFLOW_PATTERNS
         .iter()
@@ -526,6 +528,8 @@ mod tests {
             "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)",
             "This model's maximum prompt length is 131072 but the request contains 537812 tokens",
             "Input length 265330 exceeds the maximum allowed input length of 262144 tokens",
+            "max_tokens is too large: 393216",
+            "max_completion_tokens is too large: 393216",
         ] {
             assert!(
                 is_context_overflow_error(message, None),

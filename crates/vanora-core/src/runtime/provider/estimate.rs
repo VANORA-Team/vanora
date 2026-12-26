@@ -1,5 +1,5 @@
 //! Context-token estimation shared by the provider adapters, mirroring
-//! pi-ai's `packages/ai/src/utils/estimate.ts`.
+//! pi-ai's `packages/ai/src/utils/estimate.ts` with CJK-aware character weights.
 
 use serde_json::Value;
 
@@ -11,31 +11,34 @@ use crate::runtime::{
 /// Pi's `ESTIMATED_IMAGE_CHARS`: the placeholder size of one image block.
 pub(crate) const ESTIMATED_IMAGE_CHARS: u64 = 4_800;
 
-/// Pi uses `String.length`, which counts UTF-16 code units rather than chars.
-fn ecmascript_string_length(text: &str) -> u64 {
-    text.encode_utf16().count() as u64
+/// Weighted character units for token estimation. ASCII counts two units so
+/// seven units per token preserve Pi's `chars / 3.5` estimate. Non-ASCII text
+/// counts one token per UTF-16 code unit, keeping CJK text from being
+/// underestimated.
+pub(crate) fn char_weight(ch: char) -> u64 {
+    if ch.is_ascii() {
+        2
+    } else {
+        7 * ch.len_utf16() as u64
+    }
 }
 
-/// Pi estimates ceil(chars / 3.5) tokens, which is `(chars * 2 + 6) / 7` in
-/// integer arithmetic.
-fn estimate_tokens_from_chars(chars: u64) -> u64 {
-    chars.saturating_mul(2).saturating_add(6) / 7
-}
-
-/// Pi `estimateTextTokens`.
-pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
-    estimate_tokens_from_chars(ecmascript_string_length(text))
-}
-
-/// The length [`estimate_text_tokens`] counts in `text`. Text that arrives in pieces adds up its
+/// The weighted length [`estimate_text_tokens`] counts in `text`. Text that arrives in pieces adds up its
 /// lengths and estimates the total once, so each piece's rounding does not add up.
 pub(crate) fn text_length(text: &str) -> u64 {
-    ecmascript_string_length(text)
+    text.chars()
+        .map(char_weight)
+        .fold(0_u64, u64::saturating_add)
 }
 
-/// [`estimate_text_tokens`] for text of [`text_length`] `length`.
+/// [`estimate_text_tokens`] for text of [`text_length`] `length` weighted units.
 pub(crate) fn estimate_tokens_for_length(length: u64) -> u64 {
-    estimate_tokens_from_chars(length)
+    length.saturating_add(6) / 7
+}
+
+/// Pi `estimateTextTokens`, adjusted with [`char_weight`] for non-ASCII text.
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+    estimate_tokens_for_length(text_length(text))
 }
 
 /// Pi `calculateContextTokens`: the context a usage block describes.
@@ -64,26 +67,33 @@ fn calculate_pi_usage_context_tokens(usage: &PiUsage) -> u64 {
 }
 
 /// Pi estimates one tool call as `name.length + JSON.stringify(arguments).length`.
-fn tool_call_chars(name: &str, arguments: &Value) -> u64 {
+fn tool_call_tokens(name: &str, arguments: &Value) -> u64 {
     let arguments = serde_json::to_string(arguments).unwrap_or_else(|_| "undefined".to_owned());
-    ecmascript_string_length(name).saturating_add(ecmascript_string_length(&arguments))
+    estimate_text_tokens(name).saturating_add(estimate_text_tokens(&arguments))
+}
+
+/// The token estimate of `images` image blocks, each a placeholder of
+/// [`ESTIMATED_IMAGE_CHARS`] ASCII characters.
+fn image_tokens(images: usize) -> u64 {
+    estimate_tokens_for_length(
+        (images as u64)
+            .saturating_mul(ESTIMATED_IMAGE_CHARS)
+            .saturating_mul(2),
+    )
 }
 
 /// Pi `estimateMessageTokens`.
 pub(crate) fn estimate_message_tokens(message: &Message) -> u64 {
-    estimate_tokens_from_chars(message_chars(message))
-}
-
-fn message_chars(message: &Message) -> u64 {
     match message {
         Message::User(content) | Message::UserAt { text: content, .. } => {
-            ecmascript_string_length(content)
+            estimate_text_tokens(content)
         }
-        Message::UserWithImages { text, images, .. } => ecmascript_string_length(text)
-            .saturating_add((images.len() as u64).saturating_mul(ESTIMATED_IMAGE_CHARS)),
-        Message::Developer { text, .. } => ecmascript_string_length(text),
+        Message::UserWithImages { text, images, .. } => {
+            estimate_text_tokens(text).saturating_add(image_tokens(images.len()))
+        }
+        Message::Developer { text, .. } => estimate_text_tokens(text),
         Message::Notification { text, .. } => {
-            ecmascript_string_length(&message.text_for_provider(text))
+            estimate_text_tokens(&message.text_for_provider(text))
         }
         // Pi counts the assistant's ordered content blocks. Transcripts without a
         // replay record only carry the legacy text and tool-call projection, so
@@ -100,19 +110,19 @@ fn message_chars(message: &Message) -> u64 {
                 || {
                     tool_calls
                         .iter()
-                        .fold(ecmascript_string_length(text), |total, call| {
-                            total.saturating_add(tool_call_chars(&call.name, &call.input))
+                        .fold(estimate_text_tokens(text), |total, call| {
+                            total.saturating_add(tool_call_tokens(&call.name, &call.input))
                         })
                 },
                 |replay| {
                     replay.content.iter().fold(0_u64, |total, block| {
                         total.saturating_add(match block {
-                            PiAssistantContent::Text(text) => ecmascript_string_length(&text.text),
+                            PiAssistantContent::Text(text) => estimate_text_tokens(&text.text),
                             PiAssistantContent::Thinking(thinking) => {
-                                ecmascript_string_length(&thinking.thinking)
+                                estimate_text_tokens(&thinking.thinking)
                             }
                             PiAssistantContent::ToolCall(call) => {
-                                tool_call_chars(&call.name, &Value::Object(call.arguments.clone()))
+                                tool_call_tokens(&call.name, &Value::Object(call.arguments.clone()))
                             }
                         })
                     })
@@ -121,12 +131,12 @@ fn message_chars(message: &Message) -> u64 {
         Message::ToolResult {
             content, replay, ..
         } => replay.as_ref().map_or_else(
-            || ecmascript_string_length(content),
+            || estimate_text_tokens(content),
             |result| {
                 result.content.iter().fold(0_u64, |total, part| {
                     total.saturating_add(match part {
-                        PiInputContent::Text(text) => ecmascript_string_length(&text.text),
-                        PiInputContent::Image(_) => ESTIMATED_IMAGE_CHARS,
+                        PiInputContent::Text(text) => estimate_text_tokens(&text.text),
+                        PiInputContent::Image(_) => image_tokens(1),
                     })
                 })
             },
@@ -385,6 +395,19 @@ mod tests {
             estimate_context_tokens(&next_request, &system, &tools),
             31_000 + estimate_message_tokens(&follow_up)
         );
+    }
+
+    #[test]
+    fn cjk_text_is_weighted_by_character_while_ascii_keeps_pis_ratio() {
+        let ascii = "a".repeat(3_500);
+        let cjk = "中".repeat(3_500);
+        // Pi's chars / 3.5 estimate: 3500 ASCII characters are about 1000 tokens.
+        assert_eq!(estimate_text_tokens(&ascii), 1_000);
+        // 3500 CJK characters are about 3500 tokens, not 1000.
+        assert_eq!(estimate_text_tokens(&cjk), 3_500);
+        assert!(estimate_text_tokens(&cjk) > estimate_text_tokens(&ascii) * 3);
+        // Non-BMP characters count two UTF-16 code units, so one emoji is two tokens.
+        assert_eq!(estimate_text_tokens("🧪"), 2);
     }
 
     #[test]

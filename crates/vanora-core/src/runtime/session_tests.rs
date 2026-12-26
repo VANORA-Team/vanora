@@ -1746,18 +1746,23 @@ mod session_initialization_tests {
         .into_bytes()
     }
 
-    /// Run a model from `models.json` that has the given context window.
-    fn private_model_config(directory: &Path, context_window: u64) -> Result<RunConfig> {
+    /// Run a model from `models.json` with the given API, context window, and output limit.
+    fn private_model_config_with(
+        directory: &Path,
+        api: &str,
+        context_window: u64,
+        max_tokens: u64,
+    ) -> Result<RunConfig> {
         let provider = format!("window-{context_window}");
         let path = directory.join("models.json");
         std::fs::write(
             &path,
             serde_json::to_vec(&json!({
                 "providers": { &provider: {
-                    "api": "anthropic-messages",
+                    "api": api,
                     "baseUrl": "http://127.0.0.1:9",
                     "models": [{
-                        "id": "private-model", "contextWindow": context_window, "maxTokens": 64
+                        "id": "private-model", "contextWindow": context_window, "maxTokens": max_tokens
                     }]
                 }}
             }))?,
@@ -1769,6 +1774,122 @@ mod session_initialization_tests {
         config.api = None;
         config.model = "private-model".to_owned();
         Ok(config)
+    }
+
+    /// Run a model from `models.json` that has the given context window.
+    fn private_model_config(directory: &Path, context_window: u64) -> Result<RunConfig> {
+        private_model_config_with(directory, "anthropic-messages", context_window, 64)
+    }
+
+    // A large catalog output ceiling must not reserve the whole context window
+    // for a summary response.
+    #[rstest::rstest]
+    #[case("anthropic-messages", "max_tokens")]
+    #[case("openai-completions", "max_completion_tokens")]
+    #[tokio::test]
+    async fn summary_requests_cap_output_tokens_for_large_model_ceilings(
+        #[case] api: &'static str,
+        #[case] max_tokens_field: &'static str,
+    ) -> Result<()> {
+        use crate::runtime::model::Message;
+
+        let directory = tempfile::tempdir()?;
+        let mut config = private_model_config_with(directory.path(), api, 1_000_000, 393_216)?;
+        let response = match api {
+            "anthropic-messages" => anthropic_text_response("Checkpoint"),
+            "openai-completions" => completion(json!({"content": "Checkpoint"})).body,
+            _ => unreachable!(),
+        };
+        let transport = MockTransport::with_responses(vec![MockResponse::new(200, response)]);
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config)?;
+        session.compaction_settings.keep_recent_tokens = 1;
+        session.messages = vec![
+            Message::User("Earlier turn".to_owned()),
+            Message::User("Keep this turn".to_owned()),
+        ];
+
+        let result = session.compact(None).await?;
+
+        assert_eq!(result.summary.as_deref(), Some("Checkpoint"));
+        let requested = transport.request_body(0)[max_tokens_field]
+            .as_u64()
+            .with_context(|| format!("summary request has no {max_tokens_field}"))?;
+        assert_eq!(requested, 32_768);
+        Ok(())
+    }
+
+    // The normal threshold path must split an oversized summary input and retry
+    // a provider overflow rejection with a smaller batch.
+    #[tokio::test]
+    async fn threshold_compaction_batches_oversized_history_and_recovers_from_overflow()
+    -> Result<()> {
+        use crate::runtime::model::Message;
+
+        const REJECT_OVER_BODY_BYTES: usize = 7_000;
+        let directory = tempfile::tempdir()?;
+        let mut config = private_model_config(directory.path(), 4_000)?;
+        let transport = MockTransport::with_handler(|request| {
+            let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or_default());
+            if body.contains("<conversation>") {
+                if body.len() > REJECT_OVER_BODY_BYTES {
+                    return MockResponse::new(
+                        400,
+                        r#"{"error":{"message":"max_tokens is too large: 32768"}}"#,
+                    );
+                }
+                return MockResponse::new(200, anthropic_text_response("Batch checkpoint"));
+            }
+            MockResponse::new(200, anthropic_text_response("Done"))
+        });
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config)?;
+        session.set_auto_retry_enabled(false)?;
+        session.set_compaction_trigger_percent(Some(50));
+        session.messages = vec![Message::User("word ".repeat(800)); 8];
+        let mut compacted = false;
+
+        session
+            .prompt("Continue.".to_owned(), &mut |event| {
+                compacted |= matches!(
+                    event,
+                    AgentEvent::CompactionEnd {
+                        result: Some(_),
+                        ..
+                    }
+                );
+                Ok(())
+            })
+            .await?;
+
+        assert!(compacted);
+        let requests = transport.requests();
+        let summary_requests = requests
+            .iter()
+            .filter(|request| {
+                String::from_utf8_lossy(request.body.as_deref().unwrap_or_default())
+                    .contains("<conversation>")
+            })
+            .count();
+        assert!(
+            summary_requests >= 2,
+            "expected the oversized transcript to split into multiple summary requests, got {summary_requests}"
+        );
+        let first_body = requests[0]
+            .body
+            .as_deref()
+            .context("missing summary body")?;
+        let second_body = requests[1]
+            .body
+            .as_deref()
+            .context("missing retried summary body")?;
+        assert!(first_body.len() > REJECT_OVER_BODY_BYTES);
+        assert!(second_body.len() < first_body.len());
+        assert!(
+            !String::from_utf8_lossy(requests.last().unwrap().body.as_deref().unwrap_or_default())
+                .contains("<conversation>")
+        );
+        Ok(())
     }
 
     // The default reserve and the default tail are larger together than a small window, and a
