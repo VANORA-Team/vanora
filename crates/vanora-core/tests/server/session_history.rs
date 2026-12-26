@@ -59,6 +59,27 @@ async fn remote_history_search_and_preview_are_scoped_to_the_current_host_worksp
         .expect("search using the attached session's workspace");
     assert_eq!(hits.len(), 1);
     assert_eq!((hits[0].session_id, hits[0].entry_id), (matching, entry));
+    let listed = owner
+        .search_session_history::<SessionId, EntryId>(&scope, "", None)
+        .await
+        .expect("list the workspace sessions for an empty query");
+    assert_eq!(
+        listed.len(),
+        2,
+        "the attached workspace has two active sessions"
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|hit| hit.session_id == matching && hit.snippet == "Visible result"),
+        "{listed:?}"
+    );
+    assert!(
+        listed.iter().all(|hit| hit.session_id != outside
+            && hit.session_id != archived
+            && hit.session_id != deleted),
+        "the listing keeps the workspace, archive and deletion scope: {listed:?}"
+    );
     let draft = owner
         .create_session()
         .await

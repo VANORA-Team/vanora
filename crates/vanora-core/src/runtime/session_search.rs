@@ -54,6 +54,15 @@ pub fn search_session_history(
     )
 }
 
+/// Validate the result limit at the boundary before scanning session files.
+pub fn validate_session_search_limit(limit: usize) -> Result<()> {
+    ensure!(
+        (1..=MAX_SEARCH_RESULTS).contains(&limit),
+        "session search limit must be between 1 and {MAX_SEARCH_RESULTS}"
+    );
+    Ok(())
+}
+
 /// Validate the query and result limit at the boundary before scanning session files.
 pub fn validate_session_search_query(query: &str, limit: usize) -> Result<&str> {
     let query = query.trim();
@@ -62,11 +71,79 @@ pub fn validate_session_search_query(query: &str, limit: usize) -> Result<&str> 
         query.chars().count() <= MAX_QUERY_CHARS,
         "session search query exceeds {MAX_QUERY_CHARS} characters"
     );
-    ensure!(
-        (1..=MAX_SEARCH_RESULTS).contains(&limit),
-        "session search limit must be between 1 and {MAX_SEARCH_RESULTS}"
-    );
+    validate_session_search_limit(limit)?;
     Ok(query)
+}
+
+/// List the saved sessions of `working_directory`, newest first, one row per session.
+///
+/// This is what the history browser shows while its query is empty: each session's title and
+/// last-message time, without reading its entries. The row's entry ID is the session's active
+/// leaf (or a placeholder for a session that has no entry yet); an empty-query pick opens the
+/// session as a resume does and ignores it.
+pub fn list_session_history(
+    store: &SessionStore,
+    working_directory: &Path,
+    limit: usize,
+    exclude_session: Option<SessionId>,
+) -> Result<Vec<SessionSearchHit>> {
+    list_session_history_filtered(store, working_directory, limit, |id| {
+        Some(id) != exclude_session
+    })
+}
+
+/// List saved sessions in `working_directory`, keeping only the sessions selected by
+/// `include_session`.
+pub fn list_session_history_filtered(
+    store: &SessionStore,
+    working_directory: &Path,
+    limit: usize,
+    include_session: impl Fn(SessionId) -> bool,
+) -> Result<Vec<SessionSearchHit>> {
+    list_session_history_with_filter(store, Some(working_directory), limit, include_session)
+}
+
+fn list_session_history_with_filter(
+    store: &SessionStore,
+    working_directory: Option<&Path>,
+    limit: usize,
+    include_session: impl Fn(SessionId) -> bool,
+) -> Result<Vec<SessionSearchHit>> {
+    validate_session_search_limit(limit)?;
+    let working_directory = working_directory
+        .map(resolve_working_directory)
+        .transpose()?;
+    let mut hits = Vec::with_capacity(limit);
+    for summary in store.list_sessions()? {
+        if !include_session(summary.id) {
+            continue;
+        }
+        if let Some(working_directory) = &working_directory
+            && !matches_working_directory(summary.cwd.as_deref().map(Path::new), working_directory)
+        {
+            continue;
+        }
+        let title = summary
+            .display_name
+            .clone()
+            .or_else(|| summary.first_message_preview.clone())
+            .unwrap_or_else(|| "(unnamed)".to_owned());
+        hits.push(SessionSearchHit {
+            session_id: summary.id,
+            entry_id: summary
+                .active_leaf
+                .unwrap_or_else(|| EntryId::from_uuid(uuid::Uuid::nil())),
+            session_name: summary.display_name,
+            session_preview: summary.first_message_preview,
+            created_at_ms: summary.last_message_at_ms.unwrap_or(summary.created_at_ms),
+            role: SessionSearchRole::Title,
+            snippet: title,
+        });
+        if hits.len() == limit {
+            break;
+        }
+    }
+    Ok(hits)
 }
 
 /// Search the same saved history while excluding sessions filtered by the caller.
@@ -132,6 +209,9 @@ fn search_session_history_with_filter(
     include_session: impl Fn(SessionId) -> bool,
     cache: &mut SessionSearchCache,
 ) -> Result<Vec<SessionSearchHit>> {
+    if query.trim().is_empty() {
+        return list_session_history_with_filter(store, working_directory, limit, include_session);
+    }
     let query = validate_session_search_query(query, limit)?;
     let matcher = RegexBuilder::new(&regex::escape(query))
         .case_insensitive(true)
@@ -750,6 +830,92 @@ mod tests {
         let hits = search_session_history(&store, directory.path(), "first", 10, None).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].role, SessionSearchRole::User);
+    }
+
+    #[test]
+    fn an_empty_query_lists_each_workspace_session_newest_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let metadata =
+            |name: &str, cwd: &Path| SessionMetadata::new(json!({"cwd": cwd, "name": name}));
+        let empty = store
+            .create(metadata("Empty draft", directory.path()))
+            .unwrap()
+            .id;
+        let older = store
+            .create(metadata("Older session", directory.path()))
+            .unwrap()
+            .id;
+        store
+            .append(
+                older,
+                "message",
+                json!({"type":"user","payload":"older message"}),
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let newer = store
+            .create(metadata("Newer session", directory.path()))
+            .unwrap()
+            .id;
+        let newest_entry = store
+            .append(
+                newer,
+                "message",
+                json!({"type":"user","payload":"newer message"}),
+            )
+            .unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = store
+            .create(metadata("Other workspace", elsewhere.path()))
+            .unwrap()
+            .id;
+        store
+            .append(
+                other,
+                "message",
+                json!({"type":"user","payload":"elsewhere"}),
+            )
+            .unwrap();
+
+        let listed = list_session_history(&store, directory.path(), 10, None).unwrap();
+        assert_eq!(
+            listed.iter().map(|hit| hit.session_id).collect::<Vec<_>>(),
+            [newer, older, empty],
+            "every saved session of the workspace is listed once, newest first"
+        );
+        assert!(
+            listed
+                .iter()
+                .all(|hit| hit.role == SessionSearchRole::Title),
+            "a listed session is its own row"
+        );
+        assert_eq!(listed[0].entry_id, newest_entry.id);
+        assert_eq!(listed[0].snippet, "Newer session");
+        assert_eq!(
+            list_session_history(&store, directory.path(), 1, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        let filtered =
+            list_session_history_filtered(&store, directory.path(), 10, |id| id != newer).unwrap();
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|hit| hit.session_id)
+                .collect::<Vec<_>>(),
+            [older, empty]
+        );
+        assert_eq!(
+            search_session_history(&store, directory.path(), "", 10, None).unwrap(),
+            listed,
+            "a search with an empty query lists the same sessions"
+        );
+        assert!(
+            validate_session_search_query("", 10).is_err(),
+            "the boundary validator still requires a query"
+        );
     }
 
     #[test]

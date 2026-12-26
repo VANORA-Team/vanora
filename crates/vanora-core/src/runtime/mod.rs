@@ -285,10 +285,11 @@ pub use session_read::{
 };
 pub use session_search::{
     DEFAULT_SESSION_SEARCH_LIMIT, SessionSearchCache, SessionSearchContext, SessionSearchEntry,
-    SessionSearchHit, SessionSearchRole, load_session_for_search, read_history_search_snapshot,
-    read_session_history_for_search, search_branch, search_session_history,
-    search_session_history_cached, search_session_history_filtered,
-    search_session_history_unscoped, validate_session_search_query,
+    SessionSearchHit, SessionSearchRole, list_session_history, list_session_history_filtered,
+    load_session_for_search, read_history_search_snapshot, read_session_history_for_search,
+    search_branch, search_session_history, search_session_history_cached,
+    search_session_history_filtered, search_session_history_unscoped,
+    validate_session_search_limit, validate_session_search_query,
 };
 pub use session_title::{PendingSessionTitleUsage, SessionTitle, SessionTitleSource};
 pub(crate) use session_tree::run_config_for_selection;

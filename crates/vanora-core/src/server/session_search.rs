@@ -10,8 +10,9 @@ use crate::protocol::{
     },
 };
 use crate::runtime::{
-    DEFAULT_SESSION_SEARCH_LIMIT, EntryId, SessionId, read_history_search_snapshot,
-    search_session_history_filtered, validate_session_search_query,
+    DEFAULT_SESSION_SEARCH_LIMIT, EntryId, SessionId, list_session_history_filtered,
+    read_history_search_snapshot, search_session_history_filtered, validate_session_search_limit,
+    validate_session_search_query,
 };
 use axum::{
     Json,
@@ -45,7 +46,13 @@ pub(crate) async fn search(
 ) -> Result<Response, SessionHttpError> {
     let scope = search_scope(&state, &headers, &raw_session_id).await?;
     let limit = request.limit.unwrap_or(DEFAULT_SESSION_SEARCH_LIMIT);
-    validate_session_search_query(&request.query, limit).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let listing = request.query.trim().is_empty();
+    if listing {
+        validate_session_search_limit(limit).map_err(|_| StatusCode::BAD_REQUEST)?;
+    } else {
+        validate_session_search_query(&request.query, limit)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
     let sessions = state.sessions.clone();
     let workspace = scope.workspace.clone();
     let hidden = state
@@ -55,13 +62,19 @@ pub(crate) async fn search(
     let mut hits = tokio::task::spawn_blocking(move || {
         let store = sessions.session_archives()?;
         let archived = store.archived_sessions()?;
-        let mut hits = search_session_history_filtered(
-            &sessions.store,
-            &workspace,
-            &request.query,
-            limit,
-            |id| !archived.contains_key(&id) && !hidden.contains(&id.to_string()),
-        )?;
+        let include =
+            |id: SessionId| !archived.contains_key(&id) && !hidden.contains(&id.to_string());
+        let mut hits = if listing {
+            list_session_history_filtered(&sessions.store, &workspace, limit, include)?
+        } else {
+            search_session_history_filtered(
+                &sessions.store,
+                &workspace,
+                &request.query,
+                limit,
+                include,
+            )?
+        };
         // A match can be archived or deleted while an earlier session is being scanned.
         let archived = store.archived_sessions()?;
         hits.retain(|hit| {
@@ -184,7 +197,12 @@ pub(crate) async fn search_host(
 ) -> Result<Response, SessionHttpError> {
     let principal = authenticate_host(&headers, &state)?;
     let limit = query.limit.unwrap_or(DEFAULT_SESSION_SEARCH_LIMIT);
-    validate_session_search_query(&query.q, limit).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let listing = query.q.trim().is_empty();
+    if listing {
+        validate_session_search_limit(limit).map_err(|_| StatusCode::BAD_REQUEST)?;
+    } else {
+        validate_session_search_query(&query.q, limit).map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
     let workspace = if let Some(raw) = query.workspace.as_deref() {
         crate::runtime::workspace_trust::resolve_workspace(std::path::Path::new(raw))
             .map_err(|_| StatusCode::BAD_REQUEST)?
@@ -200,13 +218,19 @@ pub(crate) async fn search_host(
             .map(|store| store.archived_sessions())
             .and_then(|result| result)
             .unwrap_or_default();
-        let mut hits = search_session_history_filtered(
-            &sessions.store,
-            &workspace,
-            &search_query,
-            limit,
-            |id| !archived.contains_key(&id) && !hidden.contains(&id.to_string()),
-        )?;
+        let include =
+            |id: SessionId| !archived.contains_key(&id) && !hidden.contains(&id.to_string());
+        let mut hits = if listing {
+            list_session_history_filtered(&sessions.store, &workspace, limit, include)?
+        } else {
+            search_session_history_filtered(
+                &sessions.store,
+                &workspace,
+                &search_query,
+                limit,
+                include,
+            )?
+        };
         let archived = sessions
             .session_archives()
             .map(|store| store.archived_sessions())

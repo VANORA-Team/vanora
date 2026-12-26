@@ -480,7 +480,7 @@ identity headers). Responses carry `protocolVersion: 4`.
 | `GET` | `/v2/sessions/{session_id}/path-completions?prefix=…` | Owner, paired, `full` | Up to 20 workspace-relative `{ path, isDirectory }` completions. |
 | `GET` | `/v2/sessions/{session_id}/sandbox/status` | Owner, paired | Execution host readiness (`headline`, `markdown` and [`capabilities`](sandbox.md#sandbox-status)). |
 | `GET` / `PUT` | `/v2/sessions/{session_id}/project-plugin-trust` | Owner, paired | Read or save SHA-256 plugin trust (`409` on hash drift, `422` if unverified). |
-| `POST` | `/v2/sessions/{session_id}/history/search` | Owner, paired | Search unarchived workspace sessions (`query`, optional `limit`). |
+| `POST` | `/v2/sessions/{session_id}/history/search` | Owner, paired | Search unarchived workspace sessions (`query`, optional `limit`); an empty query lists the workspace's sessions. |
 | `GET` | `/v2/sessions/{session_id}/history/search/{match_id}/{entry_id}` | Owner, paired | Fetch a search hit's entry and branch. |
 | `GET` | `/v2/sessions/{session_id}/export.html` | Owner, paired, matching grant | Download standalone HTML snapshot (`Cache-Control: no-store`). |
 | `GET` | `/v2/sessions/{session_id}/export.jsonl` | Owner, paired | Download raw session JSONL. |

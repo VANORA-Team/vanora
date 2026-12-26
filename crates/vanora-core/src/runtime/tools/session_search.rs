@@ -64,6 +64,7 @@ pub(super) async fn execute(
         limit,
     } = serde_json::from_value(input.clone()).context("invalid session search arguments")?;
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
+    ensure!(!query.trim().is_empty(), "query must not be empty");
     ensure!(
         (1..=MAX_LIMIT).contains(&limit),
         "limit must be between 1 and {MAX_LIMIT}"
