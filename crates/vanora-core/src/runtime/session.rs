@@ -2460,9 +2460,9 @@ impl AgentSession {
 
     /// Apply a frontend-requested plan-mode mutation outside a model turn.
     ///
-    /// `/plan` enters read-only planning; `/plan off` leaves it. The
-    /// `exit_plan_mode` tool is the only path that presents a plan for
-    /// approval, so this method never silently adopts a plan.
+    /// `/plan` toggles read-only planning. `/plan on` enters it and `/plan off`
+    /// leaves it. The `exit_plan_mode` tool is the only path that presents a
+    /// plan for approval, so this method never silently adopts a plan.
     pub fn apply_plan_action(&mut self, input: &serde_json::Value) -> Result<PlanState> {
         let action = input
             .get("action")
@@ -2491,6 +2491,13 @@ impl AgentSession {
                     self.permission.leave_plan_on_host();
                 }
             }
+            "toggle" => {
+                if self.permission.plan.is_active() {
+                    self.permission.leave_plan_on_host();
+                } else {
+                    self.permission.enter_plan();
+                }
+            }
             "set" | "update" => {
                 if !self.permission.plan.is_active() {
                     bail!("plan mode is not active; run /plan on first");
@@ -2499,7 +2506,9 @@ impl AgentSession {
                 self.permission.plan.set_plan(plan);
             }
             "status" | "" => {}
-            other => bail!("unknown plan action {other:?}; expected on, off, set, or status"),
+            other => {
+                bail!("unknown plan action {other:?}; expected on, off, toggle, set, or status")
+            }
         }
         self.permission_mode = crate::runtime::tools::permission_mode_for(&self.permission);
         if self.permission.plan != previous_plan

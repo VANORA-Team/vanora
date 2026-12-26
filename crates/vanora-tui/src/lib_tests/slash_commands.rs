@@ -1262,9 +1262,29 @@ fn plan_command_requests_plan_actions() {
     ));
     assert!(matches!(
         setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Plan(input)) if input["action"] == "toggle"
+    ));
+    assert_eq!(app.status, "Updating plan mode…");
+    assert!(handle_tui_plan_command(
+        &mut app,
+        Some(&setting_tx),
+        "/plan status"
+    ));
+    assert!(matches!(
+        setting_rx.try_recv(),
         Ok(SessionSettingRequest::Plan(input)) if input["action"] == "status"
     ));
     assert_eq!(app.status, "Checking plan mode…");
+    app.state = RunState::Running;
+    app.plan_active = true;
+    assert!(handle_tui_plan_command(
+        &mut app,
+        Some(&setting_tx),
+        "/plan status"
+    ));
+    assert!(setting_rx.try_recv().is_err());
+    assert!(app.status.contains("Plan mode: on"), "{}", app.status);
+    app.state = RunState::Editing;
     assert!(handle_tui_plan_command(
         &mut app,
         Some(&setting_tx),
@@ -2283,4 +2303,85 @@ fn tui_plugin_host_operations_refuse_unsupported_params() {
             "valid host request was rejected: {request}"
         );
     }
+}
+
+#[rstest::rstest]
+#[case::auto_compact("/auto-compact", AutoAgentSetting::Compaction, true)]
+#[case::auto_retry("/auto-retry", AutoAgentSetting::Retry, true)]
+fn agent_setting_slash_commands_toggle_set_and_report_status(
+    #[case] command: &str,
+    #[case] setting: AutoAgentSetting,
+    #[case] initial: bool,
+) {
+    let (setting_tx, mut settings) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    let current = |app: &App| match setting {
+        AutoAgentSetting::Compaction => app.auto_compaction_enabled,
+        AutoAgentSetting::Retry => app.auto_retry_enabled,
+    };
+    assert_eq!(current(&app), initial);
+
+    // Bare command toggles the switch when idle.
+    let toggled = !initial;
+    assert!(handle_tui_agent_setting_command(
+        &mut app,
+        &setting_tx,
+        command,
+        1
+    ));
+    let Ok(SessionSettingRequest::Agent(request)) = settings.try_recv() else {
+        panic!("expected Agent setting request for {command}");
+    };
+    assert!(request.setting == setting);
+    assert_eq!(request.enabled, toggled);
+
+    app.handle_worker_event(UiEvent::AgentSettingFinished {
+        command: command.to_owned(),
+        sync_id: 1,
+        setting,
+        enabled: Some(toggled),
+        error: None,
+        uncertain: false,
+    });
+    assert_eq!(current(&app), toggled);
+
+    // `<cmd> status` and bare `<cmd>` mid-run report state without sending a write request.
+    let expected_label = format!(
+        "{}: {}",
+        setting.label(),
+        if toggled { "on" } else { "off" }
+    );
+    assert!(handle_tui_agent_setting_command(
+        &mut app,
+        &setting_tx,
+        &format!("{command} status"),
+        2
+    ));
+    assert!(settings.try_recv().is_err());
+    assert!(app.status.contains(&expected_label), "{}", app.status);
+
+    app.state = RunState::Running;
+    assert!(handle_tui_agent_setting_command(
+        &mut app,
+        &setting_tx,
+        command,
+        3
+    ));
+    assert!(settings.try_recv().is_err());
+    assert!(app.status.contains(&expected_label), "{}", app.status);
+    app.state = RunState::Editing;
+
+    // Explicit `on`/`off` sets the target value directly.
+    let explicit_arg = if initial { "on" } else { "off" };
+    assert!(handle_tui_agent_setting_command(
+        &mut app,
+        &setting_tx,
+        &format!("{command} {explicit_arg}"),
+        4
+    ));
+    let Ok(SessionSettingRequest::Agent(request)) = settings.try_recv() else {
+        panic!("expected Agent setting request for {command} {explicit_arg}");
+    };
+    assert!(request.setting == setting);
+    assert_eq!(request.enabled, initial);
 }

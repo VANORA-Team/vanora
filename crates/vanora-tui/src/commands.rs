@@ -137,7 +137,9 @@ fn parse_tui_plan_command(prompt: &str) -> Option<std::result::Result<serde_json
         return None;
     }
     let argument = argument.trim();
-    let input = if argument.is_empty() || argument.eq_ignore_ascii_case("status") {
+    let input = if argument.is_empty() {
+        json!({"action": "toggle"})
+    } else if argument.eq_ignore_ascii_case("status") {
         json!({"action": "status"})
     } else if argument.eq_ignore_ascii_case("on")
         || argument.eq_ignore_ascii_case("enter")
@@ -177,6 +179,20 @@ pub(crate) fn handle_tui_plan_command(
             return true;
         }
     };
+    let is_status = input["action"] == "status";
+    if is_status
+        && (app.is_view_only()
+            || app.state != RunState::Editing
+            || app.current_interaction().is_some()
+            || setting_tx.is_none())
+    {
+        app.status = format!(
+            "Plan mode: {} · use /plan [on|off] to change",
+            if app.plan_active { "on" } else { "off" }
+        );
+        clear_submitted_command(app, prompt);
+        return true;
+    }
     if app.is_view_only() {
         app.status = "View-only guest · plan changes are disabled".to_owned();
         clear_submitted_command(app, prompt);
@@ -193,7 +209,7 @@ pub(crate) fn handle_tui_plan_command(
         clear_submitted_command(app, prompt);
         return true;
     };
-    let status = if input["action"] == "status" {
+    let status = if is_status {
         "Checking plan mode…".to_owned()
     } else {
         "Updating plan mode…".to_owned()
@@ -4944,6 +4960,7 @@ pub(crate) fn cycle_tui_thinking_level(
 
 pub(crate) enum AgentSettingCommand {
     Show(AutoAgentSetting),
+    Toggle(AutoAgentSetting),
     Set(AutoAgentSetting, bool),
 }
 
@@ -4964,23 +4981,21 @@ pub(crate) fn parse_tui_agent_setting_command(
         Some((argument.trim(), setting))
     })?;
     if argument.is_empty() {
-        return Some(Ok(AgentSettingCommand::Show(setting)));
+        return Some(Ok(AgentSettingCommand::Toggle(setting)));
     }
-    if argument.chars().any(char::is_whitespace) {
-        return Some(Err(
-            "Use /auto-compact [on|off] or /auto-retry [on|off]".to_string()
-        ));
-    }
-    let enabled = match argument.to_ascii_lowercase().as_str() {
-        "on" => true,
-        "off" => false,
-        _ => {
-            return Some(Err(
-                "Use /auto-compact [on|off] or /auto-retry [on|off]".to_string()
-            ));
-        }
+    let usage = match setting {
+        AutoAgentSetting::Compaction => "Use /auto-compact [on|off|status]",
+        AutoAgentSetting::Retry => "Use /auto-retry [on|off|status]",
     };
-    Some(Ok(AgentSettingCommand::Set(setting, enabled)))
+    if argument.chars().any(char::is_whitespace) {
+        return Some(Err(usage.to_string()));
+    }
+    match argument.to_ascii_lowercase().as_str() {
+        "on" => Some(Ok(AgentSettingCommand::Set(setting, true))),
+        "off" => Some(Ok(AgentSettingCommand::Set(setting, false))),
+        "status" => Some(Ok(AgentSettingCommand::Show(setting))),
+        _ => Some(Err(usage.to_string())),
+    }
 }
 
 pub(crate) fn handle_tui_agent_setting_command(
@@ -4993,28 +5008,45 @@ pub(crate) fn handle_tui_agent_setting_command(
         return false;
     };
     let raw_command = prompt.trim().to_owned();
+    let show_setting = |app: &mut App, setting: AutoAgentSetting| {
+        let enabled = match setting {
+            AutoAgentSetting::Compaction => app.auto_compaction_enabled,
+            AutoAgentSetting::Retry => app.auto_retry_enabled,
+        };
+        app.status = format!(
+            "{}: {} · use /{} [on|off] to change",
+            setting.label(),
+            if enabled { "on" } else { "off" },
+            match setting {
+                AutoAgentSetting::Compaction => "auto-compact",
+                AutoAgentSetting::Retry => "auto-retry",
+            }
+        );
+        if app.prompt_matches(&raw_command) {
+            app.clear_prompt_text();
+            app.cursor = 0;
+            app.exit_prompt_history_browsing();
+            app.reset_prompt_undo_after_submit();
+        }
+    };
     let (setting, enabled) = match parsed {
         Ok(AgentSettingCommand::Show(setting)) => {
-            let enabled = match setting {
+            show_setting(app, setting);
+            return true;
+        }
+        Ok(AgentSettingCommand::Toggle(setting)) => {
+            if app.is_view_only()
+                || app.state != RunState::Editing
+                || app.current_interaction().is_some()
+            {
+                show_setting(app, setting);
+                return true;
+            }
+            let current = match setting {
                 AutoAgentSetting::Compaction => app.auto_compaction_enabled,
                 AutoAgentSetting::Retry => app.auto_retry_enabled,
             };
-            app.status = format!(
-                "{}: {} · use /{} on|off to change",
-                setting.label(),
-                if enabled { "on" } else { "off" },
-                match setting {
-                    AutoAgentSetting::Compaction => "auto-compact",
-                    AutoAgentSetting::Retry => "auto-retry",
-                }
-            );
-            if app.prompt_matches(&raw_command) {
-                app.clear_prompt_text();
-                app.cursor = 0;
-                app.exit_prompt_history_browsing();
-                app.reset_prompt_undo_after_submit();
-            }
-            return true;
+            (setting, !current)
         }
         Ok(AgentSettingCommand::Set(setting, enabled)) => (setting, enabled),
         Err(message) => {

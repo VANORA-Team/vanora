@@ -127,7 +127,7 @@ offers the text itself until it exits, or asks the terminal to copy it.
 
 - **Read and display:** `/session`, `/copy`, `/export`, `/todos`, `/hotkeys`,
   `/theme`, `/settings`, `/debug`, `/durable`, and `/goal`, `/auto-compact`,
-  `/auto-retry` with no argument.
+  `/auto-retry` with no argument (or `status`).
 - **Tabs and setup:** `/fork`, `/import`, `/resume`, `/new`, `/login`, `/trust`,
   `/workspace-trust`, and `/im`.
 - **Next message:** `/image` attaches an image (pasting a local path or
@@ -165,10 +165,11 @@ conversation to its parent, even when that message is the current leaf.
 A summary of the abandoned branch includes the prompt that left the context.
 
 Commands deferred until the active run settles: `/compact`, `/reload`,
-`/clone`, `/plan`, `/auto-compact <arg>`, `/auto-retry <arg>`, `/logout`,
-`/init`, `/scoped-models`, and model/thinking cycling shortcuts (`Ctrl+P` and
-`Shift+Tab` by default — use `/model` or `/thinking` instead). You can keep
-drafting in the composer while `/compact` runs.
+`/clone`, `/plan` (toggles plan mode when idle; use `/plan status` to inspect),
+`/auto-compact`, `/auto-retry` (toggle when idle; display status
+while a run is active), `/logout`, `/init`, `/scoped-models`, and model/thinking
+cycling shortcuts (`Ctrl+P` and `Shift+Tab` by default — use `/model` or
+`/thinking` instead). You can keep drafting in the composer while `/compact` runs.
 
 ## `/goal` command
 

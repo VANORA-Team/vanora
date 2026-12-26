@@ -3015,6 +3015,18 @@ mod session_initialization_tests {
             .unwrap();
         assert_eq!(resumed.permission_preset(), starting.matching_preset());
 
+        // Toggle flips plan mode on and back off while preserving the saved permission preset.
+        resumed
+            .apply_plan_action(&json!({"action": "toggle"}))
+            .unwrap();
+        assert!(resumed.plan_state().is_active());
+        assert_eq!(resumed.permission_preset(), planning);
+        resumed
+            .apply_plan_action(&json!({"action": "toggle"}))
+            .unwrap();
+        assert!(!resumed.plan_state().is_active());
+        assert_eq!(resumed.permission_preset(), starting.matching_preset());
+
         // A permission event after the plan entry supersedes the saved mode
         // in both the read-only projection and the resumed session.
         resumed

@@ -458,24 +458,24 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Immediate(|| Action::OpenRemote),
     )
     .view_only(),
-    // While the agent works these show the setting; a change waits for the run to end, since it
-    // would change how the running task compacts or retries.
+    // While the agent works these show the setting; a toggle or explicit change waits for the run
+    // to end, since it would change how the running task compacts or retries.
     Command::new(
         "auto-compact",
-        "Show or change automatic compaction",
-        "on|off",
+        "Toggle or change automatic compaction",
+        "[on|off|status]",
         Session(agent_setting),
     )
-    .arguments(Values(&["on", "off"]))
+    .arguments(Values(&["on", "off", "status"]))
     .view_only()
     .requires_settled_session(),
     Command::new(
         "auto-retry",
-        "Show or change automatic retry",
-        "on|off",
+        "Toggle or change automatic retry",
+        "[on|off|status]",
         Session(agent_setting),
     )
-    .arguments(Values(&["on", "off"]))
+    .arguments(Values(&["on", "off", "status"]))
     .view_only()
     .requires_settled_session(),
     // A side question is answered beside a running turn, not after it, so it is offered while the
@@ -752,7 +752,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .requires_host_access(),
     Command::new(
         "plan",
-        "Inspect or change plan mode",
+        "Toggle, inspect, or change plan mode",
         "[on|off|status|set <plan>]",
         OptionalSettings(handle_tui_plan_command),
     )
