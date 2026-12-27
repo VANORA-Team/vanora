@@ -2040,11 +2040,11 @@ mod session_initialization_tests {
         MockResponse::new(200, wire)
     }
 
-    fn openai_compaction_provider(
+    fn vanora_message_provider(
         config: &RunConfig,
         model: Value,
     ) -> Result<provider::ProviderClient> {
-        let model = model_catalog::parse_provider_catalog("openai", json!([model]))?
+        let model = model_catalog::parse_provider_catalog("vanora", json!([model]))?
             .pop()
             .context("missing gateway model")?;
         provider::ProviderClient::new_with_model_record(
@@ -2059,6 +2059,10 @@ mod session_initialization_tests {
     }
 
     fn vanora_message_reply(id: &str, text: &str) -> MockResponse {
+        vanora_message_reply_with_usage(id, text, 10)
+    }
+
+    fn vanora_message_reply_with_usage(id: &str, text: &str, input_tokens: u64) -> MockResponse {
         let mut wire = String::new();
         wire.push_str("event: text_start\ndata: {\"index\":0}\n\n");
         wire.push_str(&format!(
@@ -2071,68 +2075,66 @@ mod session_initialization_tests {
             json!({
                 "stopReason": "stop",
                 "responseId": id,
-                "usage": { "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 }
+                "usage": { "inputTokens": input_tokens, "outputTokens": 15, "totalTokens": input_tokens + 15 }
             })
         ));
         MockResponse::new(200, wire)
     }
 
     #[tokio::test]
-    async fn openai_compaction_follows_the_catalog_and_replays_checkpoints() -> Result<()> {
+    async fn vanora_compaction_follows_the_gateway_and_replays_checkpoints() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
-        config.provider = "openai".parse()?;
+        config.provider = "vanora".parse()?;
+        config.api = None;
         config.model = "gateway-alias".to_owned();
         config.base_url = Some("http://127.0.0.1:9/v1".to_owned());
-        let deadline = json!({"type":"reasoning_deadline","reason":"activated","deadline":"2030-01-02T10:00:00Z"});
-        let before = json!({"type":"current_time_reminder","current_time":"2030-01-01T10:00:00Z"});
-        let after = json!({"type":"current_time_reminder","current_time":"2030-01-01T10:05:00Z"});
-        let inline = json!({"type": "compaction", "encrypted_content": "inline-fixture"});
-        let explicit = json!({"type": "compaction", "encrypted_content": "explicit-fixture"});
+        let inline_sse = concat!(
+            "event: start\ndata: {\"streamId\":\"vstr_1\",\"requestId\":\"req_1\",\"model\":\"gateway-alias\"}\n\n",
+            "event: reasoning_deadline\ndata: {\"deadlineMs\":1893578400000,\"remainingMs\":86400000}\n\n",
+            "event: text_start\ndata: {\"index\":0}\n\n",
+            "event: text_delta\ndata: {\"delta\":\"Superseded text\"}\n\n",
+            "event: text_end\ndata: {\"index\":0}\n\n",
+            "event: compaction_start\ndata: {\"mode\":\"inline\"}\n\n",
+            "event: compaction_end\ndata: {\"checkpoint\":{\"id\":\"vcp_inline\",\"summary\":\"inline-fixture\"}}\n\n",
+            "event: text_start\ndata: {\"index\":1}\n\n",
+            "event: text_delta\ndata: {\"delta\":\"Retained suffix\"}\n\n",
+            "event: text_end\ndata: {\"index\":1}\n\n",
+            "event: done\ndata: {\"stopReason\":\"stop\",\"responseId\":\"resp_inline\",\"usage\":{\"inputTokens\":4200,\"outputTokens\":15,\"totalTokens\":4215}}\n\n",
+        );
+        let explicit_sse = concat!(
+            "event: start\ndata: {\"streamId\":\"vstr_2\",\"requestId\":\"req_2\",\"model\":\"gateway-alias\"}\n\n",
+            "event: compaction_start\ndata: {\"mode\":\"explicit\"}\n\n",
+            "event: compaction_end\ndata: {\"checkpoint\":{\"id\":\"vcp_explicit\",\"summary\":\"explicit-fixture\"}}\n\n",
+            "event: done\ndata: {\"stopReason\":\"stop\",\"responseId\":\"resp_explicit\",\"usage\":{\"inputTokens\":100,\"outputTokens\":20,\"totalTokens\":120}}\n\n",
+        );
+        let tool_sse = concat!(
+            "event: start\ndata: {\"streamId\":\"vstr_3\",\"requestId\":\"req_3\",\"model\":\"gateway-alias\"}\n\n",
+            "event: toolcall_start\ndata: {\"index\":0,\"id\":\"call_read\",\"name\":\"read\"}\n\n",
+            "event: toolcall_delta\ndata: {\"index\":0,\"id\":\"call_read\",\"delta\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}\n\n",
+            "event: toolcall_end\ndata: {\"index\":0,\"id\":\"call_read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}\n\n",
+            "event: done\ndata: {\"stopReason\":\"tool_use\",\"responseId\":\"resp_tool\",\"usage\":{\"inputTokens\":50,\"outputTokens\":10,\"totalTokens\":60}}\n\n",
+        );
         let transport = MockTransport::with_responses(vec![
-            responses_reply(
-                "resp_inline",
-                vec![
-                    deadline.clone(),
-                    responses_text("Superseded text"),
-                    before.clone(),
-                    inline.clone(),
-                    after.clone(),
-                    responses_text("Retained suffix"),
-                ],
-                // The server can report the original input size after compacting it.
-                Some(4200),
-            ),
-            responses_reply("resp_next", vec![responses_text("Continued")], None),
-            responses_reply("resp_explicit", vec![explicit.clone()], None),
-            responses_reply("resp_after", vec![responses_text("Continued again")], None),
+            MockResponse::new(200, inline_sse.to_owned()),
+            vanora_message_reply("resp_next", "Continued"),
+            MockResponse::new(200, explicit_sse.to_owned()),
+            vanora_message_reply("resp_after", "Continued again"),
             MockResponse::new(
                 400,
-                r#"{"error":{"message":"Unsupported parameter: context_management"}}"#,
+                r#"{"error":{"code":"invalid_request","message":"Unsupported parameter: compaction"}}"#,
             ),
-            responses_reply("resp_fallback", vec![responses_text("Retried")], None),
-            responses_reply(
-                "resp_compat",
-                vec![
-                    json!({"type":"function_call", "id":"fc_note", "call_id":"call_read",
-                    "name":"read", "arguments":r#"{"path":"note.txt"}"#}),
-                ],
-                None,
-            ),
-            responses_reply(
-                "resp_result",
-                vec![responses_text("Continued without it")],
-                None,
-            ),
+            vanora_message_reply("resp_fallback", "Retried"),
+            MockResponse::new(200, tool_sse.to_owned()),
+            vanora_message_reply("resp_result", "Continued without it"),
         ]);
         config.request_options.http_transport = Some(transport.clone());
         let provider = || {
-            openai_compaction_provider(
+            vanora_message_provider(
                 &config,
                 json!({
-                    "id": config.model, "api": "openai-responses", "contextWindow": 4000, "maxTokens": 64,
-                    "compat": { "supportsServerCompaction": true },
+                    "id": config.model, "api": "vanora-message", "contextWindow": 4000, "maxTokens": 64,
                     "reasoning": true, "thinkingLevelMap": {"persistent":"persistent"},
                 }),
             )
@@ -2157,10 +2159,8 @@ mod session_initialization_tests {
         assert!(compacted);
         assert_eq!(transport.request_count(), 1);
         assert_eq!(
-            transport.request_body(0)["context_management"],
-            json!([
-                {"type": "compaction", "compact_threshold": 1999}
-            ])
+            transport.request_body(0)["options"]["compaction"],
+            json!({"enabled": true, "mode": "inline", "triggerTokens": 1999})
         );
 
         let id = session.session_id().expect("saved session");
@@ -2173,31 +2173,21 @@ mod session_initialization_tests {
             .prompt("Continue after resume".to_owned(), &mut |_| Ok(()))
             .await?;
         let second = transport.request_body(1);
-        assert!(second.get("context_management").is_none());
-        let input = second["input"].as_array().unwrap();
-        assert!(input.contains(&inline));
-        let timing: Vec<_> = input
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item["type"].as_str(),
-                    Some("reasoning_deadline" | "current_time_reminder")
-                )
-            })
-            .collect();
-        // The reminders on either side of the checkpoint share a content offset.
-        assert_eq!(timing, [&deadline, &after]);
-        let replay = second["input"].to_string();
+        assert!(second["options"].get("compaction").is_none());
+        assert_eq!(
+            second["context"]["compactionCheckpoint"]["summary"],
+            "inline-fixture"
+        );
+        let replay = second["context"]["messages"].to_string();
         assert!(replay.contains("Retained suffix"));
         assert!(!replay.contains("Superseded text"));
         assert!(!replay.contains("Input covered by compaction"));
 
         session.compact(None).await?;
         let request = transport.request_body(2);
-        assert!(request.get("context_management").is_none());
         assert_eq!(
-            request["input"].as_array().unwrap().last(),
-            Some(&json!({"type": "compaction_trigger"}))
+            request["options"]["compaction"],
+            json!({"enabled": true, "mode": "explicit"})
         );
         session
             .prompt("Continue after manual compaction".to_owned(), &mut |_| {
@@ -2205,8 +2195,10 @@ mod session_initialization_tests {
             })
             .await?;
         let last = transport.request_body(3);
-        assert!(last["input"].as_array().unwrap().contains(&explicit));
-        assert!(!last["input"].as_array().unwrap().contains(&inline));
+        assert_eq!(
+            last["context"]["compactionCheckpoint"]["summary"],
+            "explicit-fixture"
+        );
         assert_eq!(transport.request_count(), 4);
 
         session.set_auto_compaction_enabled(true)?;
@@ -2216,8 +2208,8 @@ mod session_initialization_tests {
             .await?;
         let rejected = transport.request_body(4);
         let retried = transport.request_body(5);
-        assert!(rejected.get("context_management").is_some());
-        assert!(retried.get("context_management").is_none());
+        assert!(rejected["options"].get("compaction").is_some());
+        assert!(retried["options"].get("compaction").is_none());
         std::fs::write(directory.path().join("note.txt"), "gateway fixture")?;
         session
             .prompt("Read the note on this connection".to_owned(), &mut |_| {
@@ -2225,23 +2217,11 @@ mod session_initialization_tests {
             })
             .await?;
         let next = transport.request_body(6);
-        assert!(next.get("context_management").is_none());
-        // A stateless continuation must keep the original gateway call and item IDs distinct.
+        assert!(next["options"].get("compaction").is_none());
         let continued = transport.request_body(7);
-        let items = continued["input"].as_array().unwrap();
-        let call = items
-            .iter()
-            .find(|item| item["type"] == "function_call")
-            .unwrap();
-        assert_eq!(call["call_id"], "call_read");
-        assert_eq!(call["id"], "fc_note");
-        assert!(
-            items
-                .iter()
-                .any(|item| item["type"] == "function_call_output"
-                    && item["call_id"] == "call_read"
-                    && item["output"].to_string().contains("gateway fixture"))
-        );
+        let messages_json = continued["context"]["messages"].to_string();
+        assert!(messages_json.contains("call_read"));
+        assert!(messages_json.contains("gateway fixture"));
         assert_eq!(transport.request_count(), 8);
         Ok(())
     }
@@ -2407,10 +2387,7 @@ mod session_initialization_tests {
         Ok(())
     }
 
-    // A GPT name previously enabled inline compaction on Vanora, and an API key
-    // plus a model version did the same on the public endpoint.
     #[rstest::rstest]
-    #[case("vanora", "http://127.0.0.1:9/v1")]
     #[case("openai", "https://api.openai.com/v1")]
     #[tokio::test]
     async fn unadvertised_compaction_stays_local(
@@ -2420,46 +2397,19 @@ mod session_initialization_tests {
         let directory = tempfile::tempdir()?;
         let mut config = run_config(directory.path());
         config.provider = provider.parse()?;
-        if provider == "vanora" {
-            config.api = None;
-        }
         config.model = "gpt-5.2".into();
         config.base_url = Some(url.into());
         config.request_options.api_key = Some("sk-fixture".to_owned().into());
-        let transport = if provider == "vanora" {
-            MockTransport::with_responses(vec![
-                vanora_message_reply("resp_summary", "The archive is signed."),
-                vanora_message_reply("resp_next", "Done"),
-            ])
-        } else {
-            MockTransport::with_responses(vec![
-                responses_reply(
-                    "resp_summary",
-                    vec![responses_text("The archive is signed.")],
-                    None,
-                ),
-                responses_reply("resp_next", vec![responses_text("Done")], None),
-            ])
-        };
+        let transport = MockTransport::with_responses(vec![
+            responses_reply(
+                "resp_summary",
+                vec![responses_text("The archive is signed.")],
+                None,
+            ),
+            responses_reply("resp_next", vec![responses_text("Done")], None),
+        ]);
         config.request_options.http_transport = Some(transport.clone());
         let mut session = AgentSession::new(config.clone())?;
-        if provider == "vanora" {
-            let model = model_catalog::parse_provider_catalog(
-                "vanora",
-                json!([{ "id": config.model, "api": "vanora-message", "contextWindow": 128000 }]),
-            )?
-            .pop()
-            .context("missing vanora model")?;
-            session.provider = provider::ProviderClient::new_with_model_record(
-                config.provider.clone(),
-                config.api,
-                (&config.model, Some(model)),
-                config.api_key.clone(),
-                config.base_url.clone(),
-                None,
-                None,
-            )?;
-        }
         session.set_auto_compaction_enabled(true)?;
         session.set_compaction_trigger_percent(Some(1));
         session.compaction_settings.keep_recent_tokens = 1;
@@ -2467,20 +2417,10 @@ mod session_initialization_tests {
         session.prompt("Continue".into(), &mut |_| Ok(())).await?;
         let summary = transport.request_body(0);
         assert!(summary.get("context_management").is_none());
-        let summary_text = if provider == "vanora" {
-            summary["context"]["messages"].to_string()
-        } else {
-            summary["input"].to_string()
-        };
-        assert!(summary_text.contains("<conversation>"));
+        assert!(summary["input"].to_string().contains("<conversation>"));
         let next = transport.request_body(1);
         assert!(next.get("context_management").is_none());
-        let next_text = if provider == "vanora" {
-            next["context"]["messages"].to_string()
-        } else {
-            next["input"].to_string()
-        };
-        assert!(next_text.contains("The archive is signed."));
+        assert!(next["input"].to_string().contains("The archive is signed."));
         Ok(())
     }
 
@@ -2562,49 +2502,50 @@ mod session_initialization_tests {
         let directory = tempfile::tempdir()?;
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
-        config.provider = "openai".parse()?;
+        config.provider = "vanora".parse()?;
+        config.api = None;
         config.model = "gpt-5.4".into();
         config.api_key = "sk-compaction-fixture".into();
         config.api_key_override = Some(config.api_key.clone());
         config.base_url = Some("http://127.0.0.1:9/v1".into());
         let transport = MockTransport::with_handler(move |request| {
             let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
-            let input = body["input"].to_string();
             if body["model"] == "gpt-5.4" {
-                if input.contains("compaction_trigger") {
-                    return responses_reply(
-                        "resp_compact",
-                        vec![json!({"type": "compaction", "encrypted_content": OPAQUE})],
-                        None,
+                let messages = body["context"]["messages"].to_string();
+                let checkpoint = body["context"]
+                    .get("compactionCheckpoint")
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                if body["options"]["compaction"]["mode"] == "explicit" {
+                    let wire = format!(
+                        "event: compaction_start\ndata: {{\"mode\":\"explicit\"}}\n\nevent: compaction_end\ndata: {}\n\nevent: done\ndata: {{\"stopReason\":\"stop\",\"responseId\":\"resp_compact\"}}\n\n",
+                        json!({"checkpoint": {"id": "vcp_opaque", "opaquePayload": {"type": "compaction", "encrypted_content": OPAQUE}}})
                     );
+                    return MockResponse::new(200, wire);
                 }
-                if input.contains(OPAQUE)
-                    && !input.contains(EARLY_DETAIL)
-                    && !input.contains(RECENT)
+                if checkpoint.contains(OPAQUE)
+                    && !messages.contains(EARLY_DETAIL)
+                    && !messages.contains(RECENT)
                 {
-                    assert!(!input.contains(FOLLOW_UP) && !input.contains(ARCHIVED));
-                    assert!(body.get("context_management").is_none());
+                    assert!(!messages.contains(FOLLOW_UP) && !messages.contains(ARCHIVED));
+                    assert!(body["options"].get("compaction").is_none());
                     return if source_available {
-                        responses_reply(
+                        vanora_message_reply(
                             "resp_portable",
-                            vec![responses_text(&format!("{EARLY_DETAIL}. {LATE_DETAIL}."))],
-                            None,
+                            &format!("{EARLY_DETAIL}. {LATE_DETAIL}."),
                         )
                     } else {
                         MockResponse::new(403, r#"{"error":{"message":"model unavailable"}}"#)
                     };
                 }
-                return if input.contains(OPAQUE) {
-                    responses_reply("resp_recent", vec![responses_text("Agreed.")], Some(27_000))
+                return if checkpoint.contains(OPAQUE) {
+                    vanora_message_reply_with_usage("resp_recent", "Agreed.", 27_000)
                 } else {
-                    responses_reply(
-                        "resp_initial",
-                        vec![responses_text("Started.")],
-                        Some(180_000),
-                    )
+                    vanora_message_reply_with_usage("resp_initial", "Started.", 180_000)
                 };
             }
 
+            let input = body["input"].to_string();
             assert!(body.get("context_management").is_none());
             assert!(!input.contains("compaction_trigger"));
             assert!(!input.contains(OPAQUE));
@@ -2634,11 +2575,10 @@ mod session_initialization_tests {
         });
         config.request_options.http_transport = Some(transport.clone());
         let mut session = AgentSession::create(config.clone(), store.clone())?;
-        session.provider = openai_compaction_provider(
+        session.provider = vanora_message_provider(
             &config,
             json!({
-                "id": config.model, "api": "openai-responses", "contextWindow": 272000,
-                "compat": { "supportsServerCompaction": true }
+                "id": config.model, "api": "vanora-message", "contextWindow": 272000
             }),
         )?;
         session

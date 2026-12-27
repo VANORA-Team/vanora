@@ -521,8 +521,8 @@ where
         if cancellation.is_cancelled() {
             return Ok(CompactionOutcome::Cancelled);
         }
-        let cut = if identity.1 == "openai-responses" {
-            // The Responses checkpoint replaces the full input. Replaying a
+        let cut = if matches!(identity.1, "openai-responses" | "vanora-message") {
+            // The server checkpoint replaces the full input. Replaying a
             // locally selected prefix would put that old input back on the wire.
             context.len()
         } else {
@@ -2300,7 +2300,9 @@ impl LocalSummarizer<'_> {
         anyhow::ensure!(
             matches!(
                 (id, api),
-                ("openai", "openai-responses") | ("openai-codex", "openai-codex-responses")
+                (provider::VANORA_PROVIDER_ID, "vanora-message")
+                    | ("openai", "openai-responses")
+                    | ("openai-codex", "openai-codex-responses")
             ),
             "unknown checkpoint producer"
         );

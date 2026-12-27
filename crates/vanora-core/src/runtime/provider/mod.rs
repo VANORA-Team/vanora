@@ -790,6 +790,7 @@ impl ProviderClient {
                     model: model.to_owned(),
                     base_url: base_url.expect("Vanora Message has a registered endpoint"),
                     api_key,
+                    inline_compaction_rejected: AtomicBool::new(false),
                 },
             ),
             ChatApi::PluginSeam => {
@@ -1466,13 +1467,17 @@ impl ProviderClient {
         match self.adapter.as_ref() {
             ProviderAdapter::OpenAiCodexResponses(_) => self.provider_id == "openai-codex",
             ProviderAdapter::OpenAiResponses(provider) => provider.supports_server_compaction(),
+            ProviderAdapter::VanoraMessage(provider) => provider.supports_server_compaction(),
             _ => false,
         }
     }
 
     pub(crate) fn supports_inline_compaction(&self) -> bool {
-        matches!(self.adapter.as_ref(), ProviderAdapter::OpenAiResponses(provider)
-            if provider.supports_inline_compaction())
+        match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiResponses(provider) => provider.supports_inline_compaction(),
+            ProviderAdapter::VanoraMessage(provider) => provider.supports_inline_compaction(),
+            _ => false,
+        }
     }
 
     /// Run the provider's native server-side context compaction, if it has one.
@@ -1504,6 +1509,10 @@ impl ProviderClient {
                     .await
                     .map(Some)
             }
+            ProviderAdapter::VanoraMessage(provider) => provider
+                .compact_context(messages, system, tools, &effective_options)
+                .await
+                .map(Some),
             _ => Ok(None),
         }
     }

@@ -933,11 +933,21 @@ pub(crate) fn server_compaction_checkpoint(
 }
 
 pub(crate) fn is_server_compaction_item(item: &Value) -> bool {
-    item.get("type").and_then(Value::as_str) == Some("compaction")
-        && item
+    match item.get("type").and_then(Value::as_str) {
+        Some("compaction") => item
             .get("encrypted_content")
             .and_then(Value::as_str)
-            .is_some_and(|content| !content.is_empty())
+            .is_some_and(|content| !content.is_empty()),
+        Some("vanora_checkpoint") => {
+            item.get("summary")
+                .and_then(Value::as_str)
+                .is_some_and(|summary| !summary.is_empty())
+                || item
+                    .get("opaquePayload")
+                    .is_some_and(|payload| !payload.is_null())
+        }
+        _ => false,
+    }
 }
 
 /// Structured conversation record shaped like pi-ai's persisted `Message` union.

@@ -9,7 +9,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{
+        Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -27,10 +30,11 @@ use crate::runtime::{
     ThinkingLevel, ToolChoice,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiTextContent,
-        PiThinkingContent, PiToolCall, ToolCall, ToolSpec, parse_tool_call_arguments,
+        PiThinkingContent, PiToolCall, ResponsesCompactionOutput, ToolCall, ToolSpec,
+        is_server_compaction_item, parse_tool_call_arguments, server_compaction_checkpoint,
     },
     provider::{
-        SecretString,
+        SecretString, ServerCompaction,
         callbacks::{StreamEventCallback, TextCallback},
         http_client::await_streaming_response,
         render_mid_convo_update,
@@ -76,9 +80,66 @@ pub(crate) struct VanoraMessageClient {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
+    pub inline_compaction_rejected: AtomicBool,
 }
 
 impl VanoraMessageClient {
+    /// Vanora's gateway adapts server-side compaction uniformly across all models.
+    pub(crate) fn supports_server_compaction(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn supports_inline_compaction(&self) -> bool {
+        !self.inline_compaction_rejected.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn compact_context(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+    ) -> Result<ServerCompaction> {
+        let compaction_options = ProviderRequestOptions {
+            responses_compaction: Some(crate::runtime::ResponsesCompactionMode::Explicit),
+            temperature: None,
+            max_tokens: None,
+            sampling_params: None,
+            tool_choice: None,
+            ..options.clone()
+        };
+        let completion = self
+            .complete_with_stream_events(
+                messages,
+                system,
+                tools,
+                &compaction_options,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .await?;
+        if completion.stop_reason.as_deref() != Some("stop") {
+            bail!(
+                "Vanora Message compaction failed: {}",
+                completion
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("response did not complete")
+            );
+        }
+        let checkpoint = completion
+            .responses_compaction
+            .context("Vanora Message compaction returned no checkpoint")?;
+        let response_id = completion
+            .response_id
+            .context("Vanora Message compaction returned no response ID")?;
+        Ok(ServerCompaction {
+            compaction_item: checkpoint.item,
+            response_id,
+            usage: completion.usage,
+        })
+    }
+
     pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
@@ -110,12 +171,14 @@ impl VanoraMessageClient {
         };
 
         let mut request_body = build_request_payload(
+            &self.provider,
             &self.model,
             messages,
             system,
             tools,
             request_options,
             continuation_token.as_deref(),
+            self.supports_inline_compaction(),
         );
         let call_context = ProviderCallContext {
             provider: self.provider.clone(),
@@ -130,76 +193,104 @@ impl VanoraMessageClient {
         .await?;
 
         let headers = build_headers(request_options.headers.as_ref(), api_key)?;
-        let body = serde_json::to_vec(&request_body).context("encode Vanora Message request")?;
         let timeout = request_options.timeout_ms.map(Duration::from_millis);
 
-        let mut response = if let Some(transport) = request_options.http_transport.as_ref() {
-            let mut wire_headers = BTreeMap::new();
-            for (name, value) in &headers {
-                wire_headers.insert(
-                    name.as_str().to_owned(),
-                    value
-                        .to_str()
-                        .with_context(|| format!("invalid Vanora Message header {name}"))?
-                        .to_owned(),
-                );
-            }
-            let send = transport.send(ProviderHttpRequest {
-                method: ProviderHttpMethod::Post,
-                url: endpoint.clone(),
-                headers: wire_headers,
-                body: Some(body),
-                timeout_ms: request_options.timeout_ms,
-            });
-            let send = async {
-                if let Some(timeout) = timeout {
-                    tokio::time::timeout(timeout, send)
-                        .await
-                        .context("Vanora Message request timed out")?
+        let response = loop {
+            let body =
+                serde_json::to_vec(&request_body).context("encode Vanora Message request")?;
+            let mut response = if let Some(transport) = request_options.http_transport.as_ref() {
+                let mut wire_headers = BTreeMap::new();
+                for (name, value) in &headers {
+                    wire_headers.insert(
+                        name.as_str().to_owned(),
+                        value
+                            .to_str()
+                            .with_context(|| format!("invalid Vanora Message header {name}"))?
+                            .to_owned(),
+                    );
+                }
+                let send = transport.send(ProviderHttpRequest {
+                    method: ProviderHttpMethod::Post,
+                    url: endpoint.clone(),
+                    headers: wire_headers,
+                    body: Some(body),
+                    timeout_ms: request_options.timeout_ms,
+                });
+                let send = async {
+                    if let Some(timeout) = timeout {
+                        tokio::time::timeout(timeout, send)
+                            .await
+                            .context("Vanora Message request timed out")?
+                    } else {
+                        send.await
+                    }
+                };
+                let response = if let Some(signal) = request_options.signal.as_ref() {
+                    tokio::select! {
+                        biased;
+                        response = send => response?,
+                        _ = signal.cancelled() => bail!("Vanora Message request was cancelled"),
+                    }
+                } else {
+                    send.await?
+                };
+                StreamResponse::Injected(response)
+            } else {
+                let request = self
+                    .client
+                    .post(&endpoint)
+                    .headers(headers.clone())
+                    .body(body);
+                let send = await_streaming_response(request.send(), timeout, "Vanora Message");
+                let response = if let Some(signal) = request_options.signal.as_ref() {
+                    tokio::select! {
+                        biased;
+                        response = send => response,
+                        _ = signal.cancelled() => bail!("Vanora Message request was cancelled"),
+                    }
                 } else {
                     send.await
-                }
+                };
+                StreamResponse::Reqwest(response.map_err(|(error, _)| error)?)
             };
-            let response = if let Some(signal) = request_options.signal.as_ref() {
-                tokio::select! {
-                    biased;
-                    response = send => response?,
-                    _ = signal.cancelled() => bail!("Vanora Message request was cancelled"),
-                }
-            } else {
-                send.await?
-            };
-            StreamResponse::Injected(response)
-        } else {
-            let request = self.client.post(&endpoint).headers(headers).body(body);
-            let send = await_streaming_response(request.send(), timeout, "Vanora Message");
-            let response = if let Some(signal) = request_options.signal.as_ref() {
-                tokio::select! {
-                    biased;
-                    response = send => response,
-                    _ = signal.cancelled() => bail!("Vanora Message request was cancelled"),
-                }
-            } else {
-                send.await
-            };
-            StreamResponse::Reqwest(response.map_err(|(error, _)| error)?)
-        };
 
-        let response_metadata = response.metadata();
-        if let Some(hook) = request_options.on_response.as_ref() {
-            hook(&response_metadata, &call_context).await?;
-        }
-        if !(200..300).contains(&response_metadata.status) {
+            let response_metadata = response.metadata();
+            if (200..300).contains(&response_metadata.status) {
+                if let Some(hook) = request_options.on_response.as_ref() {
+                    hook(&response_metadata, &call_context).await?;
+                }
+                break response;
+            }
             let body = response
                 .read_all_body(request_options.signal.as_ref())
                 .await?;
+            if matches!(
+                request_options.responses_compaction,
+                Some(crate::runtime::ResponsesCompactionMode::Inline { .. })
+            ) && matches!(response_metadata.status, 400 | 422)
+                && body.contains("compaction")
+                && request_body
+                    .pointer_mut("/options")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|opts| opts.remove("compaction"))
+                    .is_some()
+            {
+                // A gateway deployment that rejects inline compaction can still handle
+                // the request normally once the option is dropped.
+                self.inline_compaction_rejected
+                    .store(true, Ordering::Relaxed);
+                continue;
+            }
+            if let Some(hook) = request_options.on_response.as_ref() {
+                hook(&response_metadata, &call_context).await?;
+            }
             if response_metadata.status == 409
                 && let Some(sid) = session_id
             {
                 clear_continuation_token(sid);
             }
             return Ok(http_error_completion(&response_metadata, &body));
-        }
+        };
 
         on_stream_event(AssistantStreamEvent::Start)?;
 
@@ -296,13 +387,16 @@ fn build_headers(
     Ok(headers)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_request_payload(
+    provider_id: &str,
     model: &str,
     messages: &[Message],
     system: &str,
     tools: &[ToolSpec],
     options: &ProviderRequestOptions,
     continuation_token: Option<&str>,
+    supports_inline_compaction: bool,
 ) -> Value {
     let mut system_blocks = Vec::new();
     if !system.trim().is_empty() {
@@ -317,15 +411,31 @@ fn build_request_payload(
         }
     }
 
-    let semantic_messages = messages
-        .iter()
-        .filter_map(message_to_semantic)
-        .collect::<Vec<_>>();
+    let mut compaction_checkpoint: Option<Value> = None;
+    let mut semantic_messages = Vec::with_capacity(messages.len());
+    for message in messages {
+        if let Some(checkpoint) = server_compaction_checkpoint(message) {
+            if checkpoint.provider == provider_id
+                && checkpoint.api == "vanora-message"
+                && checkpoint.model == model
+                && let Some(wire) = decode_vanora_checkpoint_wire(&checkpoint.compaction_item)
+            {
+                compaction_checkpoint = Some(wire);
+            }
+            continue;
+        }
+        if let Some(semantic) = message_to_semantic(message) {
+            semantic_messages.push(semantic);
+        }
+    }
     let semantic_tools = tools.iter().map(tool_to_semantic).collect::<Vec<_>>();
 
     let mut context = Map::new();
     if !system_blocks.is_empty() {
         context.insert("system".to_owned(), Value::Array(system_blocks));
+    }
+    if let Some(checkpoint) = compaction_checkpoint {
+        context.insert("compactionCheckpoint".to_owned(), checkpoint);
     }
     context.insert("messages".to_owned(), Value::Array(semantic_messages));
     if !semantic_tools.is_empty() {
@@ -383,13 +493,22 @@ fn build_request_payload(
             Value::String(token.to_owned()),
         );
     }
-    if let Some(crate::runtime::ResponsesCompactionMode::Inline { threshold }) =
-        options.responses_compaction
-    {
-        opts.insert(
-            "compaction".to_owned(),
-            json!({ "enabled": true, "triggerTokens": threshold }),
-        );
+    match options.responses_compaction {
+        Some(crate::runtime::ResponsesCompactionMode::Inline { threshold })
+            if supports_inline_compaction =>
+        {
+            opts.insert(
+                "compaction".to_owned(),
+                json!({ "enabled": true, "mode": "inline", "triggerTokens": threshold }),
+            );
+        }
+        Some(crate::runtime::ResponsesCompactionMode::Explicit) => {
+            opts.insert(
+                "compaction".to_owned(),
+                json!({ "enabled": true, "mode": "explicit" }),
+            );
+        }
+        _ => {}
     }
 
     json!({
@@ -397,6 +516,36 @@ fn build_request_payload(
         "context": Value::Object(context),
         "options": Value::Object(opts),
     })
+}
+
+fn encode_vanora_checkpoint_item(raw: &Value) -> Option<Value> {
+    let mut obj = raw.as_object()?.clone();
+    if obj.get("type").and_then(Value::as_str) == Some("compaction")
+        && obj
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    {
+        let mut wrapped = Map::new();
+        wrapped.insert(
+            "type".to_owned(),
+            Value::String("vanora_checkpoint".to_owned()),
+        );
+        wrapped.insert("opaquePayload".to_owned(), Value::Object(obj));
+        return Some(Value::Object(wrapped));
+    }
+    obj.insert(
+        "type".to_owned(),
+        Value::String("vanora_checkpoint".to_owned()),
+    );
+    let item = Value::Object(obj);
+    is_server_compaction_item(&item).then_some(item)
+}
+
+fn decode_vanora_checkpoint_wire(item: &Value) -> Option<Value> {
+    let mut obj = item.as_object()?.clone();
+    obj.remove("type");
+    (!obj.is_empty()).then_some(Value::Object(obj))
 }
 
 fn thinking_level_wire(level: ThinkingLevel) -> &'static str {
@@ -561,6 +710,7 @@ struct StreamAccumulator {
     response_id: Option<String>,
     provider_thinking_level: Option<String>,
     diagnostics: Vec<PiAssistantMessageDiagnostic>,
+    compaction_output: Option<ResponsesCompactionOutput>,
     terminal: bool,
 }
 
@@ -590,7 +740,15 @@ impl StreamAccumulator {
         on_stream_event: &mut StreamEventCallback<'_>,
     ) -> Result<()> {
         match kind {
-            "start" => {}
+            "start" => {
+                if self.response_id.is_none() {
+                    self.response_id = payload
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                }
+            }
             "reasoning_deadline" | "clock" => {
                 if let Some(deadline_ms) = payload.get("deadlineMs").and_then(Value::as_u64)
                     && deadline_ms > 0
@@ -798,18 +956,34 @@ impl StreamAccumulator {
             "interrupt" => {
                 self.raw_stop_reason = Some("interrupted".to_owned());
             }
-            "compaction_start" | "compaction_end" | "steer" | "resume" => {}
+            "compaction_end" => {
+                self.active_thinking_index = None;
+                self.active_text_index = None;
+                if let Some(item) = payload
+                    .get("checkpoint")
+                    .and_then(encode_vanora_checkpoint_item)
+                {
+                    self.compaction_output = Some(ResponsesCompactionOutput {
+                        item,
+                        preceding_assistant_blocks: self.rich_content.len(),
+                        preceding_timing_items: 0,
+                    });
+                }
+            }
+            "compaction_start" | "steer" | "resume" => {}
             "done" => {
                 self.finish_open_tools();
                 self.stop_reason = payload
                     .get("stopReason")
                     .and_then(Value::as_str)
                     .map(normalize_stop_reason);
-                self.response_id = payload
+                if let Some(id) = payload
                     .get("responseId")
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
-                    .map(str::to_owned);
+                {
+                    self.response_id = Some(id.to_owned());
+                }
                 self.provider_thinking_level = payload
                     .get("providerThinkingLevel")
                     .and_then(Value::as_str)
@@ -822,6 +996,17 @@ impl StreamAccumulator {
                     && let Some(sid) = session_id
                 {
                     store_continuation_token(sid, token.to_owned());
+                }
+                if self.compaction_output.is_none()
+                    && let Some(item) = payload
+                        .get("checkpoint")
+                        .and_then(encode_vanora_checkpoint_item)
+                {
+                    self.compaction_output = Some(ResponsesCompactionOutput {
+                        item,
+                        preceding_assistant_blocks: 0,
+                        preceding_timing_items: 0,
+                    });
                 }
                 self.usage = payload.get("usage").map(parse_vanora_usage);
                 on_stream_event(AssistantStreamEvent::Done {
@@ -916,6 +1101,7 @@ impl StreamAccumulator {
             error_message: self.error_message,
             provider_thinking_level: self.provider_thinking_level,
             diagnostics: self.diagnostics,
+            responses_compaction: self.compaction_output,
             ..Completion::default()
         }
     }
@@ -1216,6 +1402,7 @@ mod tests {
             model: "gpt-5.4".to_owned(),
             base_url: "https://vanora.dev/v1".to_owned(),
             api_key: "sk-test".to_owned(),
+            inline_compaction_rejected: AtomicBool::new(false),
         };
         let session_id = "test-vanora-msg-session-1".to_owned();
         clear_continuation_token(&session_id);
