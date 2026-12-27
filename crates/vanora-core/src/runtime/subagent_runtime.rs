@@ -2241,6 +2241,14 @@ impl RunHandle {
             self.state.send_replace(snapshot.clone());
             if let Some(task) = tasks.get_mut(&self.task_id) {
                 task.settling = false;
+                // Once settled and persisted to disk, release the in-memory
+                // checkpoint transcript and step histories so long-running
+                // sessions with many background subagents stay bounded in RAM.
+                if self.persistence.is_some() {
+                    task.checkpoint = None;
+                    task.histories = None;
+                    task.journal = None;
+                }
             }
         }
         self.registry.publish();
@@ -2976,15 +2984,16 @@ impl BackgroundSubagentManager {
                 if !record.status.is_terminal() {
                     continue;
                 }
-                let checkpoint = persistence.load_checkpoint(task_id).filter(|saved| {
-                    saved.task_id == *task_id
-                        && saved.kind == record.kind
-                        && saved.tasks.len() == record.tasks.len()
-                        && saved.steps.len() == record.tasks.len()
-                        && saved.step_snapshots.len() == record.tasks.len()
-                });
-                let snapshot = record.snapshot(checkpoint.as_ref());
-                let checkpoint = checkpoint.map(|saved| std::sync::Arc::new(Mutex::new(saved)));
+                let snapshot = {
+                    let checkpoint = persistence.load_checkpoint(task_id).filter(|saved| {
+                        saved.task_id == *task_id
+                            && saved.kind == record.kind
+                            && saved.tasks.len() == record.tasks.len()
+                            && saved.steps.len() == record.tasks.len()
+                            && saved.step_snapshots.len() == record.tasks.len()
+                    });
+                    record.snapshot(checkpoint.as_ref())
+                };
                 let (state, _) = watch::channel(snapshot);
                 tasks.insert(
                     task_id.clone(),
@@ -2997,7 +3006,7 @@ impl BackgroundSubagentManager {
                         settling: false,
                         histories: None,
                         journal: None,
-                        checkpoint,
+                        checkpoint: None,
                     },
                 );
             }
@@ -3260,9 +3269,26 @@ impl BackgroundSubagentManager {
     }
 
     pub(crate) fn recovery_checkpoint(&self, task_id: &str) -> Option<SubagentRunCheckpoint> {
-        let tasks = lock(&self.tasks);
-        let task = tasks.get(task_id)?;
-        Some(lock(task.checkpoint.as_ref()?).clone())
+        let snapshot = {
+            let tasks = lock(&self.tasks);
+            if let Some(task) = tasks.get(task_id) {
+                if let Some(checkpoint) = &task.checkpoint {
+                    return Some(lock(checkpoint).clone());
+                }
+                Some(task.state.borrow().clone())
+            } else {
+                None
+            }
+        }
+        .or_else(|| self.persisted_snapshot(task_id))?;
+        let persistence = self.persistence.as_ref()?;
+        persistence.load_checkpoint(task_id).filter(|saved| {
+            saved.task_id == task_id
+                && saved.kind == snapshot.kind
+                && saved.tasks.len() == snapshot.steps.len()
+                && saved.steps.len() == snapshot.steps.len()
+                && saved.step_snapshots.len() == snapshot.steps.len()
+        })
     }
 
     /// Notice runs in the shared store whose owner died while this session
@@ -3386,6 +3412,11 @@ impl BackgroundSubagentManager {
                 if let Some(persistence) = &self.persistence {
                     persistence.save_checkpoint(&saved);
                 }
+            } else if let Some(persistence) = &self.persistence
+                && let Some(mut saved) = persistence.load_checkpoint(task_id)
+                && set(&mut saved.step_snapshots)
+            {
+                persistence.save_checkpoint(&saved);
             }
         }
         self.publish_runs();
@@ -3984,9 +4015,12 @@ impl BackgroundSubagentManager {
         );
         let mut tasks = lock(&self.tasks);
         match tasks.get_mut(&snapshot.task_id) {
-            // Another read may have restored them first; both read the same journal.
-            Some(task) => Some(task.histories.get_or_insert(histories).clone()),
-            None => Some(histories),
+            // Keep restored histories cached only while a task is non-terminal;
+            // terminal inspections read from disk on demand without pinning RAM.
+            Some(task) if !task.state.borrow().status.is_terminal() => {
+                Some(task.histories.get_or_insert(histories).clone())
+            }
+            _ => Some(histories),
         }
     }
 
@@ -5872,5 +5906,111 @@ mod progress_tests {
             }
             other => panic!("expected single invocation, got {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_subagent_tasks_unload_checkpoints_live_and_at_startup_while_history_reads_from_disk()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".vanora/subagents/tasks.json");
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        let run = manager
+            .begin_run(
+                BackgroundSubagentStart {
+                    kind: BackgroundSubagentKind::Single,
+                    tasks: vec![BackgroundSubagentTaskSpec {
+                        agent: "reviewer".to_owned(),
+                        prompt: "Audit the subsystem".to_owned(),
+                        cwd: None,
+                        isolation: None,
+                        owns: Vec::new(),
+                        context: crate::runtime::SubagentContext::Fresh,
+                        model: None,
+                        model_source: None,
+                        schema: None,
+                    }],
+                    parent_session_id: None,
+                    origin: None,
+                    report_due: false,
+                },
+                false,
+            )
+            .unwrap()
+            .run;
+        let task_id = run.task_id().to_owned();
+        let step = run.step(0);
+        step.started();
+        step.record_message(&crate::runtime::model::Message::User(
+            "audit the subsystem".into(),
+        ));
+        step.observe(&crate::runtime::AgentEvent::MessageEnd {
+            message: serde_json::json!({
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "All checks look good." }]
+            }),
+        });
+        step.finished(&Ok("All checks look good.".into()), false);
+        run.settle(
+            BackgroundSubagentStatus::Completed,
+            Some("All checks look good.".into()),
+            None,
+        );
+
+        // Live settlement unloads heavy in-memory checkpoint/histories/journal when persisted.
+        {
+            let tasks = lock(&manager.tasks);
+            let task = tasks.get(&task_id).expect("settled task present");
+            assert!(
+                task.checkpoint.is_none(),
+                "terminal task should drop in-memory checkpoint"
+            );
+            assert!(
+                task.histories.is_none(),
+                "terminal task should drop in-memory histories"
+            );
+            assert!(
+                task.journal.is_none(),
+                "terminal task should drop in-memory journal"
+            );
+        }
+
+        // History and recovery checkpoints still read cleanly from disk without pinning RAM.
+        assert!(
+            manager.recovery_checkpoint(&task_id).is_some(),
+            "persisted subagent recovery checkpoint should load on demand after unload"
+        );
+        let page = manager.history(&task_id, 0, None).unwrap();
+        assert!(
+            !page.entries.is_empty(),
+            "persisted subagent history should be readable after unload"
+        );
+        {
+            let tasks = lock(&manager.tasks);
+            let task = tasks.get(&task_id).unwrap();
+            assert!(
+                task.checkpoint.is_none(),
+                "reading terminal recovery checkpoint must not pin checkpoint back in memory"
+            );
+            assert!(
+                task.histories.is_none(),
+                "reading terminal history must not pin histories back in memory"
+            );
+        }
+
+        // Startup reload of a persisted terminal task also avoids pinning checkpoint/histories.
+        let reopened = BackgroundSubagentManager::with_persistence(path);
+        {
+            let tasks = lock(&reopened.tasks);
+            let task = tasks.get(&task_id).expect("reloaded task present");
+            assert_eq!(
+                task.state.borrow().status,
+                BackgroundSubagentStatus::Completed
+            );
+            assert!(task.checkpoint.is_none());
+            assert!(task.histories.is_none());
+            assert!(task.journal.is_none());
+        }
+        let reopened_page = reopened.history(&task_id, 0, None).unwrap();
+        assert_eq!(reopened_page.entries.len(), page.entries.len());
     }
 }
