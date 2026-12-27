@@ -46,6 +46,7 @@ fn bash_detail(command: &str) -> ToolCallDetails {
         image_previews: Vec::new(),
         is_error: false,
         duration_ms: None,
+        awaiting_call_header: false,
     }
 }
 
@@ -65,6 +66,7 @@ fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
         image_previews: Vec::new(),
         is_error: false,
         duration_ms: None,
+        awaiting_call_header: false,
     }
 }
 

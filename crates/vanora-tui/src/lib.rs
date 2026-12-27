@@ -128,7 +128,7 @@ use transcript_view::*;
 use unicode_segmentation::UnicodeSegmentation;
 use vanora_core::protocol::{
     CompactResult, InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
-    InteractionResponseType, MAX_SESSION_HISTORY_PAGE_ENTRIES, MAX_WEBSOCKET_MESSAGE_BYTES,
+    InteractionResponseType, MAX_WEBSOCKET_MESSAGE_BYTES,
     PermissionSettings as RpcPermissionSettings, QueuedInputResult, RpcCommand, RpcCycleDirection,
     RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcThinkingLevel,
 };

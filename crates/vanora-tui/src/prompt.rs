@@ -3,7 +3,8 @@
 
 use super::*;
 
-pub(crate) const MAX_PROMPT_UNDO_STEPS: usize = 100;
+pub(crate) const MAX_PROMPT_UNDO_STEPS: usize = 64;
+const MAX_KILL_RING_ENTRIES: usize = 64;
 
 pub(crate) struct PromptSnapshot {
     pub(crate) prompt: String,
@@ -52,6 +53,9 @@ impl KillRing {
             return;
         }
         self.entries.push_back(killed.to_owned());
+        while self.entries.len() > MAX_KILL_RING_ENTRIES {
+            self.entries.pop_front();
+        }
     }
 
     /// The text `Ctrl+Y` yanks.

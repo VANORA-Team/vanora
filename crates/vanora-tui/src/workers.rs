@@ -570,6 +570,25 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 uncertain: true,
                             }));
                         }
+                        SessionSettingRequest::LoadOlderHistory { before } => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::RemoteOlderHistoryFailed {
+                                    before,
+                                    error: "connection was lost while loading older history"
+                                        .to_owned(),
+                                },
+                            ));
+                        }
+                        SessionSettingRequest::TrimLiveHistory => {
+                            let _ = event_tx.send((
+                                tab_id,
+                                UiEvent::RemoteLiveHistoryTrimmed {
+                                    history: None,
+                                    older_before: None,
+                                },
+                            ));
+                        }
                         SessionSettingRequest::QueueInput(request) => {
                             tracked_queue_inputs.push(request.clone());
                             let _ = event_tx.send((tab_id, UiEvent::QueueInputFinished {
@@ -1157,6 +1176,7 @@ pub(crate) async fn run_remote_session_connection(
     // acknowledge an approval from a different stream or cause it to be retried automatically.
     let mut interaction_acks = HashMap::new();
     let mut latest_stats_id: Option<String> = None;
+    let mut trim_history_id: Option<String> = None;
     let mut subagent_usage = HashMap::new();
     let mut refresh_state_ids = HashMap::<String, u64>::new();
     if *clear_queue_pending {
@@ -1198,7 +1218,7 @@ pub(crate) async fn run_remote_session_connection(
         writer
             .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
                 id: Some(history_id.clone()),
-                limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
+                limit: Some(INITIAL_TUI_HISTORY_PAGE_ENTRIES),
             }))
             .await?;
     }
@@ -1803,6 +1823,89 @@ pub(crate) async fn run_remote_session_connection(
                                 }))
                                 .await?;
                         }
+                        SessionSettingRequest::LoadOlderHistory { before } => {
+                            let peer = peer.clone();
+                            let session_id = session_id.to_owned();
+                            let event_tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                let event = match peer
+                                    .session_history_before(
+                                        &session_id,
+                                        &before,
+                                        INITIAL_TUI_HISTORY_PAGE_ENTRIES,
+                                    )
+                                    .await
+                                {
+                                    Ok(page) => {
+                                        let entries = page
+                                            .entries
+                                            .into_iter()
+                                            .map(serde_json::from_value::<
+                                                vanora_core::runtime::SessionEntry,
+                                            >)
+                                            .collect::<std::result::Result<Vec<_>, _>>();
+                                        match entries {
+                                            Ok(entries) => {
+                                                let prompts = user_prompts_from_messages(
+                                                    entries
+                                                        .iter()
+                                                        .filter(|entry| entry.kind == "message")
+                                                        .map(|entry| &entry.data),
+                                                );
+                                                let older_before = page.older_before;
+                                                let (history, _) =
+                                                    transcript_from_entries_with_older(
+                                                        &entries,
+                                                        None,
+                                                        older_before.is_some(),
+                                                    );
+                                                UiEvent::RemoteOlderHistoryLoaded {
+                                                    before,
+                                                    history,
+                                                    prompts,
+                                                    older_before,
+                                                }
+                                            }
+                                            Err(error) => UiEvent::RemoteOlderHistoryFailed {
+                                                before,
+                                                error: format!("{error:#}"),
+                                            },
+                                        }
+                                    }
+                                    Err(error) => UiEvent::RemoteOlderHistoryFailed {
+                                        before,
+                                        error: format!("{error:#}"),
+                                    },
+                                };
+                                let _ = event_tx.send((tab_id, event));
+                            });
+                        }
+                        SessionSettingRequest::TrimLiveHistory => {
+                            if trim_history_id.is_none()
+                                && !resync_in_progress
+                                && active_prompt.id.is_none()
+                            {
+                                let trim_id = format!("t{tab_id}-trim-history-{}", *next_command_id);
+                                *next_command_id += 1;
+                                trim_history_id = Some(trim_id.clone());
+                                writer
+                                    .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
+                                        id: Some(trim_id),
+                                        limit: Some(INITIAL_TUI_HISTORY_PAGE_ENTRIES),
+                                    }))
+                                    .await?;
+                            } else {
+                                event_tx
+                                    .send((
+                                        tab_id,
+                                        UiEvent::RemoteLiveHistoryTrimmed {
+                                            history: None,
+                                            older_before: None,
+                                        },
+                                    ))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
+                        }
                         SessionSettingRequest::QueueInput(request) => {
                             let images = rpc_image_values(&request.images);
                             pending_settings.insert(
@@ -2094,7 +2197,7 @@ pub(crate) async fn run_remote_session_connection(
                         writer
                             .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
                                 id: Some(history_id.clone()),
-                                limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
+                                limit: Some(INITIAL_TUI_HISTORY_PAGE_ENTRIES),
                             }))
                             .await?;
                         writer
@@ -2145,6 +2248,37 @@ pub(crate) async fn run_remote_session_connection(
                     }
                     RpcOutputRecord::Response(response)
                         if response.command == "get_messages"
+                            && trim_history_id.as_deref().is_some_and(|id| {
+                                response.id.as_deref() == Some(id)
+                            }) =>
+                    {
+                        trim_history_id = None;
+                        let (history, older_before) = if response.success
+                            && let Some(data) = response.data.as_ref()
+                            && let Ok((messages, older_before)) = remote_history_messages(data)
+                        {
+                            (
+                                Some(remote_transcript_from_messages_with_older(
+                                    &messages,
+                                    older_before.is_some(),
+                                )),
+                                older_before,
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        event_tx
+                            .send((
+                                tab_id,
+                                UiEvent::RemoteLiveHistoryTrimmed {
+                                    history,
+                                    older_before,
+                                },
+                            ))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == "get_messages"
                             && (response.id.as_deref() == Some(history_id.as_str())
                                 || recovery_history_id.as_deref().is_some_and(|id| {
                                     response.id.as_deref() == Some(id)
@@ -2179,13 +2313,19 @@ pub(crate) async fn run_remote_session_connection(
                             Ok(history)
                         } else if response.success {
                             match response.data.as_ref() {
-                                Some(data) => remote_history_messages(peer, session_id, data)
-                                    .await
-                                    .map(|messages| (
-                                        remote_transcript_from_messages(&messages),
-                                        None,
-                                        user_prompts_from_messages(&messages),
-                                    )),
+                                Some(data) => remote_history_messages(data).map(
+                                    |(messages, older_before)| {
+                                        (
+                                            remote_transcript_from_messages_with_older(
+                                                &messages,
+                                                older_before.is_some(),
+                                            ),
+                                            None,
+                                            user_prompts_from_messages(&messages),
+                                            older_before,
+                                        )
+                                    },
+                                ),
                                 None => Err(anyhow::anyhow!(
                                     "server returned an unsupported get_messages response"
                                 )),
@@ -2198,8 +2338,20 @@ pub(crate) async fn run_remote_session_connection(
                         };
                         let recovery_history_succeeded = history.is_ok();
                         let history_event = match history {
-                            Ok((history, _, _)) if *history_loaded_once => UiEvent::RemoteHistoryReloaded(history),
-                            Ok((history, anchor_at, prompts)) => UiEvent::RemoteHistoryLoaded { history, anchor_at, prompts },
+                            Ok((history, _, _, older_before)) if *history_loaded_once => {
+                                UiEvent::RemoteHistoryReloaded {
+                                    history,
+                                    older_before,
+                                }
+                            }
+                            Ok((history, anchor_at, prompts, older_before)) => {
+                                UiEvent::RemoteHistoryLoaded {
+                                    history,
+                                    anchor_at,
+                                    prompts,
+                                    older_before,
+                                }
+                            }
                             Err(error) => UiEvent::RemoteHistoryFailed(format!("{error:#}")),
                         };
                         event_tx
@@ -2494,7 +2646,7 @@ pub(crate) async fn run_remote_session_connection(
                                         writer
                                             .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
                                                 id: Some(id),
-                                                limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
+                                                limit: Some(INITIAL_TUI_HISTORY_PAGE_ENTRIES),
                                             }))
                                             .await?;
                                     }
@@ -3437,7 +3589,7 @@ pub(crate) async fn run_remote_session_connection(
                                 writer
                                     .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
                                         id: Some(history_id),
-                                        limit: Some(MAX_SESSION_HISTORY_PAGE_ENTRIES),
+                                        limit: Some(INITIAL_TUI_HISTORY_PAGE_ENTRIES),
                                     }))
                                     .await?;
                                 let state_id = format!("t{tab_id}-{}", *next_command_id);
@@ -3494,22 +3646,33 @@ pub(crate) async fn run_remote_session_connection(
     }
 }
 
-/// Read linked entries for a tab opened from a search match. The normal
-/// message history omits entry IDs, which are needed to land on the match.
+/// Page size requested when opening, resyncing, trimming, or scrolling up through session history.
+pub(crate) const INITIAL_TUI_HISTORY_PAGE_ENTRIES: usize = 32;
+
+/// Read linked entries for a tab opened from a search match, stopping as soon as the page holding
+/// `anchor` is reached so older entries stay on disk until the reader scrolls above them.
 async fn remote_history_at(
     peer: &RemotePeer,
     session_id: &str,
     anchor: EntryId,
-) -> Result<(Transcript, Option<usize>, Vec<String>)> {
+) -> Result<(Transcript, Option<usize>, Vec<String>, Option<String>)> {
+    let anchor_id = anchor.to_string();
+    let page_contains_anchor = |entries: &[serde_json::Value]| {
+        entries
+            .iter()
+            .any(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some(&anchor_id))
+    };
     let recent = peer
-        .session_snapshot_recent(session_id, MAX_SESSION_HISTORY_PAGE_ENTRIES)
+        .session_snapshot_recent(session_id, INITIAL_TUI_HISTORY_PAGE_ENTRIES)
         .await?;
     let mut older = recent.recent_history.and_then(|page| page.older_before);
+    let mut found_anchor = page_contains_anchor(&recent.entries.entries);
     let mut pages = vec![recent.entries.entries];
-    while let Some(before) = older {
+    while !found_anchor && let Some(before) = older {
         let page = peer
-            .session_history_before(session_id, &before, MAX_SESSION_HISTORY_PAGE_ENTRIES)
+            .session_history_before(session_id, &before, INITIAL_TUI_HISTORY_PAGE_ENTRIES)
             .await?;
+        found_anchor = page_contains_anchor(&page.entries);
         pages.push(page.entries);
         older = page.older_before;
     }
@@ -3525,40 +3688,28 @@ async fn remote_history_at(
             .filter(|entry| entry.kind == "message")
             .map(|entry| &entry.data),
     );
-    let (transcript, anchor_at) = transcript_from_entries(&entries, Some(anchor));
-    Ok((transcript, anchor_at, prompts))
+    let (transcript, anchor_at) =
+        transcript_from_entries_with_older(&entries, Some(anchor), older.is_some());
+    Ok((transcript, anchor_at, prompts, older))
 }
 
-/// Read the active-branch transcript, fetching older pages while the server
-/// reports an `olderBefore` anchor. The recent page is authoritative for the
-/// branch tail; older pages only contribute message entries.
-pub(crate) async fn remote_history_messages(
-    peer: &RemotePeer,
-    session_id: &str,
+/// Extract the recent page of active-branch messages and its `olderBefore` cursor without eagerly
+/// draining older pages; the TUI fetches older pages lazily as the reader scrolls up.
+pub(crate) fn remote_history_messages(
     history: &serde_json::Value,
-) -> Result<Vec<serde_json::Value>> {
+) -> Result<(Vec<serde_json::Value>, Option<String>)> {
     let messages = history
         .get("messages")
         .and_then(serde_json::Value::as_array)
         .context("server returned an unsupported get_messages response")?;
-    let mut older = history
+    let older = history
         .get("olderBefore")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
-    if older.is_none() {
-        return Ok(messages.clone());
-    }
-    let mut older_pages = Vec::new();
-    while let Some(before) = older.take() {
-        let page = peer
-            .session_history_before(session_id, &before, MAX_SESSION_HISTORY_PAGE_ENTRIES)
-            .await?;
-        older_pages.push(remote_page_messages(&page.entries));
-        older = page.older_before;
-    }
-    Ok(order_remote_history(older_pages, messages))
+    Ok((messages.clone(), older))
 }
 
+#[cfg(test)]
 pub(crate) fn remote_page_messages(entries: &[serde_json::Value]) -> Vec<serde_json::Value> {
     entries
         .iter()
@@ -3578,6 +3729,7 @@ pub(crate) fn remote_page_messages(entries: &[serde_json::Value]) -> Vec<serde_j
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn order_remote_history(
     older_pages: Vec<Vec<serde_json::Value>>,
     recent: &[serde_json::Value],
@@ -3590,7 +3742,13 @@ pub(crate) fn order_remote_history(
     ordered
 }
 
-pub(crate) fn remote_transcript_from_messages(messages: &[serde_json::Value]) -> Transcript {
+/// Like `transcript_from_entries_with_older`, preserving orphan `tool_result` entries at the start
+/// of a paginated window as placeholder cards when `has_older_before` indicates their `assistant`
+/// call lies in an older page.
+pub(crate) fn remote_transcript_from_messages_with_older(
+    messages: &[serde_json::Value],
+    has_older_before: bool,
+) -> Transcript {
     let mut transcript = Transcript::default();
     let mut tool_names = std::collections::HashMap::new();
     for message in messages {
@@ -3710,6 +3868,22 @@ pub(crate) fn remote_transcript_from_messages(messages: &[serde_json::Value]) ->
                     .and_then(|replay| replay.get("details"))
                     .or_else(|| payload.get("details"))
                     .cloned();
+                if has_older_before
+                    && !id.is_empty()
+                    && !transcript.call_detail_ids.contains_key(id)
+                {
+                    let placeholder_name = payload
+                        .get("replay")
+                        .and_then(|replay| {
+                            replay.get("toolName").or_else(|| replay.get("tool_name"))
+                        })
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(name);
+                    transcript.record_orphan_tool_result_placeholder(
+                        id.to_owned(),
+                        placeholder_name.to_owned(),
+                    );
+                }
                 if !transcript.record_tool_end(
                     id,
                     content.to_owned(),

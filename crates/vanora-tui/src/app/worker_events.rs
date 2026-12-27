@@ -1471,6 +1471,7 @@ impl App {
                 history,
                 anchor_at,
                 prompts,
+                older_before,
             } => {
                 for prompt in prompts {
                     self.add_prompt_history(&prompt);
@@ -1485,13 +1486,78 @@ impl App {
                 }
                 let inserted_len = self.transcript.text.len() - previous_len;
                 self.shift_assistant_stream_offsets(0, inserted_len);
+                self.older_history_before = older_before;
+                self.older_history_loading = false;
+                self.older_history_failed = false;
+                self.live_trim_in_flight = false;
+                self.refresh_live_trim_thresholds();
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status = String::new();
                 }
                 self.follow_stream_output();
             }
-            UiEvent::RemoteHistoryReloaded(history) => {
+            UiEvent::RemoteOlderHistoryLoaded {
+                before,
+                history,
+                prompts,
+                older_before,
+            } => {
+                self.older_history_loading = false;
+                if self.older_history_before.as_deref() != Some(before.as_str()) {
+                    return;
+                }
+                self.older_history_before = older_before;
+                self.older_history_failed = false;
+                self.add_older_prompt_history(&prompts);
+                self.processes_stale |= !history.process_commands.is_empty();
+                let previous_len = self.transcript.text.len();
+                self.transcript.prepend_history(history);
+                let inserted_len = self.transcript.text.len() - previous_len;
+                self.shift_assistant_stream_offsets(0, inserted_len);
+                // When the reader has no source-mapped top line, drop the top-relative frozen row
+                // so `scroll_from_bottom` keeps the exact lines on screen instead of jumping to
+                // the newly prepended top rows.
+                if self.transcript_reading_source.is_none() {
+                    self.transcript_frozen_row = None;
+                }
+                self.refresh_live_trim_thresholds();
+            }
+            UiEvent::RemoteOlderHistoryFailed { before, error } => {
+                self.older_history_loading = false;
+                if self.older_history_before.as_deref() == Some(before.as_str()) {
+                    self.older_history_failed = true;
+                    self.status = format!(
+                        "Could not load older history · {}",
+                        sanitize_single_line(&error)
+                    );
+                }
+            }
+            UiEvent::RemoteLiveHistoryTrimmed {
+                history,
+                older_before,
+            } => {
+                self.live_trim_in_flight = false;
+                if self.can_trim_live_history()
+                    && let Some(history) = history
+                {
+                    self.processes_stale |= !history.process_commands.is_empty();
+                    self.reset_transcript_stream();
+                    self.transcript.replace_history(history);
+                    self.toggled_thinking_runs.clear();
+                    self.toggled_summary_cards.clear();
+                    self.tool_detail_focus = None;
+                    self.reveal_focused_tool_detail = false;
+                    self.older_history_before = older_before;
+                    self.older_history_failed = false;
+                    self.follow_output();
+                }
+                self.refresh_live_trim_thresholds();
+            }
+            UiEvent::RemoteHistoryReloaded {
+                history,
+                older_before,
+            } => {
                 self.processes_stale |= !history.process_commands.is_empty();
                 self.reset_transcript_stream();
                 self.transcript.replace_history(history);
@@ -1500,6 +1566,11 @@ impl App {
                 self.toggled_summary_cards.clear();
                 self.tool_detail_focus = None;
                 self.reveal_focused_tool_detail = false;
+                self.older_history_before = older_before;
+                self.older_history_loading = false;
+                self.older_history_failed = false;
+                self.live_trim_in_flight = false;
+                self.refresh_live_trim_thresholds();
                 if let Some(prompt) = self.pending_remote_prompt.as_ref() {
                     let prompt_text = sanitize_terminal_text(&prompt.text);
                     let image_marker = if prompt.image_count == 0 {
@@ -1555,6 +1626,8 @@ impl App {
                 self.follow_stream_output();
             }
             UiEvent::RemoteHistoryFailed(message) => {
+                self.older_history_loading = false;
+                self.live_trim_in_flight = false;
                 self.transcript.push_str(&format!(
                     "\n[remote history unavailable] {}\n",
                     sanitize_terminal_text(&message)
@@ -1708,6 +1781,9 @@ impl App {
                 status,
                 active_prompt,
             } => {
+                self.older_history_loading = false;
+                self.older_history_failed = false;
+                self.live_trim_in_flight = false;
                 self.host_tasks.invalidate_remote_proposal();
                 self.pending_interactions.clear();
                 self.reset_interaction_input();
@@ -1729,6 +1805,9 @@ impl App {
                 active_prompt,
                 history_changed,
             } => {
+                self.older_history_loading = false;
+                self.older_history_failed = false;
+                self.live_trim_in_flight = false;
                 self.host_tasks.invalidate_remote_proposal();
                 if history_changed {
                     // The stream is intact: Core withdraws the requests the

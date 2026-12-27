@@ -2211,6 +2211,7 @@ fn history_comes_before_an_answer_that_already_streams_and_a_reload_replaces_bot
         history: history(),
         anchor_at: None,
         prompts: Vec::new(),
+        older_before: None,
     });
     stream(&mut app, "paragraph.");
     let loaded = rows(&app);
@@ -2218,7 +2219,10 @@ fn history_comes_before_an_answer_that_already_streams_and_a_reload_replaces_bot
     assert!(position(&loaded, "The saved prompt") < first, "{loaded:?}");
     assert!(first < position(&loaded, "Second paragraph."), "{loaded:?}");
 
-    app.handle_worker_event(UiEvent::RemoteHistoryReloaded(history()));
+    app.handle_worker_event(UiEvent::RemoteHistoryReloaded {
+        history: history(),
+        older_before: None,
+    });
     let reloaded = rows(&app);
     let prompts = reloaded
         .iter()
@@ -2570,4 +2574,308 @@ fn stream_notice_mid_thinking_preserves_thinking_style_folding_and_adjacent_card
         1,
         "re-rendering an adjacent tool card must not duplicate the notice: {tool_text}"
     );
+}
+
+#[test]
+fn paginated_split_tool_call_merges_header_on_prepend_without_duplicate_card() {
+    init_test_theme();
+    let older_assistant = vanora_core::runtime::SessionEntry {
+        id: EntryId::new(),
+        parent_id: None,
+        created_at_ms: 1,
+        kind: "message".to_owned(),
+        data: json!({
+            "type": "assistant",
+            "payload": {
+                "text": "Running check.",
+                "tool_calls": [{
+                    "id": "call-split-1",
+                    "name": "bash",
+                    "input": { "command": "cargo check --workspace" }
+                }],
+                "stop_reason": "toolUse"
+            }
+        }),
+    };
+    let newer_result = vanora_core::runtime::SessionEntry {
+        id: EntryId::new(),
+        parent_id: Some(older_assistant.id),
+        created_at_ms: 2,
+        kind: "message".to_owned(),
+        data: json!({
+            "type": "tool_result",
+            "payload": {
+                "id": "call-split-1",
+                "content": "Finished dev profile\n",
+                "is_error": false,
+                "replay": {
+                    "toolName": "bash",
+                    "content": [{ "type": "text", "text": "Finished dev profile\n" }]
+                }
+            }
+        }),
+    };
+
+    let (newer_transcript, _) = transcript_from_entries_with_older([&newer_result], None, true);
+    assert_eq!(newer_transcript.tool_details.len(), 1);
+    let placeholder = newer_transcript.tool_details.values().next().unwrap();
+    assert!(placeholder.awaiting_call_header);
+    assert_eq!(
+        placeholder.output.as_deref(),
+        Some("Finished dev profile\n")
+    );
+
+    let (older_transcript, _) = transcript_from_entries_with_older([&older_assistant], None, false);
+
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::RemoteHistoryLoaded {
+        history: newer_transcript,
+        anchor_at: None,
+        prompts: vec!["latest prompt".to_owned()],
+        older_before: Some(newer_result.id.to_string()),
+    });
+    app.document_rows = 40;
+    app.transcript_rows = 10;
+    app.scroll_from_bottom = 25;
+    app.transcript_frozen_row = Some(5);
+    app.transcript_reading_source = None;
+
+    let req = app
+        .older_history_prefetch_request()
+        .expect("scrolling near top should request older page");
+    assert!(matches!(
+        req,
+        SessionSettingRequest::LoadOlderHistory { .. }
+    ));
+    assert!(app.older_history_loading);
+
+    app.handle_worker_event(UiEvent::RemoteOlderHistoryLoaded {
+        before: newer_result.id.to_string(),
+        history: older_transcript,
+        prompts: vec!["older prompt".to_owned()],
+        older_before: None,
+    });
+    assert!(!app.older_history_loading);
+    assert_eq!(app.older_history_before, None);
+    assert_eq!(
+        app.transcript_frozen_row, None,
+        "unmapped scroll anchor drops top-relative frozen row so scroll_from_bottom holds steady"
+    );
+    assert_eq!(app.scroll_from_bottom, 25);
+    assert_eq!(
+        app.prompt_history
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["latest prompt", "older prompt"]
+    );
+
+    // Split assistant/tool_result merged into one single card with no duplicate markers.
+    assert_eq!(app.transcript.tool_details.len(), 1);
+    assert_eq!(app.transcript.tool_order.len(), 1);
+    let merged = app.transcript.tool_details.values().next().unwrap();
+    assert!(!merged.awaiting_call_header);
+    assert_eq!(merged.name, "bash");
+    assert_eq!(merged.input["command"], json!("cargo check --workspace"));
+    assert_eq!(merged.output.as_deref(), Some("Finished dev profile\n"));
+
+    let rendered = cached_rows(&app.transcript, 80)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("cargo check --workspace"), "{rendered}");
+    assert!(rendered.contains("Finished dev profile"), "{rendered}");
+}
+
+#[test]
+fn live_sliding_window_trim_bounds_overgrown_transcript_and_guards_busy_or_scrolled() {
+    init_test_theme();
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.transcript
+        .push_str(&"line of accumulated output\n".repeat(25_000));
+    assert!(app.transcript.text.len() > 512 * 1024);
+
+    // Guarded when scrolled up, running, or inspecting an expanded card.
+    app.scroll_from_bottom = 5;
+    assert!(app.live_history_trim_request().is_none());
+    app.scroll_from_bottom = 0;
+
+    app.state = RunState::Running;
+    assert!(app.live_history_trim_request().is_none());
+    app.state = RunState::Editing;
+
+    app.expanded_tool_details.insert(1);
+    assert!(app.live_history_trim_request().is_none());
+    app.expanded_tool_details.clear();
+
+    // Idle at bottom triggers TrimLiveHistory once.
+    assert!(matches!(
+        app.live_history_trim_request(),
+        Some(SessionSettingRequest::TrimLiveHistory)
+    ));
+    assert!(app.live_trim_in_flight);
+    assert!(app.live_history_trim_request().is_none());
+
+    let mut recent = Transcript::default();
+    recent.push_str("recent window\n");
+    app.handle_worker_event(UiEvent::RemoteLiveHistoryTrimmed {
+        history: Some(recent),
+        older_before: Some("cursor-older".to_owned()),
+    });
+    assert!(!app.live_trim_in_flight);
+    assert_eq!(app.transcript.text, "recent window\n");
+    assert_eq!(app.older_history_before.as_deref(), Some("cursor-older"));
+
+    // Even if a trimmed 64-entry recent page itself exceeds 512 KiB, the adaptive threshold must
+    // prevent immediate re-triggering.
+    let mut big_recent = Transcript::default();
+    big_recent.push_str(&"x".repeat(600 * 1024));
+    app.handle_worker_event(UiEvent::RemoteLiveHistoryTrimmed {
+        history: Some(big_recent),
+        older_before: Some("cursor-older-2".to_owned()),
+    });
+    assert!(
+        app.live_history_trim_request().is_none(),
+        "adaptive threshold must prevent trim loops on oversized 64-entry tails"
+    );
+}
+
+fn test_run_config(directory: &Path) -> vanora_core::runtime::RunConfig {
+    vanora_core::runtime::RunConfig {
+        provider: "openai".parse().unwrap(),
+        api: Some(vanora_core::runtime::ProviderApi::OpenAiResponses),
+        model: "gpt-4o-mini".into(),
+        api_key: "test-key".into(),
+        api_key_override: None,
+        base_url_override: None,
+        base_url: None,
+        google_cloud_project: None,
+        google_cloud_location: None,
+        tool_dir: directory.to_path_buf(),
+        workspace_trusted: true,
+        no_context_files: true,
+        system_prompt: None,
+        append_system_prompt: Vec::new(),
+        agent_user_dir: directory.join("user-agents"),
+        agent_project_dir: directory.join("project-agents"),
+        request_options: Default::default(),
+        thinking_selection: vanora_core::runtime::ThinkingSelection::Unspecified,
+        permission_mode: Default::default(),
+        permission_preset: None,
+        sandbox_mode: None,
+        approval_policy: None,
+        auto_review: None,
+        tool_execution_mode: Default::default(),
+        mcp: Default::default(),
+        scoped_models: Vec::new(),
+        auto_resize_images: true,
+    }
+}
+
+#[test]
+fn long_session_memory_structures_stay_bounded() {
+    use std::num::NonZeroUsize;
+    use vanora_core::runtime::{
+        AgentSession, COMPACTION_ENTRY_KIND, SessionMetadata, SessionStore,
+    };
+
+    init_test_theme();
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::from_data_dir(dir.path().join("data"));
+    let created = store
+        .create(SessionMetadata(json!({ "cwd": dir.path() })))
+        .unwrap();
+    let id = created.id;
+
+    let big_output = "output line for memory bound check\n".repeat(400);
+    let mut kept_anchor = None;
+    for turn in 0..80usize {
+        let u = store
+            .append(
+                id,
+                "message",
+                json!({ "type": "user", "payload": format!("turn {turn}") }),
+            )
+            .unwrap();
+        if turn == 70 {
+            kept_anchor = Some(u.id);
+        }
+        let call_id = format!("call-{turn}");
+        store
+            .append(
+                id,
+                "message",
+                json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": format!("Handling turn {turn}"),
+                        "tool_calls": [{
+                            "id": call_id,
+                            "name": "bash",
+                            "input": { "command": format!("echo {turn}") }
+                        }],
+                        "stop_reason": "toolUse"
+                    }
+                }),
+            )
+            .unwrap();
+        store
+            .append(
+                id,
+                "message",
+                json!({
+                    "type": "tool_result",
+                    "payload": {
+                        "id": call_id,
+                        "content": big_output,
+                        "is_error": false
+                    }
+                }),
+            )
+            .unwrap();
+        if turn == 79 {
+            let summary = "## Summary\nEarlier 70 turns compacted.";
+            store
+                .append(
+                    id,
+                    COMPACTION_ENTRY_KIND,
+                    json!({
+                        "summary": summary,
+                        "firstKeptEntryId": kept_anchor.unwrap().to_string(),
+                        "tokensBefore": 120_000,
+                        "fromHook": false,
+                        "details": {
+                            "kind": "vanora_compaction_checkpoint",
+                            "checkpoint": {
+                                "version": 1,
+                                "summary": summary,
+                                "tokensBefore": 120_000,
+                                "retainedMessages": 30,
+                                "retainedSourceStart": 210,
+                            }
+                        }
+                    }),
+                )
+                .unwrap();
+        }
+    }
+
+    let config = test_run_config(dir.path());
+    let resumed = AgentSession::resume(config, store.clone(), id).unwrap();
+
+    let reader = resumed.session_read_handle().unwrap();
+    let (recent, older_before) = reader
+        .load_recent_active(
+            NonZeroUsize::new(INITIAL_TUI_HISTORY_PAGE_ENTRIES).unwrap(),
+            512 * 1024,
+        )
+        .unwrap();
+    assert!(older_before.is_some());
+    assert!(recent.messages.len() <= INITIAL_TUI_HISTORY_PAGE_ENTRIES);
+
+    let transcript =
+        remote_transcript_from_messages_with_older(&recent.messages, older_before.is_some());
+    assert!(transcript.tool_details.len() <= INITIAL_TUI_HISTORY_PAGE_ENTRIES);
 }

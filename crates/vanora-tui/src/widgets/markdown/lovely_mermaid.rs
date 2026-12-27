@@ -10,9 +10,9 @@
 //!
 //! Evaluating the bundle takes a noticeable moment, and the transcript lays a diagram out again on
 //! every full layout and on every frame its block is still streaming. The engine thread starts, and
-//! evaluates the bundle, as soon as [`warm`] or the first fence asks for it, so the UI thread does
-//! not pay for it; and every art is kept by its source, which is all it depends on, so a diagram
-//! runs through QuickJS once. Only the check that the art fits is made per width.
+//! evaluates the bundle, when the first mermaid fence asks for it, so conversations without
+//! diagrams pay nothing; and every art is kept by its source, which is all it depends on, so a
+//! diagram runs through QuickJS once. Only the check that the art fits is made per width.
 
 use std::{
     collections::HashMap,
@@ -139,12 +139,6 @@ impl RenderClock {
         let deadline = self.deadline_ms.load(Ordering::Acquire);
         deadline != NO_DEADLINE && self.origin.elapsed().as_millis() >= u128::from(deadline)
     }
-}
-
-/// Starts the engine thread, which evaluates the bundle right away, so the first diagram does
-/// not wait for it on the UI thread.
-pub(super) fn warm() {
-    let _ = engine();
 }
 
 /// The engine thread's request channel, starting the thread on first use.

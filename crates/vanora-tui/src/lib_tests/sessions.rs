@@ -3389,7 +3389,7 @@ async fn abort_history_reload_completes_before_dispatching_next_prompt() {
 
     loop {
         let (_, event) = event_rx.recv().await.expect("reloaded history event");
-        let is_reload = matches!(event, UiEvent::RemoteHistoryReloaded(_));
+        let is_reload = matches!(event, UiEvent::RemoteHistoryReloaded { .. });
         app.handle_worker_event(event);
         if is_reload {
             break;

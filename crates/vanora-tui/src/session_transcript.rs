@@ -53,9 +53,21 @@ pub(crate) fn user_prompts_from_messages<'a>(
 
 /// The transcript of `entries`, a branch in order, laid out the way a resumed session shows it,
 /// and where `anchor` starts in its text when it is one of them.
+#[cfg(test)]
 pub(crate) fn transcript_from_entries<'a>(
     entries: impl IntoIterator<Item = &'a vanora_core::runtime::SessionEntry>,
     anchor: Option<EntryId>,
+) -> (Transcript, Option<usize>) {
+    transcript_from_entries_with_older(entries, anchor, false)
+}
+
+/// Like [`transcript_from_entries`], preserving orphan `tool_result` entries at the start of a
+/// paginated slice as placeholder cards when `has_older_before` indicates their `assistant` call
+/// lies in an older page that may be prepended later.
+pub(crate) fn transcript_from_entries_with_older<'a>(
+    entries: impl IntoIterator<Item = &'a vanora_core::runtime::SessionEntry>,
+    anchor: Option<EntryId>,
+    has_older_before: bool,
 ) -> (Transcript, Option<usize>) {
     let mut transcript = Transcript::default();
     let mut anchor_at = None;
@@ -202,6 +214,22 @@ pub(crate) fn transcript_from_entries<'a>(
                     .and_then(|replay| replay.get("details"))
                     .or_else(|| payload.get("details"))
                     .cloned();
+                if has_older_before
+                    && !id.is_empty()
+                    && !transcript.call_detail_ids.contains_key(id)
+                {
+                    let placeholder_name = payload
+                        .get("replay")
+                        .and_then(|replay| {
+                            replay.get("toolName").or_else(|| replay.get("tool_name"))
+                        })
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(name);
+                    transcript.record_orphan_tool_result_placeholder(
+                        id.to_owned(),
+                        placeholder_name.to_owned(),
+                    );
+                }
                 if !transcript.record_tool_end(
                     id,
                     content.to_owned(),

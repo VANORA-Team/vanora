@@ -942,6 +942,7 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                 image_previews: Vec::new(),
                 is_error: false,
                 duration_ms: None,
+                awaiting_call_header: false,
             };
             let command = (tool_name == "bash")
                 .then(|| input.get("command").and_then(serde_json::Value::as_str))

@@ -344,6 +344,14 @@ pub(crate) fn sync_agent_requests(tab: &mut Tab) {
     if tab.app.team_due(now) {
         send_subagent_request(tab, SessionSettingRequest::Team);
     }
+    if let Some(request) = tab.app.older_history_prefetch_request() {
+        send_subagent_request(tab, request);
+    }
+    if (tab.session_id.is_some() || tab.remote_session_id.is_some())
+        && let Some(request) = tab.app.live_history_trim_request()
+    {
+        send_subagent_request(tab, request);
+    }
 }
 
 /// Regular mode uses the offscreen frame cursor to position the input method. Setting
@@ -763,9 +771,9 @@ async fn run_with_args(
             }
             .session_store()
             .context("locate the session store")?;
-            let mut snapshot = store.load(id);
+            let mut header = store.read_session_header(id);
             if matches!(
-                snapshot,
+                header,
                 Err(vanora_core::runtime::SessionError::SessionNotFound(_))
             ) && interactive
                 && trust.trusted.is_none()
@@ -780,17 +788,14 @@ async fn run_with_args(
                 };
                 trust = workspace_trust.set_reviewed(&trust.workspace, trusted)?;
                 if trust.allows_project_resources() {
-                    snapshot =
-                        VanoraSettings::read_for_workspace(&trust.workspace, &user_config_dir)
-                            .session_store()
-                            .context("locate the project session store")?
-                            .load(id);
+                    header = VanoraSettings::read_for_workspace(&trust.workspace, &user_config_dir)
+                        .session_store()
+                        .context("locate the project session store")?
+                        .read_session_header(id);
                 }
             }
-            let snapshot = snapshot.with_context(|| format!("load session {id}"))?;
-            if !explicit_tool_dir
-                && let Some(cwd) = vanora_core::runtime::session_working_directory(&snapshot)
-            {
+            let (_, _, metadata) = header.with_context(|| format!("load session {id}"))?;
+            if !explicit_tool_dir && let Some(cwd) = metadata.cwd().map(Path::to_path_buf) {
                 tool_dir = cwd;
                 trust = workspace_trust.status(&tool_dir)?;
             }

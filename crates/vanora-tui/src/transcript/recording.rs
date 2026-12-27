@@ -418,6 +418,7 @@ impl Transcript {
                 image_previews: Vec::new(),
                 is_error: false,
                 duration_ms: None,
+                awaiting_call_header: false,
             },
         );
         detail_id
@@ -628,6 +629,7 @@ impl Transcript {
                         image_previews: Vec::new(),
                         is_error: false,
                         duration_ms: None,
+                        awaiting_call_header: false,
                     },
                 );
                 if !call_id.is_empty() {
@@ -652,6 +654,40 @@ impl Transcript {
                 detail.session_command = session_command;
             }
         }
+        self.note_detail_change(detail_id);
+    }
+
+    /// Creates a placeholder tool card for a `tool_result` whose matching `assistant` call sits in
+    /// an unloaded older history page, so prepending that page merges the call header into place.
+    pub(crate) fn record_orphan_tool_result_placeholder(&mut self, call_id: String, name: String) {
+        if call_id.is_empty() || self.call_detail_ids.contains_key(&call_id) {
+            return;
+        }
+        self.next_detail_id = self.next_detail_id.saturating_add(1).max(1);
+        let detail_id = self.next_detail_id;
+        self.tool_details.insert(
+            detail_id,
+            ToolCallDetails {
+                name,
+                input: json!({}),
+                session_command: None,
+                output: None,
+                output_newlines: 0,
+                preview_details: None,
+                result_details: None,
+                finished: false,
+                streaming: false,
+                arguments_pending: false,
+                output_truncated: false,
+                image_previews: Vec::new(),
+                is_error: false,
+                duration_ms: None,
+                awaiting_call_header: true,
+            },
+        );
+        self.call_detail_ids.insert(call_id, detail_id);
+        self.tool_order.push(detail_id);
+        self.append_tool_marker_at_end(detail_id);
         self.note_detail_change(detail_id);
     }
 
@@ -1255,8 +1291,46 @@ impl Transcript {
             preview.remap_raster(raster_offset, kept_rasters);
         }
         let mut detail_ids = HashMap::new();
+        let mut merged_live_ids = Vec::new();
         for (old_id, detail) in history.tool_details {
             if let Some(&live_id) = replayed.get(&old_id) {
+                if let Some(live_detail) = self.tool_details.get_mut(&live_id)
+                    && live_detail.awaiting_call_header
+                {
+                    live_detail.name = detail.name;
+                    live_detail.input = detail.input;
+                    if live_detail.session_command.is_none() {
+                        live_detail.session_command = detail.session_command;
+                    }
+                    if live_detail.preview_details.is_none() {
+                        live_detail.preview_details = detail.preview_details;
+                    }
+                    if live_detail.name == "edit"
+                        && !live_detail.is_error
+                        && live_detail.preview_details.is_none()
+                        && live_detail
+                            .result_details
+                            .as_ref()
+                            .is_some_and(|d| d.get("diff").and_then(Value::as_str).is_some())
+                    {
+                        live_detail.preview_details = live_detail.result_details.take();
+                    }
+                    if live_detail.name == "write_stdin" && live_detail.session_command.is_none() {
+                        live_detail.session_command = live_detail
+                            .input
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .and_then(|sid| {
+                                history
+                                    .process_commands
+                                    .get(sid)
+                                    .or_else(|| self.process_commands.get(sid))
+                                    .cloned()
+                            });
+                    }
+                    live_detail.awaiting_call_header = false;
+                    merged_live_ids.push(live_id);
+                }
                 detail_ids.insert(old_id, live_id);
                 continue;
             }
@@ -1264,6 +1338,9 @@ impl Transcript {
             let new_id = self.next_detail_id;
             detail_ids.insert(old_id, new_id);
             self.tool_details.insert(new_id, detail);
+        }
+        for live_id in merged_live_ids {
+            self.note_detail_change(live_id);
         }
         for (call_id, old_id) in history.call_detail_ids {
             if let Some(new_id) = detail_ids.get(&old_id) {

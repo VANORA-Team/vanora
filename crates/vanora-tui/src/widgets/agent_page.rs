@@ -611,6 +611,7 @@ fn tool_rows(
         image_previews: Vec::new(),
         is_error: call.status == SubagentToolStatus::Failed,
         duration_ms: call.duration_ms,
+        awaiting_call_header: false,
     };
     let card = tool_card::render_card(
         &detail,

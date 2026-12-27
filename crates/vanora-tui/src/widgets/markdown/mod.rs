@@ -10,9 +10,10 @@ pub(crate) mod sdk;
 pub(crate) use code::highlight_tool_line;
 pub(crate) use sdk::{MarkdownLayout, close_layout};
 
-pub(crate) fn warm_mermaid_renderer() {
-    lovely_mermaid::warm();
-}
+/// Mermaid diagrams initialize the QuickJS renderer lazily on the first
+/// ```` ```mermaid ```` fence, avoiding a 4 MiB thread stack and JS runtime
+/// allocation when opening conversations without diagrams.
+pub(crate) fn warm_mermaid_renderer() {}
 
 /// The rail every code row of a fenced block starts with.
 pub(crate) const CODE_BLOCK_RAIL: &str = "│";

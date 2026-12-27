@@ -2,6 +2,9 @@
 
 use super::*;
 
+pub(crate) const LIVE_TRIM_TEXT_BYTES: usize = 512 * 1024;
+pub(crate) const LIVE_TRIM_TOOL_DETAILS: usize = 256;
+
 impl App {
     pub(crate) fn reset_interaction_input(&mut self) {
         self.interaction_input.clear();
@@ -312,6 +315,7 @@ impl App {
         // An expanded card shows everything, so it needs no viewport of its own; collapsing it
         // again returns the plain collapsed card.
         if self.transcript.card_viewports.remove(&id).is_some() {
+            self.transcript.card_viewport_rows.borrow_mut().remove(&id);
             if self.transcript.focused_card == Some(id) {
                 self.transcript.focused_card = None;
             }
@@ -550,10 +554,78 @@ impl App {
     }
 
     /// The document row the transcript window starts on, from the top of the document.
-    fn transcript_top_row(&self) -> usize {
+    pub(crate) fn transcript_top_row(&self) -> usize {
         self.document_rows
             .saturating_sub(self.scroll_from_bottom)
             .saturating_sub(self.transcript_rows.max(1))
+    }
+
+    /// Returns a lazy older-page fetch request when the reader scrolled near the top of the
+    /// loaded history window (or the initial page is shorter than the viewport).
+    pub(crate) fn older_history_prefetch_request(&mut self) -> Option<SessionSettingRequest> {
+        if self.older_history_loading
+            || self.older_history_failed
+            || self.transcript_selection.is_some()
+            || self.document_rows == 0
+        {
+            return None;
+        }
+        let before = self.older_history_before.as_ref()?;
+        let scrolled_up = self.scroll_from_bottom > 0;
+        let underfilled = self.document_rows < self.transcript_rows;
+        let prefetch_margin = self.transcript_rows.max(24).saturating_mul(3);
+        if (!scrolled_up && !underfilled) || self.transcript_top_row() > prefetch_margin {
+            return None;
+        }
+        self.older_history_loading = true;
+        Some(SessionSettingRequest::LoadOlderHistory {
+            before: before.clone(),
+        })
+    }
+
+    /// Returns a live sliding-window head trim request when the tab is idle at the bottom and its
+    /// accumulated transcript has grown past the live memory ceiling.
+    pub(crate) fn live_history_trim_request(&mut self) -> Option<SessionSettingRequest> {
+        if !self.can_trim_live_history() {
+            return None;
+        }
+        if self.transcript.text.len() <= self.live_trim_text_threshold
+            && self.transcript.tool_details.len() <= self.live_trim_tools_threshold
+        {
+            return None;
+        }
+        self.live_trim_in_flight = true;
+        Some(SessionSettingRequest::TrimLiveHistory)
+    }
+
+    pub(crate) fn can_trim_live_history(&self) -> bool {
+        !self.live_trim_in_flight
+            && !self.older_history_loading
+            && self.state == RunState::Editing
+            && self.pending_remote_prompt.is_none()
+            && self.transcript.live_bash.is_none()
+            && self.scroll_from_bottom == 0
+            && self.transcript_selection.is_none()
+            && self.search.is_none()
+            && self.transcript.card_viewports.is_empty()
+            && self.expanded_tool_details.is_empty()
+    }
+
+    /// Recomputes the adaptive live-trim threshold from the current transcript footprint so a
+    /// recent page that already exceeds the base ceiling does not re-trigger trimming in a loop.
+    pub(crate) fn refresh_live_trim_thresholds(&mut self) {
+        self.live_trim_text_threshold = LIVE_TRIM_TEXT_BYTES.max(
+            self.transcript
+                .text
+                .len()
+                .saturating_add(LIVE_TRIM_TEXT_BYTES / 2),
+        );
+        self.live_trim_tools_threshold = LIVE_TRIM_TOOL_DETAILS.max(
+            self.transcript
+                .tool_details
+                .len()
+                .saturating_add(LIVE_TRIM_TOOL_DETAILS / 2),
+        );
     }
 
     fn frozen_transcript_top(&self) -> Option<usize> {

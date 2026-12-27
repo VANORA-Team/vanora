@@ -355,6 +355,23 @@ pub(crate) enum UiEvent {
         anchor_at: Option<usize>,
         /// The conversation's user prompts, oldest first, which Up walks in the editor.
         prompts: Vec<String>,
+        /// Cursor for the next older persisted history page above `history`, when one exists.
+        older_before: Option<String>,
+    },
+    RemoteOlderHistoryLoaded {
+        before: String,
+        history: Transcript,
+        /// User prompts from this older page, oldest first.
+        prompts: Vec<String>,
+        older_before: Option<String>,
+    },
+    RemoteOlderHistoryFailed {
+        before: String,
+        error: String,
+    },
+    RemoteLiveHistoryTrimmed {
+        history: Option<Transcript>,
+        older_before: Option<String>,
     },
     ClipboardPasteFinished {
         target: ClipboardPasteTarget,
@@ -406,7 +423,10 @@ pub(crate) enum UiEvent {
         active_prompt: bool,
         history_changed: bool,
     },
-    RemoteHistoryReloaded(Transcript),
+    RemoteHistoryReloaded {
+        history: Transcript,
+        older_before: Option<String>,
+    },
     RemoteAuthorizationFailed(String),
     DurableTasksLoaded {
         result: std::result::Result<Vec<RemoteDurableTask>, String>,
@@ -808,6 +828,12 @@ pub(crate) enum SessionSettingRequest {
         message: String,
         mode: String,
     },
+    /// Fetch one older persisted history page before entry `before`.
+    LoadOlderHistory {
+        before: String,
+    },
+    /// Trim an overgrown live transcript back to the most recent persisted page.
+    TrimLiveHistory,
 }
 
 pub(crate) struct PendingRemotePrompt {

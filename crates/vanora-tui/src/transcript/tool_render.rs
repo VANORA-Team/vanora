@@ -21,6 +21,9 @@ pub(crate) struct ToolCallDetails {
     pub(crate) image_previews: Vec<ImagePreview>,
     pub(crate) is_error: bool,
     pub(crate) duration_ms: Option<u64>,
+    /// True when a `tool_result` arrived in a recent history page before its matching `assistant`
+    /// tool call header was loaded from an older page.
+    pub(crate) awaiting_call_header: bool,
 }
 
 /// A tool call the model is streaming, before the runtime takes it over.
@@ -136,6 +139,7 @@ impl ToolCallDetails {
             image_previews: Vec::new(),
             is_error: self.is_error,
             duration_ms: self.duration_ms,
+            awaiting_call_header: self.awaiting_call_header,
         }
     }
 }

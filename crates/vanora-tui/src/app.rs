@@ -453,6 +453,18 @@ pub(crate) struct App {
     /// The history reload in flight follows a change Core announced in order,
     /// not an event gap, so a run in progress lost no output.
     pub(crate) history_changed_refresh: bool,
+    /// Cursor for the next older persisted history page above the currently loaded transcript.
+    pub(crate) older_history_before: Option<String>,
+    /// Whether an older persisted history page fetch is currently in flight.
+    pub(crate) older_history_loading: bool,
+    /// Whether the last older history fetch failed; cleared when history reloads or reconnects.
+    pub(crate) older_history_failed: bool,
+    /// Whether a live sliding-window head trim request is currently in flight.
+    pub(crate) live_trim_in_flight: bool,
+    /// Adaptive byte threshold before triggering the next idle live-transcript head trim.
+    pub(crate) live_trim_text_threshold: usize,
+    /// Adaptive tool-card count threshold before triggering the next idle live-transcript trim.
+    pub(crate) live_trim_tools_threshold: usize,
     pub(crate) interaction_input: String,
     pub(crate) interaction_cursor: usize,
     pub(crate) interaction_vertical_column: Option<usize>,
@@ -838,6 +850,12 @@ impl App {
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
             history_changed_refresh: false,
+            older_history_before: None,
+            older_history_loading: false,
+            older_history_failed: false,
+            live_trim_in_flight: false,
+            live_trim_text_threshold: view_state::LIVE_TRIM_TEXT_BYTES,
+            live_trim_tools_threshold: view_state::LIVE_TRIM_TOOL_DETAILS,
             interaction_input: String::new(),
             interaction_cursor: 0,
             interaction_vertical_column: None,

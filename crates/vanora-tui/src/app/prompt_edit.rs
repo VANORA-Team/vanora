@@ -237,6 +237,21 @@ impl App {
         self.prompt_history.truncate(100);
     }
 
+    /// Appends user prompts from an older persisted history page to the older end of the editor
+    /// history ring without duplicating prompts already present.
+    pub(crate) fn add_older_prompt_history(&mut self, prompts: &[String]) {
+        for prompt in prompts.iter().rev() {
+            if self.prompt_history.len() >= 100 {
+                break;
+            }
+            let prompt = prompt.trim();
+            if prompt.is_empty() || self.prompt_history.iter().any(|entry| entry == prompt) {
+                continue;
+            }
+            self.prompt_history.push_back(prompt.to_owned());
+        }
+    }
+
     pub(crate) fn navigate_prompt_history(&mut self, direction: i8) {
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
