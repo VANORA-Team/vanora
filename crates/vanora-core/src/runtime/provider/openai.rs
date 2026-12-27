@@ -85,20 +85,11 @@ impl OpenAiProvider {
     }
 
     pub(super) fn supports_server_compaction(&self) -> bool {
-        // Vanora advertises compaction per model in /v1/config.
-        if self.provider != super::VANORA_PROVIDER_ID {
-            return false;
-        }
-        self.model_record
+        self.compat
             .as_ref()
-            .filter(|model| model.api == "openai-responses")
-            .and_then(|model| model.extra.get("supported_endpoint_types"))
-            .and_then(Value::as_array)
-            .is_some_and(|endpoints| {
-                endpoints
-                    .iter()
-                    .any(|kind| kind == "openai-response-compact")
-            })
+            .and_then(|compat| compat.get("supportsServerCompaction"))
+            .and_then(Value::as_bool)
+            == Some(true)
     }
 
     pub(super) fn supports_inline_compaction(&self) -> bool {
@@ -444,10 +435,7 @@ impl OpenAiProvider {
             .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode"))
             .and_then(Value::as_bool);
-        // Vanora Responses can normalize omitted strictness into required parameters.
-        // Opt out without assuming support for tools that request strict sampling.
-        let send_strict_marker =
-            supports_strict_mode.unwrap_or(self.provider == super::VANORA_PROVIDER_ID);
+        let send_strict_marker = supports_strict_mode.unwrap_or(false);
         let mut tool_definitions = super::responses_tools::ToolReplay {
             provider: &self.provider,
             model: &self.model,
@@ -1954,7 +1942,7 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
         let supports_long_retention = compat
             .and_then(|compat| compat.get("supportsLongCacheRetention"))
             .and_then(Value::as_bool)
-            .unwrap_or(provider != super::VANORA_PROVIDER_ID);
+            .unwrap_or(true);
         let supports_explicit_cache_mode = compat
             .and_then(|compat| compat.get("supportsExplicitPromptCacheMode"))
             .and_then(Value::as_bool)
@@ -2538,10 +2526,7 @@ fn add_chatgpt_usage_hint(provider: &str, error: anyhow::Error) -> anyhow::Error
 fn split_responses_tool_call_id<'a>(provider: &str, id: &'a str) -> (&'a str, Option<&'a str>) {
     // Responses stores the call and item IDs together in the transcript. A
     // gateway must receive the original call ID on both sides of the exchange.
-    if matches!(
-        provider,
-        "openai" | "openai-codex" | "opencode" | "azure" | super::VANORA_PROVIDER_ID
-    ) {
+    if matches!(provider, "openai" | "openai-codex" | "opencode" | "azure") {
         let mut parts = id.split('|');
         let call_id = parts.next().unwrap_or(id);
         (call_id, parts.next())

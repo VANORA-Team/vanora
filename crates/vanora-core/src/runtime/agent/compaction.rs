@@ -2300,8 +2300,7 @@ impl LocalSummarizer<'_> {
         anyhow::ensure!(
             matches!(
                 (id, api),
-                (provider::VANORA_PROVIDER_ID | "openai", "openai-responses")
-                    | ("openai-codex", "openai-codex-responses")
+                ("openai", "openai-responses") | ("openai-codex", "openai-codex-responses")
             ),
             "unknown checkpoint producer"
         );

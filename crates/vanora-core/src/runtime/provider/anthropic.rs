@@ -886,7 +886,7 @@ impl AnthropicProvider {
         // Pi handles Copilot before the regular Anthropic OAuth path: its token
         // is an authToken (Bearer), even if its contents resemble an Anthropic
         // OAuth token.
-        let uses_gateway_bearer = is_copilot || self.provider == super::vanora_api::ID;
+        let uses_gateway_bearer = is_copilot;
         let is_oauth_token = !uses_gateway_bearer && api_key.contains("sk-ant-oat");
         let anthropic_auth_token = if self.provider == "anthropic" && api_key.is_empty() {
             provider_env_value(options, "ANTHROPIC_AUTH_TOKEN")
