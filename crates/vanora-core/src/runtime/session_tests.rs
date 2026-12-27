@@ -2040,11 +2040,11 @@ mod session_initialization_tests {
         MockResponse::new(200, wire)
     }
 
-    fn vanora_responses_provider(
+    fn openai_compaction_provider(
         config: &RunConfig,
         model: Value,
     ) -> Result<provider::ProviderClient> {
-        let model = model_catalog::parse_provider_catalog("vanora", json!([model]))?
+        let model = model_catalog::parse_provider_catalog("openai", json!([model]))?
             .pop()
             .context("missing gateway model")?;
         provider::ProviderClient::new_with_model_record(
@@ -2058,12 +2058,31 @@ mod session_initialization_tests {
         )
     }
 
+    fn vanora_message_reply(id: &str, text: &str) -> MockResponse {
+        let mut wire = String::new();
+        wire.push_str("event: text_start\ndata: {\"index\":0}\n\n");
+        wire.push_str(&format!(
+            "event: text_delta\ndata: {}\n\n",
+            json!({ "delta": text })
+        ));
+        wire.push_str("event: text_end\ndata: {\"index\":0}\n\n");
+        wire.push_str(&format!(
+            "event: done\ndata: {}\n\n",
+            json!({
+                "stopReason": "stop",
+                "responseId": id,
+                "usage": { "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 }
+            })
+        ));
+        MockResponse::new(200, wire)
+    }
+
     #[tokio::test]
-    async fn vanora_compaction_follows_the_catalog_and_replays_checkpoints() -> Result<()> {
+    async fn openai_compaction_follows_the_catalog_and_replays_checkpoints() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
-        config.provider = "vanora".parse()?;
+        config.provider = "openai".parse()?;
         config.model = "gateway-alias".to_owned();
         config.base_url = Some("http://127.0.0.1:9/v1".to_owned());
         let deadline = json!({"type":"reasoning_deadline","reason":"activated","deadline":"2030-01-02T10:00:00Z"});
@@ -2109,11 +2128,11 @@ mod session_initialization_tests {
         ]);
         config.request_options.http_transport = Some(transport.clone());
         let provider = || {
-            vanora_responses_provider(
+            openai_compaction_provider(
                 &config,
                 json!({
                     "id": config.model, "api": "openai-responses", "contextWindow": 4000, "maxTokens": 64,
-                    "supported_endpoint_types": ["openai-response", "openai-response-compact"],
+                    "compat": { "supportsServerCompaction": true },
                     "reasoning": true, "thinkingLevelMap": {"persistent":"persistent"},
                 }),
             )
@@ -2401,26 +2420,44 @@ mod session_initialization_tests {
         let directory = tempfile::tempdir()?;
         let mut config = run_config(directory.path());
         config.provider = provider.parse()?;
+        if provider == "vanora" {
+            config.api = None;
+        }
         config.model = "gpt-5.2".into();
         config.base_url = Some(url.into());
         config.request_options.api_key = Some("sk-fixture".to_owned().into());
-        let transport = MockTransport::with_responses(vec![
-            responses_reply(
-                "resp_summary",
-                vec![responses_text("The archive is signed.")],
-                None,
-            ),
-            responses_reply("resp_next", vec![responses_text("Done")], None),
-        ]);
+        let transport = if provider == "vanora" {
+            MockTransport::with_responses(vec![
+                vanora_message_reply("resp_summary", "The archive is signed."),
+                vanora_message_reply("resp_next", "Done"),
+            ])
+        } else {
+            MockTransport::with_responses(vec![
+                responses_reply(
+                    "resp_summary",
+                    vec![responses_text("The archive is signed.")],
+                    None,
+                ),
+                responses_reply("resp_next", vec![responses_text("Done")], None),
+            ])
+        };
         config.request_options.http_transport = Some(transport.clone());
         let mut session = AgentSession::new(config.clone())?;
         if provider == "vanora" {
-            session.provider = vanora_responses_provider(
-                &config,
-                json!({
-                    "id": config.model, "api": "openai-responses", "contextWindow": 128000,
-                    "supported_endpoint_types": ["openai-response"]
-                }),
+            let model = model_catalog::parse_provider_catalog(
+                "vanora",
+                json!([{ "id": config.model, "api": "vanora-message", "contextWindow": 128000 }]),
+            )?
+            .pop()
+            .context("missing vanora model")?;
+            session.provider = provider::ProviderClient::new_with_model_record(
+                config.provider.clone(),
+                config.api,
+                (&config.model, Some(model)),
+                config.api_key.clone(),
+                config.base_url.clone(),
+                None,
+                None,
             )?;
         }
         session.set_auto_compaction_enabled(true)?;
@@ -2430,10 +2467,20 @@ mod session_initialization_tests {
         session.prompt("Continue".into(), &mut |_| Ok(())).await?;
         let summary = transport.request_body(0);
         assert!(summary.get("context_management").is_none());
-        assert!(summary["input"].to_string().contains("<conversation>"));
+        let summary_text = if provider == "vanora" {
+            summary["context"]["messages"].to_string()
+        } else {
+            summary["input"].to_string()
+        };
+        assert!(summary_text.contains("<conversation>"));
         let next = transport.request_body(1);
         assert!(next.get("context_management").is_none());
-        assert!(next["input"].to_string().contains("The archive is signed."));
+        let next_text = if provider == "vanora" {
+            next["context"]["messages"].to_string()
+        } else {
+            next["input"].to_string()
+        };
+        assert!(next_text.contains("The archive is signed."));
         Ok(())
     }
 
@@ -2515,7 +2562,7 @@ mod session_initialization_tests {
         let directory = tempfile::tempdir()?;
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
-        config.provider = "vanora".parse()?;
+        config.provider = "openai".parse()?;
         config.model = "gpt-5.4".into();
         config.api_key = "sk-compaction-fixture".into();
         config.api_key_override = Some(config.api_key.clone());
@@ -2587,11 +2634,11 @@ mod session_initialization_tests {
         });
         config.request_options.http_transport = Some(transport.clone());
         let mut session = AgentSession::create(config.clone(), store.clone())?;
-        session.provider = vanora_responses_provider(
+        session.provider = openai_compaction_provider(
             &config,
             json!({
                 "id": config.model, "api": "openai-responses", "contextWindow": 272000,
-                "supported_endpoint_types": ["openai-response-compact"]
+                "compat": { "supportsServerCompaction": true }
             }),
         )?;
         session
