@@ -3907,6 +3907,7 @@ pub(crate) fn remote_transcript_from_messages_with_older(
             _ => {}
         }
     }
+    transcript.compact_aged_tool_details();
     transcript
 }
 

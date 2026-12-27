@@ -36,7 +36,7 @@ impl Transcript {
         key: &RenderKey,
         split_blank_lines: bool,
         is_last: bool,
-    ) -> Vec<CachedBlock> {
+    ) -> Vec<(CachedBlock, MaterializedBlock)> {
         let limit = limit.min(text.len());
         if from > limit {
             return Vec::new();
@@ -82,8 +82,9 @@ impl Transcript {
             is_last,
         );
         if tail.is_empty() {
-            if is_last && let Some(last) = blocks.last_mut() {
-                last.set_lines(key.width, true);
+            if is_last && let Some((last_block, last_mat)) = blocks.last_mut() {
+                let content = std::mem::take(&mut last_mat.content);
+                *last_mat = last_block.apply_wrapped(content, key.width, true);
             }
         } else {
             blocks.extend(tail);
@@ -101,7 +102,7 @@ impl Transcript {
         key: &RenderKey,
         split_blank_lines: bool,
         is_last: bool,
-    ) -> Vec<CachedBlock> {
+    ) -> Vec<(CachedBlock, MaterializedBlock)> {
         let limit = limit.min(text.len());
         if from > limit {
             return Vec::new();
@@ -632,8 +633,9 @@ impl Transcript {
         match open.take() {
             Some(block) => blocks.push(block.finish(key, is_last)),
             None => {
-                if let Some(last) = blocks.last_mut() {
-                    last.set_lines(key.width, is_last);
+                if is_last && let Some((last_block, last_mat)) = blocks.last_mut() {
+                    let content = std::mem::take(&mut last_mat.content);
+                    *last_mat = last_block.apply_wrapped(content, key.width, true);
                 }
             }
         }
@@ -668,7 +670,7 @@ fn transcript_block_start(
     state: &TranscriptParseState,
 ) -> Option<TranscriptBlockStart> {
     open.is_none().then(|| TranscriptBlockStart {
-        markdown: state.markdown.clone(),
+        markdown: Arc::new(state.markdown.clone()),
         in_markdown: state.in_markdown,
         in_user_message_band: state.in_user_message_band,
         carried_style: state.carried_style,
@@ -678,7 +680,7 @@ fn transcript_block_start(
 }
 
 fn push_transcript_atom(
-    blocks: &mut Vec<CachedBlock>,
+    blocks: &mut Vec<(CachedBlock, MaterializedBlock)>,
     open: &mut Option<OpenBlock>,
     start: Option<TranscriptBlockStart>,
     mut atom: TranscriptAtom,

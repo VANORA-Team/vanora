@@ -38,7 +38,7 @@ fn ctrl_o_expands_all_tool_output_and_collapses_it_again() {
     };
     let expanded = app.transcript.with_rendered(&expanded_request, |rendered| {
         (0..rendered.line_count())
-            .map(|index| line_text(rendered.line(index)))
+            .map(|index| line_text(&rendered.line(index)))
             .collect::<Vec<_>>()
             .join("\n")
     });
@@ -62,7 +62,7 @@ fn ctrl_o_expands_all_tool_output_and_collapses_it_again() {
         .transcript
         .with_rendered(&collapsed_request, |rendered| {
             (0..rendered.line_count())
-                .map(|index| line_text(rendered.line(index)))
+                .map(|index| line_text(&rendered.line(index)))
                 .collect::<Vec<_>>()
                 .join("\n")
         });
@@ -2044,7 +2044,7 @@ fn tool_card_cache_reuses_the_cards_a_rebuild_does_not_change() {
                     .min()
                     .unwrap_or_else(|| rendered.line_count());
                 (line..end)
-                    .map(|row| line_text(rendered.line(row)))
+                    .map(|row| line_text(&rendered.line(row)))
                     .collect::<Vec<_>>()
             },
         )
@@ -2742,6 +2742,163 @@ fn live_sliding_window_trim_bounds_overgrown_transcript_and_guards_busy_or_scrol
     );
 }
 
+#[test]
+fn block_row_cache_evicts_past_budget_and_rematerializes_identically() {
+    init_test_theme();
+    let mut transcript = Transcript::default();
+    for i in 0..450 {
+        transcript.begin_markdown();
+        transcript.push_str(&format!(
+            "## Heading {i}\n\nParagraph {i} with **bold** and `code_{i}`.\n\n- bullet a {i}\n- bullet b {i}\n\n"
+        ));
+        transcript.end_markdown();
+    }
+
+    let expanded = HashSet::new();
+    let toggled_thinking = HashSet::new();
+    let toggled_cards = HashSet::new();
+    let request = TranscriptRenderRequest {
+        expanded: &expanded,
+        all_tool_details_expanded: false,
+        focused: None,
+        width: 80,
+        workspace_root: None,
+        hide_thinking: false,
+        toggled_thinking: &toggled_thinking,
+        summary_cards_expanded: false,
+        toggled_summary_cards: &toggled_cards,
+        tool_details_key: "Ctrl+O",
+    };
+
+    let (total_rows, head_line, mid_line, tail_line) =
+        transcript.with_rendered(&request, |rendered| {
+            let total = rendered.line_count();
+            assert!(
+                total > MAX_CACHED_VISUAL_ROWS * 2,
+                "expected > 2x cache budget rows, got {total}"
+            );
+            assert!(
+                rendered.cache.row_cache.borrow().cached_visual_rows() <= MAX_CACHED_VISUAL_ROWS,
+                "initial build must bound cached visual rows"
+            );
+            assert!(
+                rendered.cache.row_cache.borrow().cached_block_count() < rendered.blocks.len(),
+                "older blocks should be evicted from row_cache"
+            );
+            // Reading the evicted head, middle, and tail must rematerialize cleanly and keep the
+            // cache bounded.
+            let head = line_text(&rendered.line(0));
+            let mid = line_text(&rendered.line(total / 2));
+            let tail = line_text(&rendered.line(total - 1));
+            assert!(
+                rendered.cache.row_cache.borrow().cached_visual_rows() <= MAX_CACHED_VISUAL_ROWS
+            );
+            (total, head, mid, tail)
+        });
+
+    assert!(head_line.contains("Heading 0"), "{head_line:?}");
+    assert!(
+        mid_line.contains("Heading")
+            || mid_line.contains("Paragraph")
+            || mid_line.contains("bullet")
+            || mid_line.is_empty(),
+        "{mid_line:?}"
+    );
+    // Verify rematerialized lines match full sequential scan verbatim.
+    let all_rows = cached_rows(&transcript, 80);
+    assert_eq!(all_rows.len(), total_rows);
+    assert_eq!(line_text(&all_rows[0]), head_line);
+    assert_eq!(line_text(&all_rows[total_rows / 2]), mid_line);
+    assert_eq!(line_text(&all_rows[total_rows - 1]), tail_line);
+}
+
+#[test]
+fn cold_tool_details_compress_aged_cards_render_identically_and_unpack_on_mutation() {
+    init_test_theme();
+    let mut transcript = Transcript::default();
+    let big_output: String = (0..120)
+        .map(|line| format!("compiling crate-{line} v0.1.0 (/work/crates/crate-{line})\n"))
+        .collect();
+    assert!(big_output.len() > 4096);
+
+    for idx in 0..24usize {
+        let call_id = format!("call-{idx}");
+        transcript.record_tool_start(
+            call_id.clone(),
+            "bash".to_owned(),
+            json!({ "command": format!("cargo test -p pkg-{idx}") }),
+        );
+        assert!(transcript.record_tool_end(&call_id, big_output.clone(), false, Some(250), None,));
+    }
+
+    let cold_count = transcript
+        .tool_details
+        .values()
+        .filter(|detail| detail.is_cold())
+        .count();
+    let hot_count = transcript
+        .tool_details
+        .values()
+        .filter(|detail| !detail.is_cold())
+        .count();
+    assert_eq!(hot_count, HOT_RECENT_TOOL_DETAILS);
+    assert_eq!(cold_count, 24 - HOT_RECENT_TOOL_DETAILS);
+
+    let first_id = transcript.call_detail_ids["call-0"];
+    let first = &transcript.tool_details[&first_id];
+    assert!(first.is_cold());
+    assert!(first.output.is_none());
+    let compressed_len = first.cold_payload.as_ref().unwrap().len();
+    assert!(
+        compressed_len * 4 < big_output.len(),
+        "expected strong zstd compression on repetitive tool output, got {compressed_len} vs {}",
+        big_output.len()
+    );
+
+    // Build an uncompressed reference card and verify `tool_card` renders identically.
+    let mut reference = Transcript::default();
+    reference.record_tool_start(
+        "call-0".to_owned(),
+        "bash".to_owned(),
+        json!({ "command": "cargo test -p pkg-0" }),
+    );
+    reference.record_tool_end("call-0", big_output.clone(), false, Some(250), None);
+    let ref_id = reference.call_detail_ids["call-0"];
+
+    let expanded = HashSet::from([first_id, ref_id]);
+    let toggled_thinking = HashSet::new();
+    let toggled_cards = HashSet::new();
+    let key = RenderKey::new(&TranscriptRenderRequest {
+        expanded: &expanded,
+        all_tool_details_expanded: false,
+        focused: None,
+        width: 100,
+        workspace_root: None,
+        hide_thinking: false,
+        toggled_thinking: &toggled_thinking,
+        summary_cards_expanded: false,
+        toggled_summary_cards: &toggled_cards,
+        tool_details_key: "Ctrl+O",
+    });
+    let cold_rendered = transcript.tool_card(first_id, &transcript.tool_details[&first_id], &key);
+    let hot_rendered = reference.tool_card(ref_id, &reference.tool_details[&ref_id], &key);
+    assert_eq!(
+        cold_rendered
+            .lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>(),
+        hot_rendered.lines.iter().map(line_text).collect::<Vec<_>>(),
+    );
+
+    // Unpacking in place restores full original input and output verbatim.
+    let detail_mut = transcript.tool_details.get_mut(&first_id).unwrap();
+    detail_mut.unpack_in_place();
+    assert!(!detail_mut.is_cold());
+    assert_eq!(detail_mut.input["command"], json!("cargo test -p pkg-0"));
+    assert_eq!(detail_mut.output.as_deref(), Some(big_output.as_str()));
+}
+
 fn test_run_config(directory: &Path) -> vanora_core::runtime::RunConfig {
     vanora_core::runtime::RunConfig {
         provider: "openai".parse().unwrap(),
@@ -2878,4 +3035,385 @@ fn long_session_memory_structures_stay_bounded() {
     let transcript =
         remote_transcript_from_messages_with_older(&recent.messages, older_before.is_some());
     assert!(transcript.tool_details.len() <= INITIAL_TUI_HISTORY_PAGE_ENTRIES);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+#[ignore = "heap benchmark; run with --release --ignored --nocapture --test-threads=1"]
+fn heap_bench_long_session_100x_reduction() {
+    use std::num::NonZeroUsize;
+    use vanora_core::runtime::{
+        AgentSession, COMPACTION_ENTRY_KIND, SessionEntry, SessionMetadata, SessionStore,
+    };
+
+    #[repr(C)]
+    struct Mallinfo2 {
+        arena: usize,
+        ordblks: usize,
+        smblks: usize,
+        hblks: usize,
+        hblkhd: usize,
+        usmblks: usize,
+        fsmblks: usize,
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    }
+    unsafe extern "C" {
+        fn mallinfo2() -> Mallinfo2;
+    }
+    let live_heap = || -> usize {
+        let info = unsafe { mallinfo2() };
+        info.uordblks.saturating_add(info.hblkhd)
+    };
+
+    init_test_theme();
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::from_data_dir(dir.path().join("data"));
+    let created = store
+        .create(SessionMetadata(json!({ "cwd": dir.path() })))
+        .unwrap();
+    let id = created.id;
+
+    // Build a realistic 1,000-turn (~42 MiB JSONL) session with multi-compaction checkpoints,
+    // markdown replies, and ~25 KiB tool outputs + Pi replay envelopes per turn.
+    const TURNS: usize = 1000;
+    const LAST_KEPT_TURN: usize = 994;
+    let mut kept_entry_for_compaction = None;
+    for turn in 0..TURNS {
+        let user_entry = store
+            .append(
+                id,
+                "message",
+                json!({
+                    "type": "user",
+                    "payload": format!("Turn {turn}: investigate module_{turn} and verify the test suite.")
+                }),
+            )
+            .unwrap();
+        if turn == LAST_KEPT_TURN {
+            kept_entry_for_compaction = Some(user_entry.id);
+        }
+        let call_id = format!("call-{turn}");
+        let reply_text = format!(
+            "## Step {turn}\n\nInvestigated `crates/mod_{turn}/src/lib.rs` and updated the handler.\n\n\
+             ```rust\nfn step_{turn}(n: usize) -> usize {{ n * 2 + {turn} }}\n```\n"
+        );
+        let cmd = format!("cargo test -p mod_{turn} --all-targets");
+        store
+            .append(
+                id,
+                "message",
+                json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": reply_text,
+                        "tool_calls": [{
+                            "id": call_id,
+                            "name": "bash",
+                            "input": { "command": cmd }
+                        }],
+                        "stop_reason": "toolUse",
+                        "replay": {
+                            "role": "assistant",
+                            "content": [
+                                { "type": "text", "text": reply_text },
+                                { "type": "toolCall", "id": call_id, "name": "bash", "arguments": { "command": cmd } }
+                            ],
+                            "api": "openai-responses",
+                            "provider": "openai",
+                            "model": "gpt-5.4",
+                            "usage": {
+                                "input": 1000,
+                                "output": 200,
+                                "cacheRead": 0,
+                                "cacheWrite": 0,
+                                "totalTokens": 1200,
+                                "cost": {
+                                    "input": 0.0,
+                                    "output": 0.0,
+                                    "cacheRead": 0.0,
+                                    "cacheWrite": 0.0,
+                                    "total": 0.0
+                                }
+                            },
+                            "stopReason": "toolUse",
+                            "timestamp": (turn as i64) * 1000,
+                            "responseId": format!("resp-{turn}")
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+
+        let tool_output: String = (0..220)
+            .map(|line| {
+                format!(
+                    "turn {turn} line {line}: compiling module_{turn}_{line} v0.1.{line} (/work/crates/module_{turn}/src/part_{line}.rs)\n"
+                )
+            })
+            .collect();
+        store
+            .append(
+                id,
+                "message",
+                json!({
+                    "type": "tool_result",
+                    "payload": {
+                        "id": call_id,
+                        "content": tool_output,
+                        "is_error": false,
+                        "replay": {
+                            "role": "toolResult",
+                            "toolCallId": call_id,
+                            "toolName": "bash",
+                            "content": [{ "type": "text", "text": tool_output }],
+                            "isError": false,
+                            "timestamp": (turn as i64) * 1000 + 500,
+                            "duration_ms": 420
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+
+        if turn > 0 && turn % 100 == 0 && turn < LAST_KEPT_TURN {
+            let summary = format!("## Summary up to turn {turn}\nCompacted earlier work.");
+            store
+                .append(
+                    id,
+                    COMPACTION_ENTRY_KIND,
+                    json!({
+                        "summary": summary,
+                        "firstKeptEntryId": user_entry.id.to_string(),
+                        "tokensBefore": 180_000,
+                        "fromHook": false,
+                        "details": {
+                            "kind": "vanora_compaction_checkpoint",
+                            "checkpoint": {
+                                "version": 1,
+                                "summary": summary,
+                                "tokensBefore": 180_000,
+                                "retainedMessages": 3,
+                                "retainedSourceStart": turn * 3,
+                            }
+                        }
+                    }),
+                )
+                .unwrap();
+        }
+    }
+    let final_summary = "## Summary up to turn 994\nCompacted earlier 994 turns.";
+    store
+        .append(
+            id,
+            COMPACTION_ENTRY_KIND,
+            json!({
+                "summary": final_summary,
+                "firstKeptEntryId": kept_entry_for_compaction.unwrap().to_string(),
+                "tokensBefore": 195_000,
+                "fromHook": false,
+                "details": {
+                    "kind": "vanora_compaction_checkpoint",
+                    "checkpoint": {
+                        "version": 1,
+                        "summary": final_summary,
+                        "tokensBefore": 195_000,
+                        "retainedMessages": (TURNS - LAST_KEPT_TURN) * 3,
+                        "retainedSourceStart": LAST_KEPT_TURN * 3,
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+    let jsonl_path = dir
+        .path()
+        .join("data")
+        .join("sessions")
+        .join(format!("{id}.jsonl"));
+    let jsonl_bytes = std::fs::metadata(&jsonl_path).unwrap().len();
+    let expanded = HashSet::new();
+    let toggled_thinking = HashSet::new();
+    let toggled_cards = HashSet::new();
+    let request = TranscriptRenderRequest {
+        expanded: &expanded,
+        all_tool_details_expanded: false,
+        focused: None,
+        width: 140,
+        workspace_root: None,
+        hide_thinking: false,
+        toggled_thinking: &toggled_thinking,
+        summary_cards_expanded: false,
+        toggled_summary_cards: &toggled_cards,
+        tool_details_key: "Ctrl+O",
+    };
+
+    // Warm up one-time process-wide lazy statics (syntect/markdown caches + AgentSession's
+    // model catalog and built-in tool schemas) on a throwaway 1-turn session before measuring.
+    {
+        let mut warm = Transcript::default();
+        warm.begin_markdown();
+        warm.push_str("## Warm\n\n```rust\nfn w() {}\n```\n");
+        warm.end_markdown();
+        let _ = cached_rows(&warm, 140);
+
+        let warm_dir = tempfile::tempdir().unwrap();
+        let warm_store = SessionStore::from_data_dir(warm_dir.path().join("data"));
+        let warm_id = warm_store
+            .create(SessionMetadata(json!({ "cwd": warm_dir.path() })))
+            .unwrap()
+            .id;
+        warm_store
+            .append(
+                warm_id,
+                "message",
+                json!({ "type": "user", "payload": "warmup" }),
+            )
+            .unwrap();
+        let warm_session =
+            AgentSession::resume(test_run_config(warm_dir.path()), warm_store, warm_id).unwrap();
+        drop(warm_session);
+    }
+
+    // --- Scenario 1: Open / Resume ---
+    // Legacy baseline models the pre-optimization retained copies we removed:
+    //   1) SessionStore ParsedSessionCache `SessionSnapshot` DOM (`store.load`),
+    //   2) AgentSession `read_snapshot` retained `SessionSnapshot` DOM clone,
+    //   3) unarchived active-branch entry copies,
+    //   4) unpaginated full TUI `Transcript` with uncompressed `ToolCallDetails`
+    //      and all blocks materialized (`cached_rows`).
+    let legacy_before = live_heap();
+    let legacy_open_bytes = {
+        let snapshot = store.load(id).unwrap();
+        let read_snapshot_dom = snapshot.clone();
+        let branch = snapshot.active_branch().unwrap();
+        let unarchived_entries: Vec<SessionEntry> = branch.iter().copied().cloned().collect();
+        let (mut full_tui, _) = transcript_from_entries(branch.iter().copied(), None);
+        for detail in full_tui.tool_details.values_mut() {
+            detail.unpack_in_place();
+        }
+        let all_materialized: Vec<Line<'static>> = cached_rows(&full_tui, 140);
+        let delta = live_heap().saturating_sub(legacy_before);
+        std::hint::black_box((
+            &snapshot,
+            &read_snapshot_dom,
+            &unarchived_entries,
+            &full_tui,
+            &all_materialized,
+        ));
+        delta
+    };
+
+    let fresh_store = SessionStore::from_data_dir(dir.path().join("data"));
+    let config = test_run_config(dir.path());
+    let opt_before = live_heap();
+    let opt_open_bytes = {
+        let resumed = AgentSession::resume(config.clone(), fresh_store.clone(), id).unwrap();
+        let reader = resumed.session_read_handle().unwrap();
+        let (recent, older_before) = reader
+            .load_recent_active(
+                NonZeroUsize::new(INITIAL_TUI_HISTORY_PAGE_ENTRIES).unwrap(),
+                512 * 1024,
+            )
+            .unwrap();
+        let tui =
+            remote_transcript_from_messages_with_older(&recent.messages, older_before.is_some());
+        drop(recent);
+        let viewport_lines: Vec<Line<'static>> = tui.with_rendered(&request, |rendered| {
+            let total = rendered.line_count();
+            let start = total.saturating_sub(50);
+            (start..total).map(|i| rendered.line(i).clone()).collect()
+        });
+        let delta = live_heap().saturating_sub(opt_before);
+        std::hint::black_box((&fresh_store, &resumed, &tui, &viewport_lines));
+        delta
+    };
+
+    let open_ratio = legacy_open_bytes as f64 / opt_open_bytes.max(1) as f64;
+    println!(
+        "[heap_bench OPEN] jsonl={:.2} MiB | legacy={:.2} MiB | optimized={:.2} MiB | reduction={:.1}x",
+        jsonl_bytes as f64 / (1024.0 * 1024.0),
+        legacy_open_bytes as f64 / (1024.0 * 1024.0),
+        opt_open_bytes as f64 / (1024.0 * 1024.0),
+        open_ratio,
+    );
+
+    // --- Scenario 2: Continuous Live Accumulation ---
+    let live_legacy_before = live_heap();
+    let live_legacy_bytes = {
+        let snapshot = store.load(id).unwrap();
+        let read_snapshot_dom = snapshot.clone();
+        let branch = snapshot.active_branch().unwrap();
+        let unarchived_entries: Vec<SessionEntry> = branch.iter().copied().cloned().collect();
+        let (mut full_tui, _) = transcript_from_entries(branch.iter().copied(), None);
+        for detail in full_tui.tool_details.values_mut() {
+            detail.unpack_in_place();
+        }
+        let all_rows = cached_rows(&full_tui, 140);
+        let delta = live_heap().saturating_sub(live_legacy_before);
+        std::hint::black_box((
+            &snapshot,
+            &read_snapshot_dom,
+            &unarchived_entries,
+            &full_tui,
+            &all_rows,
+        ));
+        delta
+    };
+
+    let live_store = SessionStore::from_data_dir(dir.path().join("data"));
+    let live_opt_before = live_heap();
+    let live_opt_bytes = {
+        let resumed = AgentSession::resume(config, live_store.clone(), id).unwrap();
+        let reader = resumed.session_read_handle().unwrap();
+        let mut live_app = test_app();
+        live_app.state = RunState::Editing;
+        for chunk in 0..40 {
+            live_app.transcript.push_str(&format!("turn {chunk} "));
+            live_app.transcript.push_str(&"x".repeat(16 * 1024));
+            live_app.transcript.push('\n');
+        }
+        assert!(live_app.live_history_trim_request().is_some());
+        let (recent, older_before) = reader
+            .load_recent_active(
+                NonZeroUsize::new(INITIAL_TUI_HISTORY_PAGE_ENTRIES).unwrap(),
+                512 * 1024,
+            )
+            .unwrap();
+        let trimmed =
+            remote_transcript_from_messages_with_older(&recent.messages, older_before.is_some());
+        drop(recent);
+        live_app.handle_worker_event(UiEvent::RemoteLiveHistoryTrimmed {
+            history: Some(trimmed),
+            older_before: older_before.map(|entry| entry.to_string()),
+        });
+        let viewport_lines: Vec<Line<'static>> =
+            live_app.transcript.with_rendered(&request, |rendered| {
+                let total = rendered.line_count();
+                let start = total.saturating_sub(50);
+                (start..total).map(|i| rendered.line(i).clone()).collect()
+            });
+        let delta = live_heap().saturating_sub(live_opt_before);
+        std::hint::black_box((&live_store, &resumed, &live_app, &viewport_lines));
+        delta
+    };
+
+    let live_ratio = live_legacy_bytes as f64 / live_opt_bytes.max(1) as f64;
+    println!(
+        "[heap_bench LIVE] jsonl={:.2} MiB | legacy={:.2} MiB | optimized={:.2} MiB | reduction={:.1}x",
+        jsonl_bytes as f64 / (1024.0 * 1024.0),
+        live_legacy_bytes as f64 / (1024.0 * 1024.0),
+        live_opt_bytes as f64 / (1024.0 * 1024.0),
+        live_ratio,
+    );
+
+    assert!(
+        open_ratio >= 100.0,
+        "expected >= 100x open/resume heap reduction, got {open_ratio:.1}x (legacy={legacy_open_bytes}, opt={opt_open_bytes})"
+    );
+    assert!(
+        live_ratio >= 100.0,
+        "expected >= 100x continuous live heap reduction, got {live_ratio:.1}x (legacy={live_legacy_bytes}, opt={live_opt_bytes})"
+    );
 }

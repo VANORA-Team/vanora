@@ -2252,6 +2252,11 @@ async fn run_with_args(
                             if let Some(position) =
                                 search_tab.and_then(|id| tabs.iter().position(|tab| tab.id == id))
                             {
+                                if active_tab != position
+                                    && let Some(previous) = tabs.get_mut(active_tab)
+                                {
+                                    evict_inactive_tab_caches(previous);
+                                }
                                 active_tab = position;
                                 reset_double_key_timers(&mut tabs[active_tab].app);
                             }

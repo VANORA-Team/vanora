@@ -596,17 +596,14 @@ pub(crate) fn draw_transcript_lines(
         });
     hits.selection_expired = app.transcript_selection.is_some() && selection.is_none();
     hits.document_rows = total;
-    // Only an open search and a live selection read the document text. The cached rows already
-    // carry theirs, so the frame reports the search's copy and keeps the selection's copy beside
-    // the window geometry, which is what a copy reads.
-    if app.search.is_some() || selection.is_some() || app.debug_log_pending {
-        let text = TranscriptText::from_lines(lines);
-        if app.search.is_some() || app.debug_log_pending {
-            hits.transcript_text = Some(text.clone());
-        }
-        if selection.is_some() {
-            hits.transcript.document = Some(text);
-        }
+    // Only an open search or `/debug` needs the full document text; a live selection only extracts
+    // the rows it actually covers so drag repaints stay O(selection_rows) instead of O(document).
+    if app.search.is_some() || app.debug_log_pending {
+        hits.transcript_text = Some(TranscriptText::from_lines(lines));
+    }
+    if let Some(selection) = &selection {
+        hits.transcript.selected_rows =
+            Some(SelectedDocumentRows::from_lines(lines, selection, total));
     }
     // The open search highlights the columns each occurrence covers, with the current one
     // strongest. The rows are restyled on the way to the screen only; the cached lines keep their
@@ -633,15 +630,16 @@ pub(crate) fn draw_transcript_lines(
                     .push((*detail_id, row.min(usize::from(u16::MAX)) as u16));
             }
         }
-        for (run, line) in rendered.thinking_hit_lines() {
-            let line = lines.document_line(*line);
+        let prefix = lines.prefix.len();
+        let visible_cached = start.saturating_sub(prefix)..end.saturating_sub(prefix);
+        rendered.for_each_thinking_hit_in(visible_cached.clone(), |run, line| {
+            let line = lines.document_line(line);
             if line >= start && line < end {
                 let row = transcript_start.saturating_add(line.saturating_sub(start));
                 hits.thinking_runs
-                    .push((*run, row.min(usize::from(u16::MAX)) as u16));
+                    .push((run, row.min(usize::from(u16::MAX)) as u16));
             }
-        }
-        let prefix = lines.prefix.len();
+        });
         for span in
             rendered.tool_card_spans(start.saturating_sub(prefix), end.saturating_sub(prefix))
         {
@@ -658,7 +656,7 @@ pub(crate) fn draw_transcript_lines(
             };
             // The card's frame spans the width its top border paints; the scrollbar is the last
             // column of it and the text starts after the `│ ` rail.
-            let card_width = text::line_width(lines.line(first));
+            let card_width = text::line_width(&lines.line(first));
             if let Some(preview) = app
                 .transcript
                 .tool_details
@@ -696,14 +694,14 @@ pub(crate) fn draw_transcript_lines(
                 viewport,
             });
         }
-        for (card, line) in rendered.summary_card_hit_lines() {
-            let line = lines.document_line(*line);
+        rendered.for_each_summary_card_hit_in(visible_cached, |card, line| {
+            let line = lines.document_line(line);
             if line >= start && line < end {
                 let row = transcript_start.saturating_add(line.saturating_sub(start));
                 hits.summary_cards
-                    .push((*card, row.min(usize::from(u16::MAX)) as u16));
+                    .push((card, row.min(usize::from(u16::MAX)) as u16));
             }
-        }
+        });
     }
     // The selection made inside a card's viewport, with where that viewport sits on screen.
     let card_selection = app.card_selection.and_then(|selection| {
@@ -833,13 +831,11 @@ pub(crate) fn draw_transcript_lines(
                 }
             }
             hits.transcript.rows.push(copy_row.unwrap_or_default());
-            hits.transcript.row_joins.push(
-                rendered
-                    .and_then(|rendered| {
-                        rendered.row_join(document_line.checked_sub(lines.prefix.len())?)
-                    })
-                    .map(str::to_owned),
-            );
+            hits.transcript
+                .row_joins
+                .push(rendered.and_then(|rendered| {
+                    rendered.row_join(document_line.checked_sub(lines.prefix.len())?)
+                }));
         }
         paint_line(frame, screen_row, line);
         // Preview rows still need the same message framing and hit geometry as text rows.

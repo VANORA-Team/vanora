@@ -21,9 +21,72 @@ pub(crate) struct ToolCallDetails {
     pub(crate) image_previews: Vec<ImagePreview>,
     pub(crate) is_error: bool,
     pub(crate) duration_ms: Option<u64>,
-    /// True when a `tool_result` arrived in a recent history page before its matching `assistant`
-    /// tool call header was loaded from an older page.
+    /// True when this card was created from a `tool_result` whose matching `assistant` call sits
+    /// in an unloaded older history page; prepending that page fills in `name` and `input`.
     pub(crate) awaiting_call_header: bool,
+    /// When `Some`, `input`, `output`, `preview_details`, and `result_details` have been zstd
+    /// level-1 compressed into this buffer to bound heap usage on aged finished tool cards.
+    pub(crate) cold_payload: Option<Arc<[u8]>>,
+}
+
+/// Number of most recent finished tool cards kept hot (uncompressed) for instant tail interaction.
+pub(crate) const HOT_RECENT_TOOL_DETAILS: usize = 4;
+const COLD_TOOL_PAYLOAD_MIN_BYTES: usize = 1024;
+const COLD_TOOL_UNPACK_CACHE_CAPACITY: usize = 4;
+
+#[derive(serde::Serialize)]
+struct ColdToolPayloadRef<'a> {
+    input: &'a Value,
+    output: Option<&'a str>,
+    preview_details: Option<&'a Value>,
+    result_details: Option<&'a Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct ColdToolPayload {
+    input: Value,
+    output: Option<String>,
+    preview_details: Option<Value>,
+    result_details: Option<Value>,
+}
+
+#[derive(Default)]
+pub(crate) struct ColdToolCache {
+    entries: HashMap<(u64, u64), (Arc<ToolCallDetails>, u64)>,
+    clock: u64,
+}
+
+impl ColdToolCache {
+    pub(crate) fn get_or_unpack(
+        &mut self,
+        detail_id: u64,
+        revision: u64,
+        detail: &ToolCallDetails,
+    ) -> Option<Arc<ToolCallDetails>> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((cached, last_used)) = self.entries.get_mut(&(detail_id, revision)) {
+            *last_used = tick;
+            return Some(Arc::clone(cached));
+        }
+        let unpacked = Arc::new(detail.unpacked_clone()?);
+        if self.entries.len() >= COLD_TOOL_UNPACK_CACHE_CAPACITY
+            && let Some(&evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key)
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries
+            .insert((detail_id, revision), (Arc::clone(&unpacked), tick));
+        Some(unpacked)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// A tool call the model is streaming, before the runtime takes it over.
@@ -122,6 +185,116 @@ impl ToolCallDetails {
         self.name == "read" && !self.is_error && !self.image_previews.is_empty()
     }
 
+    pub(crate) fn is_cold(&self) -> bool {
+        self.cold_payload.is_some()
+    }
+
+    /// Compress this card's JSON input, output, and result details into a level-1 zstd blob when
+    /// it is a settled finished card whose payload exceeds [`COLD_TOOL_PAYLOAD_MIN_BYTES`].
+    pub(crate) fn pack_cold(&mut self) -> bool {
+        if self.cold_payload.is_some()
+            || !self.finished
+            || self.streaming
+            || self.arguments_pending
+            || self.awaiting_call_header
+            || matches!(self.name.as_str(), "create_preview" | "publish_preview")
+        {
+            return false;
+        }
+        if !self.is_error
+            && let Some(details) = self.result_details.as_ref()
+        {
+            let status = details.get("status").and_then(Value::as_str);
+            let running = match self.name.as_str() {
+                "bash" | "write_stdin" => status == Some("running"),
+                "agent" => {
+                    details.get("taskId").is_some()
+                        && matches!(status, None | Some("running") | Some("cancelling"))
+                }
+                "workflow" => {
+                    details.get("run_id").is_some()
+                        && matches!(status, None | Some("running") | Some("queued"))
+                }
+                _ => status == Some("running"),
+            };
+            if running {
+                return false;
+            }
+        }
+        if self.output.as_ref().map_or(0, String::len) < COLD_TOOL_PAYLOAD_MIN_BYTES
+            && self.preview_details.is_none()
+            && self.result_details.is_none()
+            && matches!(self.input, Value::Null | Value::Bool(_) | Value::Number(_))
+        {
+            return false;
+        }
+        let Ok(raw) = serde_json::to_vec(&ColdToolPayloadRef {
+            input: &self.input,
+            output: self.output.as_deref(),
+            preview_details: self.preview_details.as_ref(),
+            result_details: self.result_details.as_ref(),
+        }) else {
+            return false;
+        };
+        if raw.len() < COLD_TOOL_PAYLOAD_MIN_BYTES {
+            return false;
+        }
+        let Ok(compressed) = vanora_core::runtime::compress_cold_payload(&raw) else {
+            return false;
+        };
+        if compressed.len() >= raw.len() {
+            return false;
+        }
+        self.cold_payload = Some(Arc::from(compressed));
+        self.input = Value::Null;
+        self.output = None;
+        self.preview_details = None;
+        self.result_details = None;
+        true
+    }
+
+    /// Decompress a cold card back into its hot fields in place before mutating it.
+    pub(crate) fn unpack_in_place(&mut self) {
+        let Some(compressed) = self.cold_payload.take() else {
+            return;
+        };
+        if let Ok(raw) = vanora_core::runtime::decompress_cold_payload(&compressed)
+            && let Ok(payload) = serde_json::from_slice::<ColdToolPayload>(&raw)
+        {
+            self.input = payload.input;
+            self.output = payload.output;
+            self.preview_details = payload.preview_details;
+            self.result_details = payload.result_details;
+        } else {
+            self.cold_payload = Some(compressed);
+        }
+    }
+
+    /// Return a hot copy of a cold card for read-only rendering without mutating the stored entry.
+    pub(crate) fn unpacked_clone(&self) -> Option<Self> {
+        let compressed = self.cold_payload.as_ref()?;
+        let raw = vanora_core::runtime::decompress_cold_payload(compressed).ok()?;
+        let payload = serde_json::from_slice::<ColdToolPayload>(&raw).ok()?;
+        Some(Self {
+            name: self.name.clone(),
+            input: payload.input,
+            session_command: self.session_command.clone(),
+            output: payload.output,
+            output_newlines: self.output_newlines,
+            preview_details: payload.preview_details,
+            result_details: payload.result_details,
+            finished: self.finished,
+            streaming: self.streaming,
+            arguments_pending: self.arguments_pending,
+            output_truncated: self.output_truncated,
+            image_previews: self.image_previews.clone(),
+            is_error: self.is_error,
+            duration_ms: self.duration_ms,
+            awaiting_call_header: self.awaiting_call_header,
+            cold_payload: None,
+        })
+    }
+
     /// A copy of a streamed call with the preview details its expanded card shows.
     pub(crate) fn with_preview_details(&self, preview_details: Option<Value>) -> Self {
         Self {
@@ -140,6 +313,7 @@ impl ToolCallDetails {
             is_error: self.is_error,
             duration_ms: self.duration_ms,
             awaiting_call_header: self.awaiting_call_header,
+            cold_payload: None,
         }
     }
 }

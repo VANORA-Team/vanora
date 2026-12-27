@@ -3438,7 +3438,7 @@ async fn abort_history_reload_completes_before_dispatching_next_prompt() {
         },
         |rendered| {
             (0..rendered.line_count())
-                .map(|index| line_text(rendered.line(index)))
+                .map(|index| line_text(&rendered.line(index)))
                 .collect::<Vec<_>>()
                 .join("\n")
         },

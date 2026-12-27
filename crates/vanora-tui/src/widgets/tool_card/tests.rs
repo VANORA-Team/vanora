@@ -65,6 +65,7 @@ fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
         is_error: false,
         duration_ms: None,
         awaiting_call_header: false,
+        cold_payload: None,
     }
 }
 

@@ -53,11 +53,10 @@ pub(crate) struct ToolCardSpan {
     pub(crate) viewport: Option<crate::widgets::tool_card::ViewportGeometry>,
 }
 
-pub(crate) struct CachedBlock {
-    pub(crate) text_start: usize,
-    pub(crate) text_end: usize,
-    pub(crate) kind: TranscriptBlockKind,
-    /// The block's logical rows, with the styles its producers gave them.
+/// The materialized rows, wrapped visual lines, source mappings, links, and band flags of one
+/// [`CachedBlock`]. Held inside [`BlockRowCache`] for the hot viewport window and re-rendered on
+/// demand from `Transcript::text` after eviction.
+pub(crate) struct MaterializedBlock {
     pub(crate) content: BlockRows,
     /// `content` wrapped to the render width, with the user message band painted.
     pub(crate) lines: Vec<CachedLine>,
@@ -68,7 +67,50 @@ pub(crate) struct CachedBlock {
     /// Whether each of `lines` belongs to the user message band. A logical row's flag covers
     /// every line it wraps into, so this is indexed by wrapped line, not by `content` row.
     pub(crate) line_band: Vec<bool>,
-    pub(crate) markdown_before: MarkdownLayout,
+}
+
+impl MaterializedBlock {
+    pub(crate) fn line(&self, index: usize) -> Option<&Line<'static>> {
+        match self.lines.get(index)? {
+            CachedLine::Logical(row) => self.content.rows.get(*row),
+            CachedLine::Owned(line) => Some(line),
+            CachedLine::Empty => Some(&widgets::text::EMPTY_LINE),
+        }
+    }
+
+    pub(crate) fn row_mapping(&self, row: usize) -> Option<(&WrappedMapping, &RowMapping)> {
+        let view = self.mappings.get(row)?.as_ref()?;
+        Some((view, &self.content.mappings[view.logical_mapping].1))
+    }
+}
+
+fn band_summary(line_band: &[bool]) -> (bool, bool, Vec<u32>) {
+    let first = line_band.first().copied().unwrap_or(false);
+    let last = line_band.last().copied().unwrap_or(false);
+    let mut internal_starts = Vec::new();
+    for row in 1..line_band.len() {
+        if line_band[row] && !line_band[row - 1] {
+            internal_starts.push(row as u32);
+        }
+    }
+    (first, last, internal_starts)
+}
+
+pub(crate) struct CachedBlock {
+    pub(crate) text_start: usize,
+    pub(crate) text_end: usize,
+    pub(crate) kind: TranscriptBlockKind,
+    /// Number of visual wrapped lines this block occupies at the current width.
+    pub(crate) visual_line_count: usize,
+    /// Whether this block's logical rows ended with a blank row (trailing newline).
+    pub(crate) ends_with_blank_row: bool,
+    /// Whether the block's first visual line is inside a user message band.
+    pub(crate) first_row_in_user_band: bool,
+    /// Whether the block's last visual line is inside a user message band.
+    pub(crate) ends_in_user_band: bool,
+    /// Local visual row indices (`> 0`) where a new user message band starts inside this block.
+    pub(crate) internal_user_band_starts: Vec<u32>,
+    pub(crate) markdown_before: Arc<MarkdownLayout>,
     pub(crate) in_markdown_before: bool,
     pub(crate) in_user_message_band_before: bool,
     pub(crate) carried_style_before: CarriedStyle,
@@ -86,8 +128,8 @@ pub(crate) struct CachedBlock {
     /// The summary card whose rows this block belongs to, when they belong to one.
     pub(crate) summary_card_before: Option<EntryId>,
     pub(crate) summary_card: Option<EntryId>,
-    /// Whether the block paints a local notice rather than the text at its range.
-    pub(crate) notice: bool,
+    /// Present when the block paints a local notice rather than text from `Transcript::text`.
+    pub(crate) notice_rows: Option<Arc<Vec<Line<'static>>>>,
 }
 
 /// The block currently being accumulated by the parser. Blocks close on row boundaries, so every
@@ -100,7 +142,7 @@ pub(crate) struct OpenBlock {
     pub(crate) tools: Vec<CachedToolDetail>,
     pub(crate) streaming_tool: Option<(u64, u64)>,
     pub(crate) live_bash_revision: u64,
-    pub(crate) markdown_before: MarkdownLayout,
+    pub(crate) markdown_before: Arc<MarkdownLayout>,
     pub(crate) in_markdown_before: bool,
     pub(crate) in_user_message_band_before: bool,
     pub(crate) carried_style_before: CarriedStyle,
@@ -159,17 +201,10 @@ impl WrappedMapping {
 }
 
 impl CachedBlock {
-    fn line(&self, index: usize) -> Option<&Line<'static>> {
-        match self.lines.get(index)? {
-            CachedLine::Logical(row) => self.content.rows.get(*row),
-            CachedLine::Owned(line) => Some(line),
-            CachedLine::Empty => Some(&widgets::text::EMPTY_LINE),
-        }
+    pub(crate) fn is_notice(&self) -> bool {
+        self.notice_rows.is_some()
     }
-    pub(crate) fn row_mapping(&self, row: usize) -> Option<(&WrappedMapping, &RowMapping)> {
-        let view = self.mappings.get(row)?.as_ref()?;
-        Some((view, &self.content.mappings[view.logical_mapping].1))
-    }
+
     /// The block a local notice paints at byte `offset` of the text.
     ///
     /// It covers no text, so the blocks around it keep the ranges the parser gave them, while
@@ -180,7 +215,9 @@ impl CachedBlock {
         state: &TranscriptParseState,
         key: &RenderKey,
         is_last: bool,
-    ) -> Self {
+    ) -> (Self, MaterializedBlock) {
+        let notice_rows = Arc::new(rows.clone());
+        let ends_with_blank_row = rows.last().is_some_and(widgets::text::is_blank_row);
         let content = BlockRows {
             band: vec![false; rows.len()],
             rows,
@@ -188,16 +225,19 @@ impl CachedBlock {
         };
         let (lines, line_band, mappings, links) =
             wrap_transcript_block_lines(&content, key.width, is_last);
-        Self {
+        let visual_line_count = lines.len();
+        let (first_row_in_user_band, ends_in_user_band, internal_user_band_starts) =
+            band_summary(&line_band);
+        let block = Self {
             text_start: offset,
             text_end: offset,
             kind: TranscriptBlockKind::RawText,
-            content,
-            lines,
-            line_band,
-            mappings,
-            links,
-            markdown_before: state.markdown.clone(),
+            visual_line_count,
+            ends_with_blank_row,
+            first_row_in_user_band,
+            ends_in_user_band,
+            internal_user_band_starts,
+            markdown_before: Arc::new(state.markdown.clone()),
             in_markdown_before: state.in_markdown,
             in_user_message_band_before: state.in_user_message_band,
             carried_style_before: state.carried_style,
@@ -211,30 +251,89 @@ impl CachedBlock {
             thinking_run: None,
             summary_card_before: state.summary_card,
             summary_card: None,
-            notice: true,
+            notice_rows: Some(notice_rows),
+        };
+        let materialized = MaterializedBlock {
+            content,
+            lines,
+            mappings,
+            links,
+            line_band,
+        };
+        (block, materialized)
+    }
+
+    /// Wraps `content` at `width`, updating this block's measured metadata and returning the
+    /// materialized rows.
+    pub(crate) fn apply_wrapped(
+        &mut self,
+        content: BlockRows,
+        width: usize,
+        is_last: bool,
+    ) -> MaterializedBlock {
+        self.ends_with_blank_row = content.rows.last().is_some_and(widgets::text::is_blank_row);
+        let (lines, line_band, mappings, links) =
+            wrap_transcript_block_lines(&content, width, is_last);
+        self.visual_line_count = lines.len();
+        let (first_row_in_user_band, ends_in_user_band, internal_user_band_starts) =
+            band_summary(&line_band);
+        self.first_row_in_user_band = first_row_in_user_band;
+        self.ends_in_user_band = ends_in_user_band;
+        self.internal_user_band_starts = internal_user_band_starts;
+        MaterializedBlock {
+            content,
+            lines,
+            mappings,
+            links,
+            line_band,
         }
     }
 
-    /// Re-wraps the block's rows at the current width.
-    pub(crate) fn set_lines(&mut self, width: usize, is_last: bool) {
-        (self.lines, self.line_band, self.mappings, self.links) =
-            wrap_transcript_block_lines(&self.content, width, is_last);
+    /// Re-wraps a local notice block's retained rows at `width`.
+    pub(crate) fn notice_materialized(
+        &self,
+        width: usize,
+        is_last: bool,
+    ) -> Option<MaterializedBlock> {
+        let rows = self.notice_rows.as_ref()?.as_ref().clone();
+        let content = BlockRows {
+            band: vec![false; rows.len()],
+            rows,
+            ..BlockRows::default()
+        };
+        let (lines, line_band, mappings, links) =
+            wrap_transcript_block_lines(&content, width, is_last);
+        Some(MaterializedBlock {
+            content,
+            lines,
+            mappings,
+            links,
+            line_band,
+        })
     }
 }
 
 impl OpenBlock {
-    pub(crate) fn finish(self, key: &RenderKey, is_last: bool) -> CachedBlock {
+    pub(crate) fn finish(self, key: &RenderKey, is_last: bool) -> (CachedBlock, MaterializedBlock) {
+        let ends_with_blank_row = self
+            .content
+            .rows
+            .last()
+            .is_some_and(widgets::text::is_blank_row);
         let (lines, line_band, mappings, links) =
             wrap_transcript_block_lines(&self.content, key.width, is_last);
-        CachedBlock {
+        let visual_line_count = lines.len();
+        let (first_row_in_user_band, ends_in_user_band, internal_user_band_starts) =
+            band_summary(&line_band);
+        let block = CachedBlock {
             text_start: self.text_start,
             text_end: self.text_end,
             kind: self.kind,
-            content: self.content,
-            lines,
-            line_band,
-            mappings,
-            links,
+            visual_line_count,
+            ends_with_blank_row,
+            first_row_in_user_band,
+            ends_in_user_band,
+            internal_user_band_starts,
             markdown_before: self.markdown_before,
             in_markdown_before: self.in_markdown_before,
             in_user_message_band_before: self.in_user_message_band_before,
@@ -249,8 +348,16 @@ impl OpenBlock {
             tools: self.tools,
             streaming_tool: self.streaming_tool,
             live_bash_revision: self.live_bash_revision,
-            notice: false,
-        }
+            notice_rows: None,
+        };
+        let materialized = MaterializedBlock {
+            content: self.content,
+            lines,
+            mappings,
+            links,
+            line_band,
+        };
+        (block, materialized)
     }
 }
 
@@ -361,7 +468,7 @@ impl CarriedStyle {
 
 /// Parse state captured at the start of a block, needed to render that block in isolation.
 pub(crate) struct TranscriptBlockStart {
-    pub(crate) markdown: MarkdownLayout,
+    pub(crate) markdown: Arc<MarkdownLayout>,
     pub(crate) in_markdown: bool,
     pub(crate) in_user_message_band: bool,
     pub(crate) carried_style: CarriedStyle,
@@ -434,15 +541,131 @@ pub(crate) struct TranscriptParseState {
     pub(crate) in_user_message_band: bool,
 }
 
+/// Maximum number of visual wrapped lines retained simultaneously in [`BlockRowCache`].
+pub(crate) const MAX_CACHED_VISUAL_ROWS: usize = 1024;
+const MIN_CACHED_BLOCKS: usize = 4;
+
+struct CachedBlockEntry {
+    block: Arc<MaterializedBlock>,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of materialized transcript blocks around the active viewport.
+#[derive(Default)]
+pub(crate) struct BlockRowCache {
+    entries: HashMap<usize, CachedBlockEntry>,
+    total_visual_rows: usize,
+    clock: u64,
+}
+
+impl BlockRowCache {
+    pub(crate) fn get(&mut self, index: usize) -> Option<Arc<MaterializedBlock>> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let entry = self.entries.get_mut(&index)?;
+        entry.last_used = tick;
+        Some(Arc::clone(&entry.block))
+    }
+
+    pub(crate) fn put(&mut self, index: usize, block: Arc<MaterializedBlock>) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let new_rows = block.lines.len();
+        if let Some(previous) = self.entries.insert(
+            index,
+            CachedBlockEntry {
+                block,
+                last_used: tick,
+            },
+        ) {
+            self.total_visual_rows = self
+                .total_visual_rows
+                .saturating_sub(previous.block.lines.len());
+        }
+        self.total_visual_rows = self.total_visual_rows.saturating_add(new_rows);
+        while self.total_visual_rows > MAX_CACHED_VISUAL_ROWS
+            && self.entries.len() > MIN_CACHED_BLOCKS
+        {
+            let Some(&evict_index) = self
+                .entries
+                .iter()
+                .filter(|(key, _)| **key != index)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_index) {
+                self.total_visual_rows = self
+                    .total_visual_rows
+                    .saturating_sub(removed.block.lines.len());
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_from(&mut self, first_removed: usize) {
+        self.entries.retain(|&index, entry| {
+            if index >= first_removed {
+                self.total_visual_rows = self
+                    .total_visual_rows
+                    .saturating_sub(entry.block.lines.len());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_visual_rows = 0;
+    }
+
+    /// Retain only the trailing blocks of `materialized` (covering up to
+    /// [`MAX_CACHED_VISUAL_ROWS`] rows, at least [`MIN_CACHED_BLOCKS`]) so the viewport at the
+    /// bottom of the transcript is warm immediately without retaining older off-screen rows.
+    pub(crate) fn seed_tail(
+        &mut self,
+        start_index: usize,
+        mut materialized: Vec<MaterializedBlock>,
+    ) {
+        let mut keep_rows = 0usize;
+        let mut keep_count = 0usize;
+        for block in materialized.iter().rev() {
+            keep_rows = keep_rows.saturating_add(block.lines.len());
+            keep_count += 1;
+            if keep_rows >= MAX_CACHED_VISUAL_ROWS && keep_count >= MIN_CACHED_BLOCKS {
+                break;
+            }
+        }
+        let drop_prefix = materialized.len().saturating_sub(keep_count);
+        for (offset, block) in materialized.drain(drop_prefix..).enumerate() {
+            self.put(start_index + drop_prefix + offset, Arc::new(block));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_visual_rows(&self) -> usize {
+        self.total_visual_rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_block_count(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 pub(crate) struct TranscriptLayout {
     pub(crate) key: RenderKey,
     /// Blocks covering `0..consumed`, plus the open tail block that starts at `consumed`.
     pub(crate) blocks: Vec<CachedBlock>,
+    /// Bounded LRU cache of materialized rows for the blocks around the active viewport.
+    pub(crate) row_cache: RefCell<BlockRowCache>,
     /// Bumped whenever the cached rows or their text change, so a caller can tell a repaint of the
     /// same document from a frame that has to read it again.
     pub(crate) revision: u64,
     pub(crate) consumed: usize,
-    pub(crate) markdown: MarkdownLayout,
+    pub(crate) markdown: Arc<MarkdownLayout>,
     pub(crate) in_markdown: bool,
     pub(crate) in_user_message_band: bool,
     pub(crate) carried_style: CarriedStyle,
@@ -455,10 +678,10 @@ pub(crate) struct TranscriptLayout {
     pub(crate) tool_detail_lines: Vec<(u64, usize)>,
     /// The first transcript line of every user message band, in document order.
     pub(crate) user_prompt_lines: Vec<usize>,
-    /// Every transcript line a thinking run occupies, so a click anywhere on the run toggles it.
-    pub(crate) thinking_hit_lines: Vec<(usize, usize)>,
-    /// Every transcript line a summary card occupies, so a click anywhere on the card toggles it.
-    pub(crate) summary_card_hit_lines: Vec<(EntryId, usize)>,
+    /// Contiguous visual line ranges each thinking run occupies, sorted by start line.
+    pub(crate) thinking_hit_spans: Vec<(usize, Range<usize>)>,
+    /// Contiguous visual line ranges each summary card occupies, sorted by start line.
+    pub(crate) summary_card_hit_spans: Vec<(EntryId, Range<usize>)>,
     pub(crate) focused_line: Option<usize>,
     /// The visible text of the laid-out rows, extracted when a frame first asks for it.
     pub(crate) plain: RefCell<PlainRows>,
@@ -487,7 +710,6 @@ pub(crate) struct PlainRowSnapshot {
 #[derive(Clone, PartialEq, Eq)]
 struct CopyRow {
     text: String,
-    join: Option<String>,
 }
 
 impl PlainRowSnapshot {
@@ -500,14 +722,6 @@ impl PlainRowSnapshot {
             .get(index / PLAIN_ROW_CHUNK)?
             .get(index % PLAIN_ROW_CHUNK)
             .map(|row| row.text.as_str())
-    }
-
-    pub(crate) fn join(&self, index: usize) -> Option<&str> {
-        self.chunks
-            .get(index / PLAIN_ROW_CHUNK)?
-            .get(index % PLAIN_ROW_CHUNK)?
-            .join
-            .as_deref()
     }
 
     pub(crate) fn lines(&self) -> impl Iterator<Item = &str> {
@@ -562,7 +776,7 @@ impl TranscriptLayout {
         match self.blocks.last() {
             Some(block) => {
                 self.consumed = block.text_start;
-                self.markdown = block.markdown_before.clone();
+                self.markdown = Arc::clone(&block.markdown_before);
                 self.in_markdown = block.in_markdown_before;
                 self.in_user_message_band = block.in_user_message_band_before;
                 self.carried_style = block.carried_style_before;
@@ -571,7 +785,7 @@ impl TranscriptLayout {
             }
             None => {
                 self.consumed = self.text_len;
-                self.markdown = MarkdownLayout::default();
+                self.markdown = Arc::default();
                 self.in_markdown = false;
                 self.in_user_message_band = false;
                 self.carried_style = CarriedStyle::default();
@@ -588,6 +802,7 @@ impl TranscriptLayout {
             return;
         };
         self.blocks.truncate(first + 1);
+        self.row_cache.get_mut().invalidate_from(first + 1);
         self.adopt_tail_state();
     }
 
@@ -602,8 +817,8 @@ impl TranscriptLayout {
         let mut line_starts = std::mem::take(&mut self.line_starts);
         let mut tool_detail_lines = std::mem::take(&mut self.tool_detail_lines);
         let mut user_prompt_lines = std::mem::take(&mut self.user_prompt_lines);
-        let mut thinking_hit_lines = std::mem::take(&mut self.thinking_hit_lines);
-        let mut summary_card_hit_lines = std::mem::take(&mut self.summary_card_hit_lines);
+        let mut thinking_hit_spans = std::mem::take(&mut self.thinking_hit_spans);
+        let mut summary_card_hit_spans = std::mem::take(&mut self.summary_card_hit_spans);
         line_starts.truncate(from + 1);
         if line_starts.is_empty() {
             line_starts.push(0);
@@ -613,8 +828,14 @@ impl TranscriptLayout {
         plain.valid = plain.valid.min(line);
         tool_detail_lines.retain(|(_, tool_line)| *tool_line < line);
         user_prompt_lines.retain(|prompt_line| *prompt_line < line);
-        thinking_hit_lines.retain(|(_, hit_line)| *hit_line < line);
-        summary_card_hit_lines.retain(|(_, hit_line)| *hit_line < line);
+        for (_, span) in &mut thinking_hit_spans {
+            span.end = span.end.min(line);
+        }
+        thinking_hit_spans.retain(|(_, span)| !span.is_empty());
+        for (_, span) in &mut summary_card_hit_spans {
+            span.end = span.end.min(line);
+        }
+        summary_card_hit_spans.retain(|(_, span)| !span.is_empty());
         if self.focused_line.is_some_and(|focused| focused >= line) {
             self.focused_line = None;
         }
@@ -623,44 +844,78 @@ impl TranscriptLayout {
         let mut in_user_band = from
             .checked_sub(1)
             .and_then(|previous| self.blocks.get(previous))
-            .is_some_and(|block| block.line_band.last().copied().unwrap_or(false));
+            .is_some_and(|block| block.ends_in_user_band);
         for index in from..self.blocks.len() {
-            for tool in &self.blocks[index].tools {
+            let block = &self.blocks[index];
+            for tool in &block.tools {
                 tool_detail_lines.push((tool.id, line));
                 if self.key.focused == Some(tool.id) {
                     self.focused_line = Some(line);
                 }
             }
-            let band_rows = self.blocks[index].lines.len();
-            for row in 0..band_rows {
-                // The flags of the wrapped lines: a wrapped row of a message stays in its band.
-                let band = self.blocks[index]
-                    .line_band
-                    .get(row)
-                    .copied()
-                    .unwrap_or(false);
-                if band && !in_user_band {
-                    user_prompt_lines.push(line.saturating_add(row));
+            let rows = block.visual_line_count;
+            if rows > 0 {
+                if block.first_row_in_user_band && !in_user_band {
+                    user_prompt_lines.push(line);
                 }
-                in_user_band = band;
+                for &offset in &block.internal_user_band_starts {
+                    user_prompt_lines.push(line.saturating_add(offset as usize));
+                }
+                in_user_band = block.ends_in_user_band;
             }
-            if let Some(run) = self.blocks[index].thinking_run {
-                let rows = self.blocks[index].lines.len();
-                thinking_hit_lines.extend((line..line.saturating_add(rows)).map(|row| (run, row)));
+            if let Some(run) = block.thinking_run
+                && rows > 0
+            {
+                let span = line..line.saturating_add(rows);
+                if let Some((last_run, last_span)) = thinking_hit_spans.last_mut()
+                    && *last_run == run
+                    && last_span.end == span.start
+                {
+                    last_span.end = span.end;
+                } else {
+                    thinking_hit_spans.push((run, span));
+                }
             }
-            if let Some(card) = self.blocks[index].summary_card {
-                let rows = self.blocks[index].lines.len();
-                summary_card_hit_lines
-                    .extend((line..line.saturating_add(rows)).map(|row| (card, row)));
+            if let Some(card) = block.summary_card
+                && rows > 0
+            {
+                let span = line..line.saturating_add(rows);
+                if let Some((last_card, last_span)) = summary_card_hit_spans.last_mut()
+                    && *last_card == card
+                    && last_span.end == span.start
+                {
+                    last_span.end = span.end;
+                } else {
+                    summary_card_hit_spans.push((card, span));
+                }
             }
-            line = line.saturating_add(self.blocks[index].lines.len());
+            line = line.saturating_add(rows);
             line_starts.push(line);
         }
         self.line_starts = line_starts;
         self.tool_detail_lines = tool_detail_lines;
         self.user_prompt_lines = user_prompt_lines;
-        self.thinking_hit_lines = thinking_hit_lines;
-        self.summary_card_hit_lines = summary_card_hit_lines;
+        self.thinking_hit_spans = thinking_hit_spans;
+        self.summary_card_hit_spans = summary_card_hit_spans;
+    }
+}
+
+/// A rendered transcript visual line backed either by a borrowed static/overlay line or by an
+/// `Arc`-retained [`MaterializedBlock`] from [`BlockRowCache`]. Deliberately does not implement
+/// `Clone` so `.clone()` auto-derefs to `Line<'static>::clone`.
+pub(crate) enum RenderedLine<'a> {
+    Borrowed(&'a Line<'static>),
+    Cached(Arc<MaterializedBlock>, usize),
+}
+
+impl Deref for RenderedLine<'_> {
+    type Target = Line<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(line) => line,
+            Self::Cached(block, row) => block.line(*row).unwrap_or(&widgets::text::EMPTY_LINE),
+        }
     }
 }
 
@@ -681,28 +936,33 @@ pub(crate) struct TranscriptRenderRequest<'a> {
 /// Borrowed view over the cached, already wrapped transcript lines.
 pub(crate) struct RenderedTranscript<'a> {
     pub(crate) source_revision: SourceRevision,
+    pub(crate) transcript: &'a Transcript,
+    pub(crate) cache: &'a TranscriptLayout,
     pub(crate) blocks: &'a [CachedBlock],
     pub(crate) line_starts: &'a [usize],
     /// The visible text of every cached row, indexed by transcript line.
     pub(crate) plain: &'a RefCell<PlainRows>,
     pub(crate) tool_detail_lines: &'a [(u64, usize)],
     pub(crate) user_prompt_lines: &'a [usize],
-    pub(crate) thinking_hit_lines: &'a [(usize, usize)],
-    pub(crate) summary_card_hit_lines: &'a [(EntryId, usize)],
     pub(crate) focused_line: Option<usize>,
 }
 
 impl RenderedTranscript<'_> {
-    pub(crate) fn row_join(&self, index: usize) -> Option<&str> {
-        let block = self
+    pub(crate) fn materialize_block(&self, block_index: usize) -> Arc<MaterializedBlock> {
+        self.transcript.materialize_block(self.cache, block_index)
+    }
+
+    pub(crate) fn row_join(&self, index: usize) -> Option<String> {
+        let block_index = self
             .line_starts
             .partition_point(|&start| start <= index)
             .checked_sub(1)?;
-        let (view, map) = self
-            .blocks
-            .get(block)?
-            .row_mapping(index - self.line_starts[block])?;
-        view.join(map)
+        if block_index >= self.blocks.len() {
+            return None;
+        }
+        let mat = self.materialize_block(block_index);
+        let (view, map) = mat.row_mapping(index - self.line_starts[block_index])?;
+        view.join(map).map(str::to_owned)
     }
 
     pub(crate) fn line_count(&self) -> usize {
@@ -729,7 +989,7 @@ impl RenderedTranscript<'_> {
                 let rows = tool
                     .rows
                     .saturating_sub(1)
-                    .min(block.lines.len().saturating_sub(tool.line_offset));
+                    .min(block.visual_line_count.saturating_sub(tool.line_offset));
                 if rows > 0 && first_line < end && first_line + rows > start {
                     spans.push(ToolCardSpan {
                         id: tool.id,
@@ -744,19 +1004,17 @@ impl RenderedTranscript<'_> {
         spans
     }
 
-    pub(crate) fn line(&self, index: usize) -> &Line<'static> {
+    pub(crate) fn line(&self, index: usize) -> RenderedLine<'_> {
         if self.line_starts.last().copied().unwrap_or(0) == 0 {
-            return &widgets::text::EMPTY_LINE;
+            return RenderedLine::Borrowed(&widgets::text::EMPTY_LINE);
         }
         let index = index.min(self.line_count() - 1);
         let block_index = match self.line_starts.binary_search(&index) {
             Ok(block_index) => block_index.min(self.blocks.len() - 1),
             Err(insert_at) => insert_at.saturating_sub(1),
         };
-        let block = &self.blocks[block_index];
-        block
-            .line(index.saturating_sub(self.line_starts[block_index]))
-            .unwrap_or(&widgets::text::EMPTY_LINE)
+        let mat = self.materialize_block(block_index);
+        RenderedLine::Cached(mat, index.saturating_sub(self.line_starts[block_index]))
     }
 
     /// Whether the cached line at `index` belongs to a user message band.
@@ -769,30 +1027,30 @@ impl RenderedTranscript<'_> {
             Ok(block_index) => block_index.min(self.blocks.len() - 1),
             Err(insert_at) => insert_at.saturating_sub(1),
         };
-        self.blocks[block_index]
-            .line_band
+        let mat = self.materialize_block(block_index);
+        mat.line_band
             .get(index.saturating_sub(self.line_starts[block_index]))
             .copied()
             .unwrap_or(false)
     }
 
     /// Cached non-OSC8 link regions on visual transcript line `index`.
-    pub(crate) fn row_links(&self, index: usize) -> &[vanora_tui_sdk::markdown::Link] {
+    pub(crate) fn row_links(&self, index: usize) -> Vec<vanora_tui_sdk::markdown::Link> {
         if self.line_starts.last().copied().unwrap_or(0) == 0 || index >= self.line_count() {
-            return &[];
+            return Vec::new();
         }
         let block_index = match self.line_starts.binary_search(&index) {
             Ok(block_index) => block_index.min(self.blocks.len() - 1),
             Err(insert_at) => insert_at.saturating_sub(1),
         };
-        let links = &self.blocks[block_index].links;
-        if links.is_empty() {
-            return &[];
+        let mat = self.materialize_block(block_index);
+        if mat.links.is_empty() {
+            return Vec::new();
         }
         let local_row = index.saturating_sub(self.line_starts[block_index]);
-        let start = links.partition_point(|link| link.row < local_row);
-        let end = start + links[start..].partition_point(|link| link.row == local_row);
-        &links[start..end]
+        let start = mat.links.partition_point(|link| link.row < local_row);
+        let end = start + mat.links[start..].partition_point(|link| link.row == local_row);
+        mat.links[start..end].to_vec()
     }
 
     /// Transcript line where each visible tool block starts, in transcript order.
@@ -818,14 +1076,75 @@ impl RenderedTranscript<'_> {
             .unwrap_or(0)
     }
 
+    /// Invoke `f(run, line)` for every thinking hit line overlapping `range`, in document order.
+    pub(crate) fn for_each_thinking_hit_in(
+        &self,
+        range: Range<usize>,
+        mut f: impl FnMut(usize, usize),
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let first = self
+            .cache
+            .thinking_hit_spans
+            .partition_point(|(_, span)| span.end <= range.start);
+        for (run, span) in &self.cache.thinking_hit_spans[first..] {
+            if span.start >= range.end {
+                break;
+            }
+            let start = span.start.max(range.start);
+            let end = span.end.min(range.end);
+            for line in start..end {
+                f(*run, line);
+            }
+        }
+    }
+
+    /// Invoke `f(card, line)` for every summary card hit line overlapping `range`, in document
+    /// order.
+    pub(crate) fn for_each_summary_card_hit_in(
+        &self,
+        range: Range<usize>,
+        mut f: impl FnMut(EntryId, usize),
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let first = self
+            .cache
+            .summary_card_hit_spans
+            .partition_point(|(_, span)| span.end <= range.start);
+        for (card, span) in &self.cache.summary_card_hit_spans[first..] {
+            if span.start >= range.end {
+                break;
+            }
+            let start = span.start.max(range.start);
+            let end = span.end.min(range.end);
+            for line in start..end {
+                f(*card, line);
+            }
+        }
+    }
+
     /// Transcript lines each thinking run occupies, in transcript order.
-    pub(crate) fn thinking_hit_lines(&self) -> &[(usize, usize)] {
-        self.thinking_hit_lines
+    #[cfg(test)]
+    pub(crate) fn thinking_hit_lines(&self) -> Vec<(usize, usize)> {
+        self.cache
+            .thinking_hit_spans
+            .iter()
+            .flat_map(|(run, span)| span.clone().map(move |row| (*run, row)))
+            .collect()
     }
 
     /// Transcript lines each summary card occupies, in transcript order.
-    pub(crate) fn summary_card_hit_lines(&self) -> &[(EntryId, usize)] {
-        self.summary_card_hit_lines
+    #[cfg(test)]
+    pub(crate) fn summary_card_hit_lines(&self) -> Vec<(EntryId, usize)> {
+        self.cache
+            .summary_card_hit_spans
+            .iter()
+            .flat_map(|(card, span)| span.clone().map(move |row| (*card, row)))
+            .collect()
     }
 
     pub(crate) fn focused_line(&self) -> Option<usize> {
@@ -843,8 +1162,7 @@ impl RenderedTranscript<'_> {
             Arc::make_mut(&mut rows).replace_tail(
                 valid,
                 (valid..count).map(|index| CopyRow {
-                    text: widgets::text::copy_row_text(self.line(index)),
-                    join: self.row_join(index).map(str::to_owned),
+                    text: widgets::text::copy_row_text(&self.line(index)),
                 }),
             );
             plain.valid = count;

@@ -322,24 +322,20 @@ fn perf_bench_layout_parts() {
     });
     let cache = transcript.build_render_cache(&key);
     time("wrap + band every cached block", 5, |_| {
-        cache
-            .blocks
-            .iter()
-            .map(|block| {
-                wrap_transcript_block_lines(&block.content, key.width, false)
+        (0..cache.blocks.len())
+            .map(|index| {
+                let mat = transcript.materialize_block(&cache, index);
+                wrap_transcript_block_lines(&mat.content, key.width, false)
                     .0
                     .len()
             })
             .sum::<usize>()
     });
     println!(
-        "blocks: {}, content rows: {}",
+        "blocks: {}, visual rows: {}, cached rows: {}",
         cache.blocks.len(),
-        cache
-            .blocks
-            .iter()
-            .map(|b| b.content.rows.len())
-            .sum::<usize>()
+        cache.line_starts.last().copied().unwrap_or(0),
+        cache.row_cache.borrow().cached_visual_rows(),
     );
 }
 

@@ -1010,11 +1010,14 @@ fn a_selection_across_opening_and_body_rows_copies_each_rows_padding() {
         left_pad: 1,
         width: 10,
         rows: vec!["header".to_owned(), " body".to_owned(), " next".to_owned()],
-        document: Some(TranscriptText::from_rows(vec![
-            "header".to_owned(),
-            "body".to_owned(),
-            "next".to_owned(),
-        ])),
+        selected_rows: Some(SelectedDocumentRows::Span {
+            first_row: 0,
+            rows: vec![
+                ("header".to_owned(), None),
+                ("body".to_owned(), None),
+                ("next".to_owned(), None),
+            ],
+        }),
         ..Default::default()
     };
     let selection = drag_selection((0, 0), (1, 2));

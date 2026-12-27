@@ -81,24 +81,21 @@ impl Transcript {
         if cache.text_revision != revision.revision {
             return None;
         }
-        let (block, local) = block_at(&cache.blocks, &cache.line_starts, index)?;
-        point_at(block, local, column, revision)
+        let (block_index, local) = block_index_at(cache.blocks.len(), &cache.line_starts, index)?;
+        let mat = self.materialize_block(cache, block_index);
+        point_at(&mat, local, column, revision)
     }
 }
 
-fn block_at<'a>(
-    blocks: &'a [CachedBlock],
-    starts: &[usize],
-    row: usize,
-) -> Option<(&'a CachedBlock, usize)> {
+fn block_index_at(block_count: usize, starts: &[usize], row: usize) -> Option<(usize, usize)> {
     let index = starts
         .partition_point(|&start| start <= row)
         .checked_sub(1)?;
-    Some((blocks.get(index)?, row - starts[index]))
+    (index < block_count).then_some((index, row - starts[index]))
 }
 
 fn point_at(
-    block: &CachedBlock,
+    block: &MaterializedBlock,
     row: usize,
     column: usize,
     revision: SourceRevision,
@@ -143,9 +140,10 @@ impl RenderedTranscript<'_> {
                     .checked_sub(prefix_rows)
                     .zip(cell.column.checked_sub(text_column).map(usize::from))
                     .filter(|&(row, column)| {
-                        block_at(self.blocks, self.line_starts, row)
-                            .and_then(|(block, local)| {
-                                point_at(block, local, column, self.source_revision)
+                        block_index_at(self.blocks.len(), self.line_starts, row)
+                            .and_then(|(block_index, local)| {
+                                let mat = self.materialize_block(block_index);
+                                point_at(&mat, local, column, self.source_revision)
                             })
                             .is_some_and(|point| {
                                 point.start == source.start && point.end == source.end
@@ -160,8 +158,9 @@ impl RenderedTranscript<'_> {
     }
 
     pub(crate) fn reading_source_at(&self, row: usize) -> Option<TranscriptSourcePoint> {
-        let (block, local) = block_at(self.blocks, self.line_starts, row)?;
-        let (view, map) = block.row_mapping(local)?;
+        let (block_index, local) = block_index_at(self.blocks.len(), self.line_starts, row)?;
+        let mat = self.materialize_block(block_index);
+        let (view, map) = mat.row_mapping(local)?;
         let span = view
             .spans(map)
             .find(|span| span.copy && !span.source.is_empty())?;
@@ -182,8 +181,9 @@ impl RenderedTranscript<'_> {
             if block.text_start >= source.end {
                 break;
             }
-            for row in 0..block.mappings.len() {
-                let Some((view, map)) = block.row_mapping(row) else {
+            let mat = self.materialize_block(index);
+            for row in 0..mat.mappings.len() {
+                let Some((view, map)) = mat.row_mapping(row) else {
                     continue;
                 };
                 for span in view

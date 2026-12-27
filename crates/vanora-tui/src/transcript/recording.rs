@@ -419,6 +419,7 @@ impl Transcript {
                 is_error: false,
                 duration_ms: None,
                 awaiting_call_header: false,
+                cold_payload: None,
             },
         );
         detail_id
@@ -630,6 +631,7 @@ impl Transcript {
                         is_error: false,
                         duration_ms: None,
                         awaiting_call_header: false,
+                        cold_payload: None,
                     },
                 );
                 if !call_id.is_empty() {
@@ -683,6 +685,7 @@ impl Transcript {
                 is_error: false,
                 duration_ms: None,
                 awaiting_call_header: true,
+                cold_payload: None,
             },
         );
         self.call_detail_ids.insert(call_id, detail_id);
@@ -731,6 +734,7 @@ impl Transcript {
             let Some(detail) = self.tool_details.get_mut(&detail_id) else {
                 return false;
             };
+            detail.unpack_in_place();
             detail.streaming = false;
             detail.arguments_pending = false;
             detail.output_newlines = output.bytes().filter(|byte| *byte == b'\n').count();
@@ -823,7 +827,22 @@ impl Transcript {
         if let Some((session_id, exit_code, timed_out, failed)) = write_stdin_settlement {
             self.settle_bash_cards(&session_id, exit_code, timed_out, failed, None);
         }
+        self.compact_aged_tool_details();
         true
+    }
+
+    /// Compress aged finished tool cards (everything older than the newest
+    /// [`HOT_RECENT_TOOL_DETAILS`] cards) using fast zstd framing to keep long-turn heap bounded.
+    pub(crate) fn compact_aged_tool_details(&mut self) {
+        let cold_end = self
+            .tool_order
+            .len()
+            .saturating_sub(HOT_RECENT_TOOL_DETAILS);
+        for &detail_id in &self.tool_order[..cold_end] {
+            if let Some(detail) = self.tool_details.get_mut(&detail_id) {
+                detail.pack_cold();
+            }
+        }
     }
 
     /// A command and its earlier input or output calls can all report the same running session.
@@ -839,6 +858,9 @@ impl Transcript {
         let mut touched = Vec::new();
         for (&detail_id, detail) in &mut self.tool_details {
             if !detail.finished || !matches!(detail.name.as_str(), "bash" | "write_stdin") {
+                continue;
+            }
+            if detail.is_cold() {
                 continue;
             }
             let Some(details) = detail.result_details.as_mut() else {
@@ -929,7 +951,7 @@ impl Transcript {
     ) -> bool {
         let mut touched = Vec::new();
         for (&detail_id, detail) in &mut self.tool_details {
-            if detail.name != "agent" || !detail.finished {
+            if detail.name != "agent" || !detail.finished || detail.is_cold() {
                 continue;
             }
             let Some(details) = detail.result_details.as_mut() else {
@@ -980,7 +1002,7 @@ impl Transcript {
     ) -> bool {
         let mut touched = Vec::new();
         for (&detail_id, detail) in &mut self.tool_details {
-            if detail.name != "workflow" || !detail.finished {
+            if detail.name != "workflow" || !detail.finished || detail.is_cold() {
                 continue;
             }
             let Some(details) = detail.result_details.as_mut() else {
@@ -1292,11 +1314,13 @@ impl Transcript {
         }
         let mut detail_ids = HashMap::new();
         let mut merged_live_ids = Vec::new();
-        for (old_id, detail) in history.tool_details {
+        for (old_id, mut detail) in history.tool_details {
             if let Some(&live_id) = replayed.get(&old_id) {
                 if let Some(live_detail) = self.tool_details.get_mut(&live_id)
                     && live_detail.awaiting_call_header
                 {
+                    detail.unpack_in_place();
+                    live_detail.unpack_in_place();
                     live_detail.name = detail.name;
                     live_detail.input = detail.input;
                     if live_detail.session_command.is_none() {
@@ -1398,6 +1422,7 @@ impl Transcript {
         self.note_text_rewrite(0..0, history_text.len());
         self.drop_render_cache();
         self.rebuild_tool_order();
+        self.compact_aged_tool_details();
         anchor
     }
 

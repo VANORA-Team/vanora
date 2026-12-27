@@ -612,6 +612,7 @@ fn tool_rows(
         is_error: call.status == SubagentToolStatus::Failed,
         duration_ms: call.duration_ms,
         awaiting_call_header: false,
+        cold_payload: None,
     };
     let card = tool_card::render_card(
         &detail,

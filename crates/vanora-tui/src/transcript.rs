@@ -96,6 +96,8 @@ pub(crate) struct Transcript {
     /// The whole wrapped body of every open viewport, as its last render laid it out, for copying
     /// text selected inside it.
     pub(crate) card_viewport_rows: RefCell<HashMap<u64, Arc<Vec<Line<'static>>>>>,
+    /// Bounded unpack cache for aged finished tool cards whose payloads are zstd-compressed.
+    pub(crate) cold_tool_cache: RefCell<ColdToolCache>,
 }
 
 impl Default for Transcript {
@@ -131,6 +133,7 @@ impl Default for Transcript {
             card_viewports: BTreeMap::new(),
             focused_card: None,
             card_viewport_rows: RefCell::new(HashMap::new()),
+            cold_tool_cache: RefCell::new(ColdToolCache::default()),
         }
     }
 }

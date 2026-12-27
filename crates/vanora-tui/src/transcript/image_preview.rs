@@ -11,11 +11,13 @@ const MAX_PREVIEW_ROWS: u16 = 9;
 /// empty span before the reserved image columns and survives the card and message framing.
 const IMAGE_ROW_TAG: Modifier = Modifier::CROSSED_OUT;
 
+#[derive(Clone)]
 pub(crate) struct ImagePreview {
     label: String,
     image: Option<PreviewImage>,
 }
 
+#[derive(Clone)]
 struct PreviewImage {
     raster_index: usize,
     dimensions: (u32, u32),

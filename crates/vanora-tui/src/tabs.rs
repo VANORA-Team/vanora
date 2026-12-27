@@ -820,7 +820,12 @@ pub(crate) fn place_remote_tab(
             let position = tabs.len() - 1;
             open_search_pick(tabs, requester, position, true);
             if requester_is_active {
-                *active_tab = tabs.len() - 1;
+                if *active_tab != position
+                    && let Some(previous) = tabs.get_mut(*active_tab)
+                {
+                    evict_inactive_tab_caches(previous);
+                }
+                *active_tab = position;
             }
         }
         Err(error) => {
@@ -923,20 +928,34 @@ pub(crate) fn tab_targets(tabs: &[Tab]) -> impl Iterator<Item = (usize, Option<&
     })
 }
 
+/// Release the laid-out render rows and open card viewport row caches of a background tab.
+pub(crate) fn evict_inactive_tab_caches(tab: &mut Tab) {
+    tab.app.transcript.drop_render_cache();
+    tab.app.transcript.card_viewport_rows.borrow_mut().clear();
+}
+
 pub(crate) fn select_tab(
     tabs: &mut [Tab],
     active: &mut usize,
     index: usize,
     agent: Option<AgentKey>,
 ) {
-    let Some(tab) = tabs.get_mut(index) else {
+    if index >= tabs.len() {
         return;
-    };
-    if let Some(key) = agent {
+    }
+    if let Some(key) = &agent
+        && !tabs[index].app.agent_tabs.contains_key(key)
+    {
         // A team member may have left since the frame that supplied the hit.
-        if !tab.app.agent_tabs.contains_key(&key) {
-            return;
-        }
+        return;
+    }
+    if *active != index
+        && let Some(previous) = tabs.get_mut(*active)
+    {
+        evict_inactive_tab_caches(previous);
+    }
+    let tab = &mut tabs[index];
+    if let Some(key) = agent {
         tab.app.open_agent(key);
     } else {
         tab.app.blur_agents();

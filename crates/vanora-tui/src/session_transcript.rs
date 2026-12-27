@@ -253,6 +253,7 @@ pub(crate) fn transcript_from_entries_with_older<'a>(
             _ => {}
         }
     }
+    transcript.compact_aged_tool_details();
     (transcript, anchor_at)
 }
 

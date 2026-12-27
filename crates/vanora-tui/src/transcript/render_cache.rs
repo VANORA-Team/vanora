@@ -3,11 +3,7 @@
 use super::*;
 
 fn ends_with_blank_row(block: &CachedBlock) -> bool {
-    block
-        .content
-        .rows
-        .last()
-        .is_some_and(widgets::text::is_blank_row)
+    block.ends_with_blank_row
 }
 
 /// Whether the last transcript block before `index` (ignoring local notices, whose frame rows do
@@ -15,7 +11,7 @@ fn ends_with_blank_row(block: &CachedBlock) -> bool {
 fn accumulated_ends_with_newline_before(blocks: &[CachedBlock], index: usize) -> bool {
     blocks[..index]
         .iter()
-        .rfind(|block| !block.notice)
+        .rfind(|block| !block.is_notice())
         .is_some_and(ends_with_blank_row)
 }
 
@@ -27,7 +23,7 @@ fn notice_blocks_match(cache: &TranscriptLayout, key: &RenderKey) -> bool {
     key.notices.iter().eq(cache
         .blocks
         .iter()
-        .filter(|block| block.notice)
+        .filter(|block| block.is_notice())
         .map(|block| &block.text_start))
 }
 
@@ -68,7 +64,7 @@ impl Transcript {
         let mut rendered = String::with_capacity(self.text.len());
         let mut focused_detail_offset = None;
         let mut tool_detail_offsets = Vec::new();
-        for block in &cache.blocks {
+        for (index, block) in cache.blocks.iter().enumerate() {
             for tool in &block.tools {
                 let tool_line = line + tool.line_offset;
                 tool_detail_offsets.push((tool.id, tool_line));
@@ -76,8 +72,9 @@ impl Transcript {
                     focused_detail_offset = Some(tool_line);
                 }
             }
-            rendered.push_str(&block_text(&block.content.rows));
-            line += block.content.rows.len().saturating_sub(1);
+            let mat = self.materialize_block(cache, index);
+            rendered.push_str(&block_text(&mat.content.rows));
+            line += mat.content.rows.len().saturating_sub(1);
         }
         (rendered, focused_detail_offset, tool_detail_offsets)
     }
@@ -117,13 +114,13 @@ impl Transcript {
         let cache = cache.as_ref().expect("render cache was refreshed");
         f(&RenderedTranscript {
             source_revision: self.source_revision(),
+            transcript: self,
+            cache,
             blocks: &cache.blocks,
             line_starts: &cache.line_starts,
             plain: &cache.plain,
             tool_detail_lines: &cache.tool_detail_lines,
             user_prompt_lines: &cache.user_prompt_lines,
-            thinking_hit_lines: &cache.thinking_hit_lines,
-            summary_card_hit_lines: &cache.summary_card_hit_lines,
             focused_line: cache.focused_line,
         })
     }
@@ -260,7 +257,7 @@ impl Transcript {
     pub(crate) fn build_render_cache(&self, key: &RenderKey) -> TranscriptLayout {
         let mut state = TranscriptParseState::default();
         let notices = self.sorted_notices();
-        let blocks = self.parse_transcript_blocks_with_notices(
+        let parsed = self.parse_transcript_blocks_with_notices(
             &self.text,
             0,
             self.text.len(),
@@ -272,24 +269,31 @@ impl Transcript {
             false,
             true,
         );
+        let (blocks, materialized): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
+        // Measuring every card during a full build transiently unpacks aged cold details; clear
+        // that unpack cache so cold payloads stay compressed after the layout is built.
+        self.cold_tool_cache.borrow_mut().clear();
+        let mut row_cache = BlockRowCache::default();
+        row_cache.seed_tail(0, materialized);
         let mut cache = TranscriptLayout {
             key: key.clone(),
             revision: 0,
             consumed: self.text.len(),
-            markdown: MarkdownLayout::default(),
+            markdown: Arc::default(),
             in_markdown: false,
             in_user_message_band: false,
             carried_style: CarriedStyle::default(),
             thinking: ThinkingParsePoint::default(),
             summary_card: None,
             blocks,
+            row_cache: RefCell::new(row_cache),
             text_len: self.text.len(),
             text_revision: self.text_revision,
             line_starts: Vec::new(),
             tool_detail_lines: Vec::new(),
             user_prompt_lines: Vec::new(),
-            thinking_hit_lines: Vec::new(),
-            summary_card_hit_lines: Vec::new(),
+            thinking_hit_spans: Vec::new(),
+            summary_card_hit_spans: Vec::new(),
             focused_line: None,
             plain: RefCell::default(),
         };
@@ -312,9 +316,10 @@ impl Transcript {
             .blocks
             .partition_point(|block| block.text_start < consumed);
         cache.blocks.truncate(kept);
+        cache.row_cache.get_mut().invalidate_from(kept);
         let mut first_rebuilt = cache.blocks.len();
         let mut state = TranscriptParseState {
-            markdown: cache.markdown.clone(),
+            markdown: (*cache.markdown).clone(),
             references_changed_at: None,
             in_markdown: cache.in_markdown,
             in_user_message_band: cache.in_user_message_band,
@@ -326,7 +331,11 @@ impl Transcript {
                 cache.blocks.len(),
             ),
         };
-        let kept_notices = cache.blocks.iter().filter(|block| block.notice).count();
+        let kept_notices = cache
+            .blocks
+            .iter()
+            .filter(|block| block.is_notice())
+            .count();
         let notices = self.sorted_notices();
         let tail = self.parse_transcript_blocks_with_notices(
             &self.text,
@@ -356,6 +365,7 @@ impl Transcript {
                     .partition_point(|block| block.text_end <= start);
                 if first < kept && cache.blocks[first].text_start < consumed {
                     cache.blocks.truncate(first + 1);
+                    cache.row_cache.get_mut().invalidate_from(first + 1);
                     cache.adopt_tail_state();
                     return self.refresh_render_cache_tail(cache, key);
                 }
@@ -364,10 +374,12 @@ impl Transcript {
             return None;
         }
         let tail_was_empty = tail.is_empty();
-        cache.blocks.extend(tail);
-        if tail_was_empty && let Some(last) = cache.blocks.last_mut() {
+        let (tail_blocks, tail_mats): (Vec<_>, Vec<_>) = tail.into_iter().unzip();
+        cache.blocks.extend(tail_blocks);
+        cache.row_cache.get_mut().seed_tail(kept, tail_mats);
+        if tail_was_empty && let Some(last_index) = cache.blocks.len().checked_sub(1) {
             // Nothing follows the retained block now, so it owns the transcript's final line.
-            last.set_lines(key.width, true);
+            self.rewrap_last_block(cache, last_index, key);
             // The retained block is the rebuilt one, so the line summaries must resume there.
             first_rebuilt = first_rebuilt.saturating_sub(1);
         }
@@ -572,6 +584,7 @@ impl Transcript {
             first_rebuilt = Some(first);
             if !self.splice_reparsed_region(cache, first, end, key) {
                 cache.blocks.truncate(first + 1);
+                cache.row_cache.get_mut().invalidate_from(first + 1);
                 tail_from = Some(first);
             }
         }
@@ -603,7 +616,7 @@ impl Transcript {
         const MAX_EXTRA_BLOCKS: usize = 8;
         let state_before =
             |block: &CachedBlock, accumulated_ends_with_newline: bool| TranscriptParseState {
-                markdown: block.markdown_before.clone(),
+                markdown: (*block.markdown_before).clone(),
                 references_changed_at: None,
                 in_markdown: block.in_markdown_before,
                 in_user_message_band: block.in_user_message_band_before,
@@ -618,7 +631,7 @@ impl Transcript {
         let notices = self.sorted_notices();
         let mut notice_cursor = cache.blocks[..first]
             .iter()
-            .filter(|block| block.notice)
+            .filter(|block| block.is_notice())
             .count();
         let mut parsed: Vec<CachedBlock> = Vec::new();
         for _ in 0..=MAX_EXTRA_BLOCKS {
@@ -634,7 +647,7 @@ impl Transcript {
             }
             let notices_until_end = cache.blocks[..end]
                 .iter()
-                .filter(|block| block.notice)
+                .filter(|block| block.is_notice())
                 .count();
             let region_notices = notices.get(notice_cursor..notices_until_end).unwrap_or(&[]);
             let blocks = self.parse_transcript_blocks_with_notices(
@@ -648,11 +661,11 @@ impl Transcript {
                 false,
             );
             notice_cursor = notices_until_end;
-            parsed.extend(blocks);
+            parsed.extend(blocks.into_iter().map(|(block, _)| block));
             let next = &cache.blocks[end];
             let closed = parsed.last().is_some_and(ends_with_blank_row);
             if closed
-                && state.markdown == next.markdown_before
+                && state.markdown == *next.markdown_before
                 && state.in_markdown == next.in_markdown_before
                 && state.in_user_message_band == next.in_user_message_band_before
                 && state.carried_style == next.carried_style_before
@@ -663,6 +676,7 @@ impl Transcript {
                 cache.blocks.truncate(first);
                 cache.blocks.extend(parsed);
                 cache.blocks.extend(after);
+                cache.row_cache.get_mut().clear();
                 return true;
             }
             if !closed && let Some(open) = parsed.pop() {
@@ -671,7 +685,7 @@ impl Transcript {
                 start = open.text_start;
                 let open_starts_closed = parsed
                     .iter()
-                    .rfind(|block| !block.notice)
+                    .rfind(|block| !block.is_notice())
                     .map_or(starts_closed, ends_with_blank_row);
                 state = state_before(&open, open_starts_closed);
             } else {
@@ -682,9 +696,22 @@ impl Transcript {
         false
     }
 
+    /// Re-wraps the final block with `is_last = true` after the blocks following it disappeared.
+    fn rewrap_last_block(&self, cache: &mut TranscriptLayout, index: usize, key: &RenderKey) {
+        if cache.blocks[index].is_notice() {
+            if let Some(mat) = cache.blocks[index].notice_materialized(key.width, true) {
+                let content = mat.content;
+                let mat = cache.blocks[index].apply_wrapped(content, key.width, true);
+                cache.row_cache.get_mut().put(index, Arc::new(mat));
+            }
+            return;
+        }
+        self.rerender_cached_block(cache, index, key);
+    }
+
     /// Renders block `index` again from its own text range, with the parse state it started from.
     fn rerender_cached_block(&self, cache: &mut TranscriptLayout, index: usize, key: &RenderKey) {
-        debug_assert!(!cache.blocks[index].notice);
+        debug_assert!(!cache.blocks[index].is_notice());
         let accumulated_ends_with_newline =
             accumulated_ends_with_newline_before(&cache.blocks, index);
         let rendered =
@@ -699,9 +726,43 @@ impl Transcript {
             .tools
             .iter()
             .any(|tool| key.focused == Some(tool.id));
-        block.content = rendered.content;
         block.tools = rendered.tools;
-        block.set_lines(key.width, is_last);
+        let mat = block.apply_wrapped(rendered.content, key.width, is_last);
+        cache.row_cache.get_mut().put(index, Arc::new(mat));
+    }
+
+    /// Returns the materialized rows for `cache.blocks[index]`, hitting `cache.row_cache` first
+    /// and re-rendering the single block from `self.text` on a cache miss.
+    pub(crate) fn materialize_block(
+        &self,
+        cache: &TranscriptLayout,
+        index: usize,
+    ) -> Arc<MaterializedBlock> {
+        if let Some(mat) = cache.row_cache.borrow_mut().get(index) {
+            return mat;
+        }
+        let is_last = index + 1 == cache.blocks.len();
+        let block = &cache.blocks[index];
+        let mat = if let Some(mat) = block.notice_materialized(cache.key.width, is_last) {
+            mat
+        } else {
+            let accumulated_ends_with_newline =
+                accumulated_ends_with_newline_before(&cache.blocks, index);
+            let rendered =
+                self.render_cached_block(block, &cache.key, accumulated_ends_with_newline);
+            let (lines, line_band, mappings, links) =
+                wrap_transcript_block_lines(&rendered.content, cache.key.width, is_last);
+            MaterializedBlock {
+                content: rendered.content,
+                lines,
+                mappings,
+                links,
+                line_band,
+            }
+        };
+        let mat = Arc::new(mat);
+        cache.row_cache.borrow_mut().put(index, Arc::clone(&mat));
+        mat
     }
 
     /// One tool card as `key` shows it: expanded, collapsed, or scrolled in its viewport. A
@@ -712,6 +773,15 @@ impl Transcript {
         detail: &ToolCallDetails,
         key: &RenderKey,
     ) -> widgets::tool_card::CardRows {
+        let unpacked = if detail.is_cold() {
+            let revision = self.detail_revisions.get(&detail_id).copied().unwrap_or(0);
+            self.cold_tool_cache
+                .borrow_mut()
+                .get_or_unpack(detail_id, revision, detail)
+        } else {
+            None
+        };
+        let detail = unpacked.as_deref().unwrap_or(detail);
         let card = widgets::tool_card::render_card(
             detail,
             widgets::tool_card::CardView {
@@ -741,7 +811,7 @@ impl Transcript {
         accumulated_ends_with_newline: bool,
     ) -> RenderedCachedBlock {
         let mut state = TranscriptParseState {
-            markdown: block.markdown_before.clone(),
+            markdown: (*block.markdown_before).clone(),
             references_changed_at: None,
             in_markdown: block.in_markdown_before,
             in_user_message_band: block.in_user_message_band_before,
@@ -764,7 +834,7 @@ impl Transcript {
         let mut kind = block.kind;
         let mut streaming_tool = None;
         let mut live_bash_revision = 0;
-        for (index, parsed) in blocks.into_iter().enumerate() {
+        for (index, (parsed, mat)) in blocks.into_iter().enumerate() {
             if index == 0 {
                 kind = parsed.kind;
             }
@@ -780,7 +850,7 @@ impl Transcript {
                     ..tool
                 });
             }
-            content.append(parsed.content);
+            content.append(mat.content);
         }
         RenderedCachedBlock {
             content,
@@ -830,6 +900,7 @@ impl Transcript {
     /// Drops every cache of rendered rows, so the next frame reads the transcript again.
     pub(crate) fn drop_render_cache(&mut self) {
         self.layout.borrow_mut().take();
+        self.cold_tool_cache.borrow_mut().clear();
     }
 }
 

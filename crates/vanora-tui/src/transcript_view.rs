@@ -572,6 +572,37 @@ pub(crate) struct TranscriptAutoScroll {
     pub(crate) at: Instant,
 }
 
+/// Plain text and soft-wrap join metadata captured strictly for the rows covered by an active
+/// drag selection, avoiding full-document plain-text extraction on every selection repaint.
+pub(crate) enum SelectedDocumentRows {
+    OutOfBounds,
+    Span {
+        first_row: usize,
+        rows: Vec<(String, Option<String>)>,
+    },
+}
+
+impl SelectedDocumentRows {
+    pub(crate) fn from_lines(
+        lines: &TranscriptLines<'_>,
+        selection: &TranscriptSelection,
+        total: usize,
+    ) -> Self {
+        let (first, last) = selection.ordered();
+        if total == 0 || last.document_row >= total {
+            return Self::OutOfBounds;
+        }
+        let mut rows = Vec::with_capacity(last.document_row - first.document_row + 1);
+        for row in first.document_row..=last.document_row {
+            rows.push((text::copy_row_text(&lines.line(row)), lines.row_join(row)));
+        }
+        Self::Span {
+            first_row: first.document_row,
+            rows,
+        }
+    }
+}
+
 /// The visible transcript rows of the last painted frame, with the geometry that maps a screen
 /// cell back to the text a selection copies.
 #[derive(Default)]
@@ -593,9 +624,9 @@ pub(crate) struct TranscriptRows {
     /// Document rows before the padded body, whose own margins already align them with it; every
     /// other document row carries the window's left pad.
     pub(crate) prefix_rows: usize,
-    /// The plain text of every document row, set while a selection needs to copy rows outside the
-    /// painted window.
-    pub(crate) document: Option<TranscriptText>,
+    /// Plain text of the rows covered by the active selection, captured without scanning the
+    /// entire document.
+    pub(crate) selected_rows: Option<SelectedDocumentRows>,
     /// Source revision of the cached body this window painted.
     pub(crate) source_revision: Option<SourceRevision>,
     pub(crate) projected_selection: Option<TranscriptSelection>,
@@ -792,21 +823,26 @@ impl TranscriptRows {
                 projected.source == selection.source && selection.source.iter().any(Option::is_some)
             })
             .unwrap_or(selection);
-        match &self.document {
-            Some(document) => self.selected_document_text(selection, document),
+        match &self.selected_rows {
+            Some(SelectedDocumentRows::OutOfBounds) => None,
+            Some(SelectedDocumentRows::Span { first_row, rows }) => {
+                self.selected_span_text(selection, *first_row, rows)
+            }
             None => self.selected_window_text(selection),
         }
     }
 
-    fn selected_document_text(
+    fn selected_span_text(
         &self,
         selection: &TranscriptSelection,
-        document: &TranscriptText,
+        first_row: usize,
+        rows: &[(String, Option<String>)],
     ) -> Option<String> {
         let (first, last) = selection.ordered();
         let mut selected = Vec::with_capacity(last.document_row - first.document_row + 1);
         for document_row in first.document_row..=last.document_row {
-            let text = document.line(document_row)?;
+            let (text, join) = rows.get(document_row.checked_sub(first_row)?)?;
+            let text = text.as_str();
             let pad = usize::from(self.pad_for(document_row));
             let start = if document_row == first.document_row {
                 usize::from(first.column)
@@ -823,7 +859,7 @@ impl TranscriptRows {
             } else {
                 slice_display_columns(text, start.saturating_sub(pad), end.saturating_sub(pad))
             };
-            selected.push((text, selected_row, document.row_join(document_row)));
+            selected.push((text, selected_row, join.as_deref()));
         }
         Some(text::copied_text_with_joins(selected))
     }
@@ -964,9 +1000,9 @@ impl<'a> TranscriptLines<'a> {
         }
     }
 
-    pub(crate) fn line(&self, index: usize) -> &Line<'static> {
+    pub(crate) fn line(&self, index: usize) -> RenderedLine<'_> {
         if let Some(line) = self.prefix.get(index) {
-            return line;
+            return RenderedLine::Borrowed(line);
         }
         let index = index.saturating_sub(self.prefix.len());
         let cached_lines = self.cached.map_or(0, RenderedTranscript::line_count);
@@ -975,9 +1011,17 @@ impl<'a> TranscriptLines<'a> {
         {
             return cached.line(index);
         }
-        self.extra
-            .get(index.saturating_sub(cached_lines))
-            .unwrap_or(&widgets::text::EMPTY_LINE)
+        RenderedLine::Borrowed(
+            self.extra
+                .get(index.saturating_sub(cached_lines))
+                .unwrap_or(&widgets::text::EMPTY_LINE),
+        )
+    }
+
+    pub(crate) fn row_join(&self, index: usize) -> Option<String> {
+        let cached_index = index.checked_sub(self.prefix.len())?;
+        let cached = self.cached?;
+        (cached_index < cached.line_count()).then(|| cached.row_join(cached_index))?
     }
 }
 
@@ -993,10 +1037,6 @@ pub(crate) struct TranscriptText {
 }
 
 impl TranscriptText {
-    fn row_join(&self, index: usize) -> Option<&str> {
-        self.cached.join(index.checked_sub(self.prefix.len())?)
-    }
-
     pub(crate) fn from_lines(lines: &TranscriptLines<'_>) -> Self {
         Self {
             prefix: lines.prefix.iter().map(text::copy_row_text).collect(),
@@ -1100,12 +1140,12 @@ pub(crate) fn visible_image_preview(
     first_line: usize,
     visible_rows: usize,
 ) -> Option<ImagePreviewRow> {
-    let first = image_preview_row(lines.line(first_line))?;
+    let first = image_preview_row(&lines.line(first_line))?;
     if first.offset != 0 || first.rows > visible_rows {
         return None;
     }
     for offset in 1..first.rows {
-        if image_preview_row(lines.line(first_line + offset))
+        if image_preview_row(&lines.line(first_line + offset))
             != Some(ImagePreviewRow { offset, ..first })
         {
             return None;

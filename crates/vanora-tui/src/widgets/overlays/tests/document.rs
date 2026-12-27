@@ -9,7 +9,7 @@ fn transcript_rows(app: &App, width: usize) -> Vec<String> {
     let request = conversation_request(app, width, &key);
     app.transcript.with_rendered(&request, |rendered| {
         (0..rendered.line_count())
-            .map(|index| line_text(rendered.line(index)))
+            .map(|index| line_text(&rendered.line(index)))
             .collect()
     })
 }

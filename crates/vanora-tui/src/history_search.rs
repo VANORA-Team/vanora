@@ -661,8 +661,15 @@ pub(crate) fn open_tab(
     if tab.app.history_search.is_none() {
         return false;
     }
+    let previous_tab = *active_tab;
     tabs.push(tab);
-    *active_tab = tabs.len() - 1;
+    let new_tab = tabs.len() - 1;
+    if previous_tab != new_tab
+        && let Some(previous) = tabs.get_mut(previous_tab)
+    {
+        evict_inactive_tab_caches(previous);
+    }
+    *active_tab = new_tab;
     reset_double_key_timers(&mut tabs[*active_tab].app);
     true
 }

@@ -47,6 +47,7 @@ fn bash_detail(command: &str) -> ToolCallDetails {
         is_error: false,
         duration_ms: None,
         awaiting_call_header: false,
+        cold_payload: None,
     }
 }
 
@@ -67,6 +68,7 @@ fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
         is_error: false,
         duration_ms: None,
         awaiting_call_header: false,
+        cold_payload: None,
     }
 }
 
@@ -304,7 +306,7 @@ fn rendered_transcript_text(app: &App, width: usize) -> String {
     let request = conversation_request(app, width, &key);
     app.transcript.with_rendered(&request, |rendered| {
         (0..rendered.line_count())
-            .map(|index| line_text(rendered.line(index)))
+            .map(|index| line_text(&rendered.line(index)))
             .collect::<Vec<_>>()
             .join("\n")
     })
@@ -1347,7 +1349,7 @@ fn a_tool_card_preview_fits_the_card_and_retains_its_raster() {
         Some(ImageCellSize::default()),
         |rendered| {
             let rows = (0..rendered.line_count())
-                .filter_map(|index| image_preview_row(rendered.line(index)))
+                .filter_map(|index| image_preview_row(&rendered.line(index)))
                 .collect::<Vec<_>>();
             assert_eq!(rows.len(), 3);
             for (offset, row) in rows.into_iter().enumerate() {
@@ -1584,7 +1586,7 @@ fn assistant_text_trims_trailing_blank_rows_before_a_tool_card() {
     };
     let rows = app.transcript.with_rendered(&request, |rendered| {
         (0..rendered.line_count())
-            .map(|index| line_text(rendered.line(index)))
+            .map(|index| line_text(&rendered.line(index)))
             .collect::<Vec<_>>()
     });
     let text_index = rows
