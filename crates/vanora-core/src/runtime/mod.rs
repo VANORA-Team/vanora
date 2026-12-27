@@ -95,6 +95,7 @@ mod tool_image;
 mod tool_sampling;
 mod tool_shell;
 pub mod tools;
+pub(crate) mod vanora_message;
 mod workflow;
 pub mod workspace_resources;
 pub mod workspace_trust;

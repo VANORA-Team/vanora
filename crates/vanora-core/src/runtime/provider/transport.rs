@@ -72,7 +72,7 @@ impl ProviderResponseBody {
 
     /// Receive the next chunk of a streamed answer. It is an error when none arrives within the
     /// HTTP idle timeout, which the built-in client applies to its own responses.
-    pub(super) async fn next_streamed_chunk(&mut self, label: &str) -> Result<Option<Vec<u8>>> {
+    pub(crate) async fn next_streamed_chunk(&mut self, label: &str) -> Result<Option<Vec<u8>>> {
         let next = self.next_chunk();
         let chunk = match super::http_idle_timeout_ms() {
             0 => next.await,

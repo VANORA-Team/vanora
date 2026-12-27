@@ -123,7 +123,7 @@ fn cached_client(
 /// reqwest's own request timeout runs until the body ends, so it would cut off
 /// an answer that is still arriving. A body that stalls is left to the client's
 /// idle timeout. The flag beside the error tells whether to try again.
-pub(super) async fn await_streaming_response(
+pub(crate) async fn await_streaming_response(
     send: impl Future<Output = reqwest::Result<Response>>,
     timeout: Option<Duration>,
     label: &str,
