@@ -5420,6 +5420,7 @@ mod session_initialization_tests {
 
         assert_eq!(stats.last_cache_hit_rate, Some(80.0));
         assert_eq!(stats.token_speed.last, Some(100.0));
+        assert_eq!(stats.token_speed.last_first_token_ms, Some(1_000));
         assert_eq!(stats.token_speed.responses, 2);
         assert_eq!(stats.token_speed.tokens, 700);
         assert!((stats.token_speed.seconds - 14.0).abs() < 1e-9);

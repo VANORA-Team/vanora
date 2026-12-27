@@ -3,8 +3,9 @@
 //! The band forms the top edge of the composer's rounded frame (`╭─ left ─ gauge ─ right ─╮`),
 //! matching the framed cards used for tool calls and interaction panels. The left group names the
 //! activity, the model and its thinking level, the working directory, the git branch and background
-//! work. The right group carries the cache hit rate, how fast the model writes, and the plan quota
-//! or session spend. The token counts are on the `/session` page. The border rule between them
+//! work. The right group carries the cache hit rate, the time to first token, how fast the model
+//! writes, and the plan quota or session spend. The token counts are on the `/session` page. The
+//! border rule between them
 //! doubles as a context gauge: its filled part is the share of the context window the session
 //! uses, with the percentage riding on the boundary and the window size and compaction icon at its
 //! end.
@@ -202,6 +203,7 @@ enum SegmentKind {
     Git,
     Runs,
     Cache,
+    Ttft,
     Speed,
     Cost,
     /// The plan's remaining quota, in the spend's place.
@@ -210,9 +212,10 @@ enum SegmentKind {
 
 /// The segments a band too narrow for everything gives up, first to last. The mark and the model
 /// are never dropped; the model is shortened instead.
-const DROP_ORDER: [SegmentKind; 7] = [
+const DROP_ORDER: [SegmentKind; 8] = [
     SegmentKind::Git,
     SegmentKind::Cache,
+    SegmentKind::Ttft,
     SegmentKind::Speed,
     SegmentKind::Cost,
     SegmentKind::Quota,
@@ -445,9 +448,9 @@ fn mark_segment(app: &App, surface: Style, working_row: bool) -> Segment {
     )
 }
 
-/// The band's right group: the cache hit rate of the last request, how fast the model writes, and
-/// what the plan has left, or the session's spend when the provider reports no plan. The token
-/// counts behind them are on the `/session` page.
+/// The band's right group: the cache hit rate of the last request, time to first token, how fast
+/// the model writes, and what the plan has left, or the session's spend when the provider reports
+/// no plan. The token counts behind them are on the `/session` page.
 fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
     let muted = surface.patch(theme::fg("muted"));
     let mut segments = Vec::new();
@@ -470,6 +473,15 @@ fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
                     surface.patch(theme::fg(token)),
                     crate::format_cache_rate(rate),
                 ),
+            ],
+        ));
+    }
+    if let Some(ttft_ms) = app.token_speed.displayed_first_token_ms() {
+        segments.push(Segment::new(
+            SegmentKind::Ttft,
+            vec![
+                text::span(surface.patch(theme::fg("dim")), "ttft "),
+                text::span(muted, crate::format_ttft(ttft_ms)),
             ],
         ));
     }
@@ -826,7 +838,7 @@ fn band_target(kind: SegmentKind) -> Option<BandTarget> {
         SegmentKind::Speed => Some(BandTarget::Speed),
         SegmentKind::Quota => Some(BandTarget::Quota),
         SegmentKind::Runs => Some(BandTarget::Agents),
-        SegmentKind::Mark | SegmentKind::Git | SegmentKind::Cost => None,
+        SegmentKind::Mark | SegmentKind::Git | SegmentKind::Ttft | SegmentKind::Cost => None,
     }
 }
 
@@ -1294,8 +1306,10 @@ mod tests {
         app.context_window = Some(200_000);
         app.context_percent = Some(25.0);
         app.last_cache_hit_rate = Some(76.4);
-        // One response wrote 420 tokens in ten seconds from its first token.
-        let first_token = Instant::now();
+        // One response waited 1.2s for its first token, then wrote 420 tokens in ten seconds.
+        let started = Instant::now();
+        let first_token = started + std::time::Duration::from_millis(1_200);
+        app.token_speed.begin_request(started);
         app.token_speed.start();
         app.token_speed.first_token(first_token);
         app.token_speed
@@ -1493,6 +1507,23 @@ mod tests {
     fn a_narrow_band_shortens_the_path_then_drops_segments_then_the_provider() {
         init_test_theme();
         let app = usage_app();
+        let wide = band_text(&app, 140);
+        assert!(
+            wide.contains("cache 76.4% · ttft 1.2s · ↯ 42 tok/s · $0.250"),
+            "ttft sits immediately to the left of token speed: {wide:?}"
+        );
+        for (ms, expected) in [
+            (0, "0ms"),
+            (340, "340ms"),
+            (999, "999ms"),
+            (1_000, "1.0s"),
+            (1_240, "1.2s"),
+            (59_949, "59.9s"),
+            (59_950, "1m 00s"),
+            (75_000, "1m 15s"),
+        ] {
+            assert_eq!(crate::format_ttft(ms), expected, "for {ms}ms");
+        }
         for width in (30..=120).rev() {
             let text = band_text(&app, width);
             let provider = text.contains("(anthropic)");
@@ -1500,6 +1531,12 @@ mod tests {
                 assert!(
                     !text.contains("/work/vanora"),
                     "the path's head goes before the cache rate: {text:?}"
+                );
+            }
+            if !text.contains("↯ 42 tok/s") {
+                assert!(
+                    !text.contains("ttft 1.2s"),
+                    "ttft drops before token speed: {text:?}"
                 );
             }
             if text.contains("$0.250") {

@@ -303,11 +303,13 @@ fn a_resumed_session_shows_its_saved_cache_rate_and_speed_at_once() {
     let mut app = test_app();
     assert_eq!(app.last_cache_hit_rate, None);
     assert_eq!(app.token_speed.last, None);
+    assert_eq!(app.token_speed.last_first_token_ms, None);
     app.handle_worker_event(UiEvent::SessionStats(Some(
         vanora_core::runtime::SessionStatsSnapshot {
             last_cache_hit_rate: Some(64.0),
             token_speed: vanora_core::runtime::SessionTokenSpeed {
                 last: Some(48.0),
+                last_first_token_ms: Some(850),
                 tokens: 1_200,
                 seconds: 30.0,
                 responses: 3,
@@ -317,6 +319,7 @@ fn a_resumed_session_shows_its_saved_cache_rate_and_speed_at_once() {
     )));
     assert_eq!(app.last_cache_hit_rate, Some(64.0));
     assert_eq!(app.token_speed.last, Some(48.0));
+    assert_eq!(app.token_speed.last_first_token_ms, Some(850));
 
     // A new session with nothing saved leaves what this tab measured.
     app.handle_worker_event(UiEvent::SessionStats(Some(
@@ -324,6 +327,7 @@ fn a_resumed_session_shows_its_saved_cache_rate_and_speed_at_once() {
     )));
     assert_eq!(app.last_cache_hit_rate, Some(64.0));
     assert_eq!(app.token_speed.last, Some(48.0));
+    assert_eq!(app.token_speed.last_first_token_ms, Some(850));
 }
 
 #[test]
@@ -438,22 +442,47 @@ fn idle_background_approval_survives_turn_end_and_returns_to_editing() {
 fn each_finished_response_updates_the_token_speed() {
     let mut app = test_app();
     app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::TurnStart { turn: 1 });
     app.handle_agent_event(AgentEvent::MessageStart {
         message: json!({"role": "assistant", "content": []}),
     });
-    // The response's first token came ten seconds before it ended.
+    // Live TTFT becomes visible immediately when the first token arrives.
     app.token_speed
         .first_token(Instant::now() - std::time::Duration::from_secs(10));
+    assert!(
+        app.token_speed.displayed_first_token_ms().is_some(),
+        "ttft should display as soon as the first token arrives"
+    );
     app.handle_agent_event(AgentEvent::MessageEnd {
         message: json!({
             "role": "assistant",
             "content": [{"type": "text", "text": "done"}],
             "stopReason": "toolUse",
+            "firstTokenMs": 1250,
             "usage": {"input": 1000, "output": 420, "cacheRead": 0, "cacheWrite": 0},
         }),
     });
     let speed = app.token_speed.last.expect("the response is timed");
     assert!((40.0..=42.0).contains(&speed), "{speed}");
+    assert_eq!(app.token_speed.last_first_token_ms, Some(1_250));
+
+    // A failed response discards any pending measurement and keeps the previous TTFT.
+    app.handle_agent_event(AgentEvent::TurnStart { turn: 2 });
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    });
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "partial".to_owned(),
+    });
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: json!({
+            "role": "assistant",
+            "content": [],
+            "stopReason": "error",
+            "firstTokenMs": 50,
+        }),
+    });
+    assert_eq!(app.token_speed.displayed_first_token_ms(), Some(1_250));
 }
 
 /// A cancelled run ends with an aborted turn and no `agent_end`; the tab

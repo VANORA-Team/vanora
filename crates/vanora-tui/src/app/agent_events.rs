@@ -122,31 +122,87 @@ pub(crate) struct RetryStatus {
 /// A response that streams for less than this is too short to time: its speed would be noise.
 const MIN_TIMED_STREAM: Duration = Duration::from_millis(200);
 
-/// How fast the model writes: output tokens per second, from a response's first streamed token to
-/// the end of its stream. The wait before the first token is the provider's latency, not the
-/// writing speed, and the tools a response calls run after its stream ends, so neither counts.
+/// How fast the model writes and responds: time to first token from the start of a request to its
+/// first streamed token, and output tokens per second from that first token to the end of the
+/// stream. The wait before the first token is reported separately as TTFT rather than diluting the
+/// writing speed, and tool calls run after the stream ends so neither counts toward writing time.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct TokenSpeed {
+    /// When the current model request started waiting for its first token.
+    request_started_at: Option<Instant>,
     /// When the response streaming now sent its first token.
     first_token_at: Option<Instant>,
+    /// Time to first token measured for the response currently streaming, committed when it ends.
+    pending_first_token_ms: Option<u64>,
+    /// The last completed response's time to first token, in milliseconds.
+    pub(crate) last_first_token_ms: Option<u64>,
     /// The last timed response's speed.
     pub(crate) last: Option<f64>,
 }
 
 impl TokenSpeed {
-    /// A new response stream begins; its clock starts with its first token.
-    pub(crate) fn start(&mut self) {
+    /// A new model turn starts waiting for the provider's first token.
+    pub(crate) fn begin_request(&mut self, now: Instant) {
+        self.request_started_at = Some(now);
         self.first_token_at = None;
+        self.pending_first_token_ms = None;
     }
 
-    /// The stream sent content at `now`; the first time, the response's clock starts.
+    /// Refines the request start timestamp right as the runtime dispatches the provider request,
+    /// after any pre-turn hooks complete and before the first token arrives.
+    pub(crate) fn mark_request_dispatched(&mut self, now: Instant) {
+        if self.request_started_at.is_some() && self.first_token_at.is_none() {
+            self.request_started_at = Some(now);
+        }
+    }
+
+    /// A new response stream begins; its writing clock starts with its first token without
+    /// discarding the earlier request-start timestamp used to measure TTFT.
+    pub(crate) fn start(&mut self) {
+        self.first_token_at = None;
+        self.pending_first_token_ms = None;
+    }
+
+    /// The stream sent content at `now`; the first time, the writing clock starts and live TTFT is
+    /// recorded while the response streams.
     pub(crate) fn first_token(&mut self, now: Instant) {
-        self.first_token_at.get_or_insert(now);
+        if self.first_token_at.is_none() {
+            self.first_token_at = Some(now);
+            if let Some(started) = self.request_started_at.take() {
+                let ms = now
+                    .saturating_duration_since(started)
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                self.pending_first_token_ms = Some(ms);
+            }
+        }
+    }
+
+    /// Commits the Core's authoritative `firstTokenMs` (or the live measurement when absent) when
+    /// a response completes normally.
+    pub(crate) fn commit_first_token_ms(&mut self, reported_ms: Option<u64>) {
+        self.request_started_at = None;
+        let pending = self.pending_first_token_ms.take();
+        if let Some(ms) = reported_ms.or(pending) {
+            self.last_first_token_ms = Some(ms);
+        }
+    }
+
+    /// Discards any in-flight measurement for a failed, retried, or cancelled response while
+    /// preserving the last completed response's TTFT and writing speed.
+    pub(crate) fn abort(&mut self) {
+        self.request_started_at = None;
+        self.first_token_at = None;
+        self.pending_first_token_ms = None;
     }
 
     /// The stream ended at `now` with `output_tokens` written: the response is timed when it
     /// streamed long enough to time.
     pub(crate) fn finish(&mut self, output_tokens: u64, now: Instant) {
+        self.request_started_at = None;
+        if let Some(ms) = self.pending_first_token_ms.take() {
+            self.last_first_token_ms = Some(ms);
+        }
         let Some(first) = self.first_token_at.take() else {
             return;
         };
@@ -157,15 +213,37 @@ impl TokenSpeed {
         self.last = Some(output_tokens as f64 / elapsed.as_secs_f64());
     }
 
-    /// Takes the last speed the session saved with its responses, so a resumed session shows it
-    /// before its next message. A session with no timed response leaves the live measurement
-    /// alone.
+    /// The TTFT the status band should show: the live response's TTFT as soon as its first token
+    /// arrives, otherwise the last completed response's TTFT.
+    pub(crate) fn displayed_first_token_ms(&self) -> Option<u64> {
+        self.pending_first_token_ms.or(self.last_first_token_ms)
+    }
+
+    /// Takes the last speed and TTFT the session saved with its responses, so a resumed session
+    /// shows them before its next message. A session with nothing saved leaves the live
+    /// measurements alone.
     pub(crate) fn adopt(&mut self, saved: &vanora_core::runtime::SessionTokenSpeed) {
+        if let Some(first_token_ms) = saved.last_first_token_ms {
+            self.last_first_token_ms = Some(first_token_ms);
+        }
         if saved.responses == 0 {
             return;
         }
         self.last = saved.last.or(self.last);
     }
+}
+
+/// Time to first token the way the band prints it: `340ms` under a second, `1.2s` under a minute,
+/// then `1m 05s`.
+pub(crate) fn format_ttft(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let tenths = (ms + 50) / 100;
+    if tenths < 600 {
+        return format!("{}.{}s", tenths / 10, tenths % 10);
+    }
+    crate::widgets::status_line::format_elapsed((ms + 500) / 1_000)
 }
 
 /// A token speed the way the band prints it: `42 tok/s`, with a decimal below ten.
@@ -424,6 +502,7 @@ impl App {
         self.finish_assistant_markdown();
         self.closed_streaming_text.clear();
         self.transcript.clear_streaming_tool_calls();
+        self.token_speed.abort();
     }
 
     pub(crate) fn handle_agent_event(&mut self, event: AgentEvent) {
@@ -506,12 +585,18 @@ impl App {
                         }
                         // A finished response is timed now, before the tools it
                         // calls run; a failed or interrupted one is not.
-                        if !matches!(message["stopReason"].as_str(), Some("error" | "aborted"))
-                            && let Some(usage) = message
+                        if matches!(message["stopReason"].as_str(), Some("error" | "aborted")) {
+                            self.token_speed.abort();
+                        } else {
+                            self.token_speed.commit_first_token_ms(
+                                message.get("firstTokenMs").and_then(Value::as_u64),
+                            );
+                            if let Some(usage) = message
                                 .get("usage")
                                 .and_then(crate::remote_events::pi_usage)
-                        {
-                            self.token_speed.finish(usage.output_tokens, Instant::now());
+                            {
+                                self.token_speed.finish(usage.output_tokens, Instant::now());
+                            }
                         }
                         let text = message
                             .get("content")
@@ -579,6 +664,7 @@ impl App {
                     self.transcript.restore_live_bash_marker();
                     self.assistant_needs_spacer = true;
                 }
+                self.token_speed.abort();
                 self.start_retry_status(attempt, max_attempts, delay_ms);
                 self.follow_stream_output();
             }
@@ -602,6 +688,7 @@ impl App {
                 // for what happens within the turn.
                 self.turn_open = true;
                 self.turns_since_message = self.turns_since_message.saturating_add(1);
+                self.token_speed.begin_request(Instant::now());
                 self.status.clear();
             }
             AgentEvent::TextDelta { text } => {
@@ -728,6 +815,9 @@ impl App {
                 tokens,
                 context_window,
             } if context_window > 0 => {
+                if self.turn_open {
+                    self.token_speed.mark_request_dispatched(Instant::now());
+                }
                 self.context_window = Some(context_window);
                 self.context_percent = Some(tokens as f64 / context_window as f64 * 100.0);
             }
@@ -861,6 +951,7 @@ impl App {
             AgentEvent::AgentError { message } => {
                 self.notification_error = Some(message);
                 self.turn_open = false;
+                self.token_speed.abort();
                 self.finish_thinking_response();
                 self.finish_assistant_markdown();
                 self.closed_streaming_text.clear();
@@ -981,8 +1072,11 @@ impl App {
                 self.reasoning_deadline_ms = Some(*deadline_ms);
                 return;
             }
-            AssistantStreamEvent::Start | AssistantStreamEvent::Error { .. } => {
+            AssistantStreamEvent::Start => {
                 self.token_speed.start();
+            }
+            AssistantStreamEvent::Error { .. } => {
+                self.token_speed.abort();
             }
             AssistantStreamEvent::Done { usage, .. } => {
                 if let Some(usage) = usage {

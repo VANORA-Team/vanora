@@ -278,6 +278,9 @@ pub struct SessionTokenSpeed {
     /// The last timed response's speed, in output tokens per second.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<f64>,
+    /// The last response's time to first token, in milliseconds after the request started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_first_token_ms: Option<u64>,
     /// The output tokens of every timed response.
     pub tokens: u64,
     /// The writing time of every timed response, in seconds.
@@ -298,6 +301,9 @@ impl SessionTokenSpeed {
         duration_ms: u64,
         first_token_ms: Option<u64>,
     ) {
+        if let Some(ms) = first_token_ms {
+            self.last_first_token_ms = Some(ms);
+        }
         let writing_ms = duration_ms.saturating_sub(first_token_ms.unwrap_or(0));
         if output_tokens == 0 || writing_ms < MIN_TIMED_RESPONSE_MS {
             return;
