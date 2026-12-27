@@ -147,7 +147,9 @@ where
 {
     // An inline request must already fit when it reaches the server. Changing
     // models can require a conversion even with automatic compaction disabled.
-    let threshold = if enabled && inline_threshold(provider, settings, trigger_percent).is_none() {
+    let threshold = if enabled
+        && inline_threshold(provider, settings, trigger_percent, request_options).is_none()
+    {
         compaction_threshold(provider.context_window(), settings, trigger_percent)
     } else {
         let view = ContextView::new(messages, provider.history_identity(), excluded_messages);
@@ -345,12 +347,13 @@ pub(super) fn inline_threshold(
     provider: &ProviderClient,
     settings: super::CompactionSettings,
     trigger_percent: Option<u8>,
+    request_options: &ProviderRequestOptions,
 ) -> Option<u64> {
     // The Responses API accepts thresholds starting at 1,000 tokens. Keep the
     // existing threshold check for a smaller configured value.
     const MIN_INLINE_THRESHOLD: u64 = 1_000;
     let threshold = compaction_threshold(provider.context_window(), settings, trigger_percent);
-    (threshold >= MIN_INLINE_THRESHOLD && provider.supports_inline_compaction())
+    (threshold >= MIN_INLINE_THRESHOLD && provider.supports_inline_compaction(request_options))
         .then_some(threshold)
 }
 

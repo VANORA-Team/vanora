@@ -372,15 +372,17 @@ directory for configuration, credentials, and sessions.
   field across user and project layers). In a small context window the defaults
   for both are limited to a quarter of the window each. The same limit applies
   to your own values when they add up to the whole window or more.
-- **Native compaction** saves encrypted checkpoints. Codex always supports it.
-  On Vanora API, the selected Responses model must list `openai-response-compact`
-  under `supported_endpoint_types` in `/v1/config`. When you switch models,
-  manual and automatic compaction follow the new model's capabilities.
-  Codex and eligible models that accept mid-conversation system messages use a
-  separate `compaction_trigger` request. Other eligible models also support
-  inline compaction through `context_management`. Manual compaction and
-  overflow recovery use a separate request. Vanora uses a text summary for
-  custom instructions or when native compaction is unavailable or fails.
+- **Native compaction** saves server checkpoints. Codex (`openai-codex`)
+  always supports it via its `compaction_trigger` flow. Vanora API
+  (`vanora-message`) always supports unified server compaction through
+  `options.compaction` (`inline` and `explicit`) and `compactionCheckpoint`
+  replay. Public OpenAI Responses (`https://api.openai.com/v1` with an `sk-`
+  API key on GPT-5.2+ and GPT-6+ models, or custom Responses endpoints with
+  `compat.supportsServerCompaction: true`) supports inline compaction through
+  `context_management` and standalone compaction through
+  `POST /v1/responses/compact`. Manual compaction and overflow recovery use a
+  separate request. Vanora falls back to a local text summary for custom
+  instructions or when server compaction is unavailable or fails.
 - **Switching models after native compaction.** If the new model cannot reuse
   the latest encrypted checkpoint, Vanora asks the original model to turn its
   checkpoint into a text summary. If that fails, the selected model summarizes

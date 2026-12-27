@@ -84,25 +84,30 @@ impl OpenAiProvider {
             .unwrap_or(&self.api_key)
     }
 
-    pub(super) fn supports_server_compaction(&self) -> bool {
-        self.compat
+    pub(super) fn supports_server_compaction(&self, options: &ProviderRequestOptions) -> bool {
+        if let Some(explicit) = self
+            .compat
             .as_ref()
             .and_then(|compat| compat.get("supportsServerCompaction"))
             .and_then(Value::as_bool)
-            == Some(true)
+        {
+            return explicit;
+        }
+        // Public OpenAI Responses supports server-side compaction (inline
+        // `context_management` and standalone `POST /v1/responses/compact`)
+        // for GPT-5.2+ and GPT-6+ models authenticated with an API key.
+        self.provider == "openai"
+            && self.base_url.trim_end_matches('/') == "https://api.openai.com/v1"
+            && self.request_api_key(options).starts_with("sk-")
+            && openai_model_supports_responses_compaction(&self.model)
     }
 
-    pub(super) fn supports_inline_compaction(&self) -> bool {
-        self.supports_server_compaction()
+    pub(super) fn supports_inline_compaction(&self, options: &ProviderRequestOptions) -> bool {
+        self.supports_server_compaction(options)
             && !self.inline_compaction_rejected.load(Ordering::Relaxed)
-            && !self
-                .compat
-                .as_ref()
-                .and_then(|compat| compat.get("supportsMidConvoSystemMessages"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
     }
 
+    /// Run OpenAI's official standalone compaction endpoint (`POST /v1/responses/compact`).
     pub(super) async fn compact_context(
         &self,
         messages: &[Message],
@@ -110,46 +115,96 @@ impl OpenAiProvider {
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
     ) -> Result<ServerCompaction> {
-        // Compact the complete input without replacing the conversation's
-        // WebSocket continuation with a compaction-only response.
-        let options = ProviderRequestOptions {
-            responses_compaction: Some(ResponsesCompactionMode::Explicit),
-            transport: Some(super::PreferredTransport::Sse),
-            temperature: None,
-            max_tokens: None,
-            sampling_params: None,
-            tool_choice: None,
-            ..options.clone()
+        let api_key = self.request_api_key(options);
+        if api_key.is_empty() && !has_nonempty_responses_auth_header(options) {
+            bail!("No API key for provider: {}", self.provider);
+        }
+        if !self.supports_server_compaction(options) {
+            bail!("OpenAI server compaction is unavailable for this model or credential");
+        }
+        let rendered = self.render_responses_input(messages, system, tools, options, false)?;
+        let mut request_body = json!({
+            "model": self.model,
+            "input": rendered.input,
+        });
+        if !system.is_empty() {
+            request_body["instructions"] = json!(system);
+        }
+        let endpoint = format!(
+            "{}/responses/compact",
+            super::resolve_cloudflare_placeholders(&self.base_url, options.env.as_ref())
+        );
+        let call_context = crate::runtime::provider::ProviderCallContext {
+            provider: self.provider.clone(),
+            api: "openai-responses".to_owned(),
+            model: self.model.clone(),
         };
-        let completion = self
-            .complete_with_stream_events(
-                messages,
-                system,
-                tools,
-                &options,
-                &ResponseInterrupt::default(),
-                &mut |_| Ok(()),
-                &mut |_| Ok(()),
-            )
-            .await?;
-        if completion.stop_reason.as_deref() != Some("stop") {
+        crate::runtime::provider::request::apply_on_payload_hook(
+            options.on_payload.as_ref(),
+            &mut request_body,
+            &call_context,
+        )
+        .await?;
+        super::cache_trace::request(options, &call_context, &request_body);
+        let mut headers = responses_headers(ResponsesHeadersParams {
+            provider: &self.provider,
+            base_url: &self.base_url,
+            model_headers: &self.model_headers,
+            compat: self.compat.as_ref(),
+            identity: options.identity.as_ref(),
+            options,
+            api_key,
+            messages,
+        })?;
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        if options
+            .signal
+            .as_ref()
+            .is_some_and(crate::runtime::CancellationToken::is_cancelled)
+        {
+            bail!("OpenAI Responses compaction request was aborted");
+        }
+        let body =
+            serde_json::to_vec(&request_body).context("encode OpenAI Responses compact request")?;
+        let mut response =
+            send_responses_request(&self.client, &endpoint, &headers, &body, options).await?;
+        if !response.is_success() {
+            let status = response.status();
+            let err_body = response.read_all_body(options.signal.as_ref()).await?;
             bail!(
-                "Responses compaction failed: {}",
-                completion
-                    .error_message
-                    .as_deref()
-                    .unwrap_or("response did not complete")
+                "{}",
+                format_responses_http_error(&self.provider, status, &err_body)
             );
         }
-        let checkpoint = completion
-            .responses_compaction
-            .context("Responses compaction returned no checkpoint")?;
+        if let Some(on_response) = &options.on_response {
+            let response_metadata = response.metadata();
+            on_response(&response_metadata, &call_context).await?;
+        }
+        let raw_body = response.read_all_body(options.signal.as_ref()).await?;
+        let payload: Value =
+            serde_json::from_str(&raw_body).context("parse OpenAI Responses compact response")?;
+        let response_id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .context("OpenAI Responses compaction returned no response ID")?
+            .to_owned();
+        let compaction_item = payload
+            .get("output")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .rev()
+                    .find(|item| crate::runtime::model::is_server_compaction_item(item))
+            })
+            .cloned()
+            .context("OpenAI Responses compaction returned no checkpoint")?;
+        let usage = payload.get("usage").and_then(openai_responses_usage);
         Ok(ServerCompaction {
-            compaction_item: checkpoint.item,
-            response_id: completion
-                .response_id
-                .context("Responses compaction returned no response ID")?,
-            usage: completion.usage,
+            compaction_item,
+            response_id,
+            usage,
         })
     }
 
@@ -242,193 +297,11 @@ impl OpenAiProvider {
             api_key,
             options.api_key.is_some() || !self.api_key.is_empty(),
         );
-        let supports_openai_grammar_tools = self
-            .compat
-            .as_ref()
-            .and_then(|compat| compat.get("supportsOpenAIGrammarTools"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let grammar_tool_input_properties =
-            resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
-        let configuration_update_effort = self.configuration_update_effort(options);
-        let supports_persistent = self.supports_persistent();
-        let default_level = self.default_non_persistent_level();
-        let is_persistent = self.supports_reasoning
-            && requested_reasoning_effort(
-                options,
-                self.thinking_level_map.as_ref(),
-                supports_persistent,
-                default_level,
-            )
-            .as_deref()
-                == Some("persistent");
-        // Replaying a Persistent prefix after turning it off requires an explicit
-        // switch back to fixed effort. Side questions cannot use the hosted clock.
-        let replay_persistent = is_persistent
-            || (configuration_update_effort.is_some()
-                && options.tool_choice != Some(ToolChoice::None)
-                && supports_persistent);
-        let replay_messages = prepare_responses_messages(messages);
-        let supports_images = self.model_record.as_ref().is_some_and(|record| {
-            record
-                .capabilities
-                .input_modalities
-                .iter()
-                .any(|modality| modality == "image")
-        });
-        let grammar_call_ids = grammar_call_ids(
-            &self.provider,
-            replay_messages.iter().map(|message| &**message),
-            &grammar_tool_input_properties,
+        let mut rendered = self.render_responses_input(messages, system, tools, options, true)?;
+        let effort_baseline = request_effort_baseline(
+            &mut rendered.input,
+            rendered.configuration_update_effort.as_deref(),
         );
-        let instruction_role = if self.supports_reasoning
-            && self
-                .compat
-                .as_ref()
-                .and_then(|compat| compat.get("supportsDeveloperRole"))
-                .and_then(Value::as_bool)
-                != Some(false)
-        {
-            "developer"
-        } else {
-            "system"
-        };
-        let mut input = Vec::with_capacity(replay_messages.len() + 1);
-        if !system.is_empty() {
-            input.push(json!({"role": instruction_role, "content": system}));
-        }
-        let mut message_index = 0;
-        let mut initial_tools_index = 0;
-        for message in &replay_messages {
-            let message: &Message = message;
-            if let Some(checkpoint) = server_compaction_checkpoint(message) {
-                if checkpoint.provider == self.provider
-                    && checkpoint.api == "openai-responses"
-                    && checkpoint.model == self.model
-                {
-                    input.push(checkpoint.compaction_item);
-                    // A public Responses checkpoint replaces earlier tool
-                    // declarations. Restore the loadout before replaying its suffix.
-                    if self.provider == "openai" {
-                        initial_tools_index = input.len();
-                    }
-                }
-                continue;
-            }
-            match message {
-                Message::Developer { text, .. } => {
-                    input.push(json!({
-                        "role": instruction_role,
-                        "content": [{"type": "input_text", "text": text}]
-                    }));
-                }
-                Message::User(content)
-                | Message::UserAt { text: content, .. }
-                | Message::Notification { text: content, .. } => {
-                    input.push(json!({
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": message.text_for_provider(content)}]
-                    }));
-                }
-                Message::UserWithImages { text, images, .. } => {
-                    let mut content = Vec::new();
-                    if !text.is_empty() {
-                        content.push(json!({"type": "input_text", "text": text}));
-                    }
-                    if supports_images {
-                        content.extend(images.iter().map(|image| {
-                            json!({
-                                "type": "input_image",
-                                "detail": "auto",
-                                "image_url": image.data_url(),
-                            })
-                        }));
-                    } else if !images.is_empty() && text != NON_VISION_USER_IMAGE_PLACEHOLDER {
-                        // Pi's transform-messages.ts replaces each contiguous image run with one
-                        // text block for models that do not accept image input.
-                        content.push(json!({
-                            "type": "input_text",
-                            "text": NON_VISION_USER_IMAGE_PLACEHOLDER
-                        }));
-                    }
-                    if content.is_empty() {
-                        continue;
-                    }
-                    input.push(json!({"role": "user", "content": content}));
-                }
-                Message::Assistant {
-                    text,
-                    tool_calls,
-                    replay,
-                    ..
-                } => {
-                    let mut assistant_items =
-                        response_assistant_input_items(ResponseAssistantInputItemsParams {
-                            message_index,
-                            text,
-                            tool_calls,
-                            replay: replay.as_deref(),
-                            provider: &self.provider,
-                            api: "openai-responses",
-                            model: &self.model,
-                            grammar_tool_input_properties: &grammar_tool_input_properties,
-                        })?;
-                    // A refreshed gateway catalog can revoke an existing model's clock.
-                    if !replay_persistent
-                        && replay
-                            .as_ref()
-                            .is_some_and(|m| !m.responses_timing.is_empty())
-                    {
-                        assistant_items.retain(|item| !is_timing_item(item));
-                    }
-                    // convertResponsesMessages skips empty assistant projections before
-                    // incrementing its fallback message ID index.
-                    if assistant_items.is_empty() {
-                        continue;
-                    }
-                    if configuration_update_effort.is_some()
-                        && let Some(previous_effort) = replay.as_ref().and_then(|replay| {
-                            (replay.provider == self.provider
-                                && replay.api == "openai-responses"
-                                && replay.model == self.model)
-                                .then_some(replay.provider_thinking_level.as_deref())
-                                .flatten()
-                                .filter(|level| *level != "persistent" || replay_persistent)
-                        })
-                    {
-                        input.push(json!({
-                            "type": "configuration_update",
-                            "reasoning": responses_reasoning(previous_effort)
-                        }));
-                    }
-                    input.extend(assistant_items);
-                }
-                Message::ToolResult {
-                    id,
-                    content,
-                    replay,
-                    ..
-                } => {
-                    // Responses tool outputs use call_id; the optional output-item ID is
-                    // carried only on the preceding function_call item.
-                    let (call_id, _) = split_responses_tool_call_id(&self.provider, id);
-                    let item_type = if grammar_call_ids.contains(call_id) {
-                        "custom_tool_call_output"
-                    } else {
-                        "function_call_output"
-                    };
-                    input.push(json!({
-                        "type": item_type,
-                        "call_id": normalize_responses_id(call_id),
-                        "output": response_tool_result_output(content, replay.as_deref(), supports_images)
-                    }));
-                }
-                Message::Archived(_) => {}
-            }
-            message_index += 1;
-        }
-        let effort_baseline =
-            request_effort_baseline(&mut input, configuration_update_effort.as_deref());
 
         let supports_strict_mode = self
             .compat
@@ -440,49 +313,50 @@ impl OpenAiProvider {
             provider: &self.provider,
             model: &self.model,
             compat: self.compat.as_ref(),
-            instruction_role,
+            instruction_role: rendered.instruction_role,
             options: super::openai::ResponsesToolOptions {
                 supports_strict_mode: supports_strict_mode.unwrap_or(false),
-                supports_openai_grammar_tools,
+                supports_openai_grammar_tools: rendered.supports_openai_grammar_tools,
                 default_strict_marker: send_strict_marker.then_some(json!(false)),
             },
         }
         .render(
-            &mut input,
-            initial_tools_index,
+            &mut rendered.input,
+            rendered.initial_tools_index,
             messages,
             tools,
             options.mid_convo.as_deref(),
         )?;
         // A replay can start in one mode and switch in either direction. A clock
         // must be present for each Persistent segment, including the baseline.
-        let includes_persistent = is_persistent
+        let includes_persistent = rendered.is_persistent
             || effort_baseline.as_deref() == Some("persistent")
-            || input.iter().any(|item| {
+            || rendered.input.iter().any(|item| {
                 item["type"] == "configuration_update"
                     && item["reasoning"]["experimental"]["persistent"].is_object()
             });
         if includes_persistent {
             tool_definitions.push(json!({"type":"clock"}));
         }
-        if options.responses_compaction == Some(ResponsesCompactionMode::Explicit)
-            && self.supports_server_compaction()
-        {
-            input.push(json!({"type": "compaction_trigger"}));
-        }
         let mut request_body = json!({
             "model": self.model,
-            "input": input,
+            "input": rendered.input,
             "stream": true,
             // Cached WebSocket continuations are scoped to a live socket even with storage disabled.
             "store": false
         });
         if let Some(ResponsesCompactionMode::Inline { threshold }) = options.responses_compaction
-            && self.supports_inline_compaction()
+            && self.supports_inline_compaction(options)
+            && !is_chatgpt_sign_in
         {
             request_body["context_management"] =
                 json!([{"type": "compaction", "compact_threshold": threshold}]);
         }
+        let grammar_tool_input_properties = rendered.grammar_tool_input_properties;
+        let configuration_update_effort = rendered.configuration_update_effort;
+        let supports_persistent = rendered.supports_persistent;
+        let default_level = rendered.default_level;
+        let message_index = rendered.message_index;
         if !tool_definitions.is_empty() {
             request_body["tools"] = Value::Array(tool_definitions);
         }
@@ -706,6 +580,242 @@ impl OpenAiProvider {
         let mut completion = stream.finish().completion;
         completion.provider_thinking_level = configuration_update_effort;
         Ok(completion)
+    }
+
+    fn render_responses_input(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        embed_system_in_input: bool,
+    ) -> Result<RenderedResponsesInput> {
+        let supports_openai_grammar_tools = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.get("supportsOpenAIGrammarTools"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let grammar_tool_input_properties =
+            resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
+        let configuration_update_effort = self.configuration_update_effort(options);
+        let supports_persistent = self.supports_persistent();
+        let default_level = self.default_non_persistent_level();
+        let is_persistent = self.supports_reasoning
+            && requested_reasoning_effort(
+                options,
+                self.thinking_level_map.as_ref(),
+                supports_persistent,
+                default_level,
+            )
+            .as_deref()
+                == Some("persistent");
+        // Replaying a Persistent prefix after turning it off requires an explicit
+        // switch back to fixed effort. Side questions cannot use the hosted clock.
+        let replay_persistent = is_persistent
+            || (configuration_update_effort.is_some()
+                && options.tool_choice != Some(ToolChoice::None)
+                && supports_persistent);
+        let replay_messages = prepare_responses_messages(messages);
+        let supports_images = self.model_record.as_ref().is_some_and(|record| {
+            record
+                .capabilities
+                .input_modalities
+                .iter()
+                .any(|modality| modality == "image")
+        });
+        let grammar_call_ids = grammar_call_ids(
+            &self.provider,
+            replay_messages.iter().map(|message| &**message),
+            &grammar_tool_input_properties,
+        );
+        let instruction_role = if self.supports_reasoning
+            && self
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.get("supportsDeveloperRole"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        {
+            "developer"
+        } else {
+            "system"
+        };
+        let mut input = Vec::with_capacity(replay_messages.len() + 1);
+        if embed_system_in_input && !system.is_empty() {
+            input.push(json!({"role": instruction_role, "content": system}));
+        }
+        let mut message_index = 0;
+        let mut initial_tools_index = 0;
+        for message in &replay_messages {
+            let message: &Message = message;
+            if let Some(checkpoint) = server_compaction_checkpoint(message) {
+                if checkpoint.provider == self.provider
+                    && checkpoint.api == "openai-responses"
+                    && checkpoint.model == self.model
+                {
+                    input.push(checkpoint.compaction_item);
+                    // A public Responses checkpoint replaces earlier tool
+                    // declarations. Restore the loadout before replaying its suffix.
+                    if self.provider == "openai" {
+                        initial_tools_index = input.len();
+                    }
+                }
+                continue;
+            }
+            match message {
+                Message::Developer { text, .. } => {
+                    input.push(json!({
+                        "role": instruction_role,
+                        "content": [{"type": "input_text", "text": text}]
+                    }));
+                }
+                Message::User(content)
+                | Message::UserAt { text: content, .. }
+                | Message::Notification { text: content, .. } => {
+                    input.push(json!({
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": message.text_for_provider(content)}]
+                    }));
+                }
+                Message::UserWithImages { text, images, .. } => {
+                    let mut content = Vec::new();
+                    if !text.is_empty() {
+                        content.push(json!({"type": "input_text", "text": text}));
+                    }
+                    if supports_images {
+                        content.extend(images.iter().map(|image| {
+                            json!({
+                                "type": "input_image",
+                                "detail": "auto",
+                                "image_url": image.data_url(),
+                            })
+                        }));
+                    } else if !images.is_empty() && text != NON_VISION_USER_IMAGE_PLACEHOLDER {
+                        // Pi's transform-messages.ts replaces each contiguous image run with one
+                        // text block for models that do not accept image input.
+                        content.push(json!({
+                            "type": "input_text",
+                            "text": NON_VISION_USER_IMAGE_PLACEHOLDER
+                        }));
+                    }
+                    if content.is_empty() {
+                        continue;
+                    }
+                    input.push(json!({"role": "user", "content": content}));
+                }
+                Message::Assistant {
+                    text,
+                    tool_calls,
+                    replay,
+                    ..
+                } => {
+                    let mut assistant_items =
+                        response_assistant_input_items(ResponseAssistantInputItemsParams {
+                            message_index,
+                            text,
+                            tool_calls,
+                            replay: replay.as_deref(),
+                            provider: &self.provider,
+                            api: "openai-responses",
+                            model: &self.model,
+                            grammar_tool_input_properties: &grammar_tool_input_properties,
+                        })?;
+                    // A refreshed catalog can revoke an existing model's clock.
+                    if !replay_persistent
+                        && replay
+                            .as_ref()
+                            .is_some_and(|m| !m.responses_timing.is_empty())
+                    {
+                        assistant_items.retain(|item| !is_timing_item(item));
+                    }
+                    // convertResponsesMessages skips empty assistant projections before
+                    // incrementing its fallback message ID index.
+                    if assistant_items.is_empty() {
+                        continue;
+                    }
+                    if configuration_update_effort.is_some()
+                        && let Some(previous_effort) = replay.as_ref().and_then(|replay| {
+                            (replay.provider == self.provider
+                                && replay.api == "openai-responses"
+                                && replay.model == self.model)
+                                .then_some(replay.provider_thinking_level.as_deref())
+                                .flatten()
+                                .filter(|level| *level != "persistent" || replay_persistent)
+                        })
+                    {
+                        input.push(json!({
+                            "type": "configuration_update",
+                            "reasoning": responses_reasoning(previous_effort)
+                        }));
+                    }
+                    input.extend(assistant_items);
+                }
+                Message::ToolResult {
+                    id,
+                    content,
+                    replay,
+                    ..
+                } => {
+                    // Responses tool outputs use call_id; the optional output-item ID is
+                    // carried only on the preceding function_call item.
+                    let (call_id, _) = split_responses_tool_call_id(&self.provider, id);
+                    let item_type = if grammar_call_ids.contains(call_id) {
+                        "custom_tool_call_output"
+                    } else {
+                        "function_call_output"
+                    };
+                    input.push(json!({
+                        "type": item_type,
+                        "call_id": normalize_responses_id(call_id),
+                        "output": response_tool_result_output(content, replay.as_deref(), supports_images)
+                    }));
+                }
+                Message::Archived(_) => {}
+            }
+            message_index += 1;
+        }
+        Ok(RenderedResponsesInput {
+            input,
+            initial_tools_index,
+            message_index,
+            instruction_role,
+            supports_openai_grammar_tools,
+            grammar_tool_input_properties,
+            configuration_update_effort,
+            supports_persistent,
+            default_level,
+            is_persistent,
+        })
+    }
+}
+
+struct RenderedResponsesInput {
+    input: Vec<Value>,
+    initial_tools_index: usize,
+    message_index: usize,
+    instruction_role: &'static str,
+    supports_openai_grammar_tools: bool,
+    grammar_tool_input_properties: BTreeMap<String, String>,
+    configuration_update_effort: Option<String>,
+    supports_persistent: bool,
+    default_level: ThinkingLevel,
+    is_persistent: bool,
+}
+
+fn openai_model_supports_responses_compaction(model: &str) -> bool {
+    let Some(rest) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let version = rest.split('-').next().unwrap_or_default();
+    if let Some(minor) = version.strip_prefix("5.") {
+        minor.parse::<u32>().is_ok_and(|minor| minor >= 2)
+    } else {
+        version
+            .split('.')
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 6)
     }
 }
 

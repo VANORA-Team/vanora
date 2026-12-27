@@ -1463,18 +1463,22 @@ impl ProviderClient {
         }
     }
 
-    fn supports_server_compaction(&self) -> bool {
+    fn supports_server_compaction(&self, options: &ProviderRequestOptions) -> bool {
         match self.adapter.as_ref() {
             ProviderAdapter::OpenAiCodexResponses(_) => self.provider_id == "openai-codex",
-            ProviderAdapter::OpenAiResponses(provider) => provider.supports_server_compaction(),
+            ProviderAdapter::OpenAiResponses(provider) => {
+                provider.supports_server_compaction(options)
+            }
             ProviderAdapter::VanoraMessage(provider) => provider.supports_server_compaction(),
             _ => false,
         }
     }
 
-    pub(crate) fn supports_inline_compaction(&self) -> bool {
+    pub(crate) fn supports_inline_compaction(&self, options: &ProviderRequestOptions) -> bool {
         match self.adapter.as_ref() {
-            ProviderAdapter::OpenAiResponses(provider) => provider.supports_inline_compaction(),
+            ProviderAdapter::OpenAiResponses(provider) => {
+                provider.supports_inline_compaction(options)
+            }
             ProviderAdapter::VanoraMessage(provider) => provider.supports_inline_compaction(),
             _ => false,
         }
@@ -1488,14 +1492,14 @@ impl ProviderClient {
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
     ) -> Result<Option<ServerCompaction>> {
-        if !self.supports_server_compaction() {
-            return Ok(None);
-        }
         let mut effective_options = options.clone();
         if options.api_key.is_none()
             && let Some(token) = self.resolve_dynamic_oauth_token().await?
         {
             effective_options.api_key = Some(SecretString::from(token));
+        }
+        if !self.supports_server_compaction(&effective_options) {
+            return Ok(None);
         }
         match self.adapter.as_ref() {
             ProviderAdapter::OpenAiResponses(provider) => provider

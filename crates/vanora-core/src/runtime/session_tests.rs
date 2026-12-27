@@ -2389,16 +2389,18 @@ mod session_initialization_tests {
     }
 
     #[rstest::rstest]
-    #[case("openai", "https://api.openai.com/v1")]
+    #[case("openai", "https://api.openai.com/v1", "gpt-5.1")]
+    #[case("openai", "http://127.0.0.1:9/v1", "gpt-5.4")]
     #[tokio::test]
     async fn unadvertised_compaction_stays_local(
         #[case] provider: &str,
         #[case] url: &str,
+        #[case] model: &str,
     ) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut config = run_config(directory.path());
         config.provider = provider.parse()?;
-        config.model = "gpt-5.2".into();
+        config.model = model.into();
         config.base_url = Some(url.into());
         config.request_options.api_key = Some("sk-fixture".to_owned().into());
         let transport = MockTransport::with_responses(vec![
@@ -2414,7 +2416,7 @@ mod session_initialization_tests {
         session.set_auto_compaction_enabled(true)?;
         session.set_compaction_trigger_percent(Some(1));
         session.compaction_settings.keep_recent_tokens = 1;
-        session.messages = vec![model::Message::User("Earlier turn. ".repeat(1_200))];
+        session.messages = vec![model::Message::User("Earlier turn. ".repeat(3_500))];
         session.prompt("Continue".into(), &mut |_| Ok(())).await?;
         let summary = transport.request_body(0);
         assert!(summary.get("context_management").is_none());
@@ -2422,6 +2424,107 @@ mod session_initialization_tests {
         let next = transport.request_body(1);
         assert!(next.get("context_management").is_none());
         assert!(next["input"].to_string().contains("The archive is signed."));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn openai_public_responses_compacts_via_inline_context_management_and_standalone_endpoint()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.provider = "openai".parse()?;
+        config.model = "gpt-5.4".into();
+        config.base_url = Some("https://api.openai.com/v1".into());
+        config.api_key = "sk-fixture".into();
+        let inline = json!({"type": "compaction", "encrypted_content": "gAAAA-inline"});
+        let standalone =
+            json!({"id": "cmp_1", "type": "compaction", "encrypted_content": "gAAAA-standalone"});
+        let transport = MockTransport::with_responses(vec![
+            responses_reply(
+                "resp_inline",
+                vec![
+                    responses_text("Earlier output"),
+                    inline.clone(),
+                    responses_text("Kept suffix"),
+                ],
+                Some(150_000),
+            ),
+            responses_reply("resp_after_inline", vec![responses_text("Continued")], None),
+            MockResponse::new(
+                200,
+                json!({
+                    "id": "resp_compact_1",
+                    "object": "response.compaction",
+                    "output": [standalone.clone()],
+                    "usage": {"input_tokens": 120, "output_tokens": 45, "total_tokens": 165}
+                })
+                .to_string(),
+            ),
+            responses_reply(
+                "resp_after_standalone",
+                vec![responses_text("Resumed")],
+                None,
+            ),
+        ]);
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::create(config, store)?;
+        session.set_compaction_trigger_percent(Some(50));
+
+        let mut compacted = false;
+        session
+            .prompt("First prompt".into(), &mut |event| {
+                compacted |= matches!(
+                    event,
+                    AgentEvent::CompactionEnd {
+                        result: Some(_),
+                        ..
+                    }
+                );
+                Ok(())
+            })
+            .await?;
+        assert!(compacted);
+        assert_eq!(
+            transport.request(0).url,
+            "https://api.openai.com/v1/responses"
+        );
+        assert!(transport.request_body(0)["context_management"][0]["type"] == "compaction");
+
+        session.set_auto_compaction_enabled(false)?;
+        session
+            .prompt("Second prompt".into(), &mut |_| Ok(()))
+            .await?;
+        let after_inline = transport.request_body(1);
+        assert!(after_inline["input"].as_array().unwrap().contains(&inline));
+
+        let manual = session.compact(None).await?;
+        assert!(manual.summary.is_none());
+        let compact_req = transport.request(2);
+        assert_eq!(
+            compact_req.url,
+            "https://api.openai.com/v1/responses/compact"
+        );
+        assert_eq!(
+            compact_req.headers.get("accept").map(String::as_str),
+            Some("application/json")
+        );
+        let compact_body = transport.request_body(2);
+        assert_eq!(compact_body["model"], "gpt-5.4");
+        assert!(compact_body.get("stream").is_none());
+        assert!(
+            !compact_body["input"]
+                .to_string()
+                .contains("compaction_trigger")
+        );
+
+        session
+            .prompt("Third prompt".into(), &mut |_| Ok(()))
+            .await?;
+        let after_standalone = transport.request_body(3);
+        let input = after_standalone["input"].as_array().unwrap();
+        assert!(input.contains(&standalone));
+        assert!(!input.contains(&inline));
         Ok(())
     }
 

@@ -557,7 +557,7 @@ mod tests {
             id: id.to_owned(),
             content: content.to_owned(),
             is_error,
-            replay: Some(PiToolResultMessage {
+            replay: Some(Box::new(PiToolResultMessage {
                 tool_call_id: id.to_owned(),
                 tool_name: name.to_owned(),
                 content: Vec::new(),
@@ -567,7 +567,7 @@ mod tests {
                 is_error,
                 timestamp: 0,
                 duration_ms: None,
-            }),
+            })),
         }
     }
 
