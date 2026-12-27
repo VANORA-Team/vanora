@@ -570,6 +570,44 @@ fn read_entry_at_offset(
     }
 }
 
+/// Read one `SessionEntry` directly from `path` at a previously indexed byte
+/// offset. Used to materialize `ArchivedMessage` on
+/// demand without loading the rest of the session file.
+pub(crate) fn read_entry_at_byte_offset(
+    path: &Path,
+    entry_id: EntryId,
+    file_offset: u64,
+    line_len: u32,
+) -> Result<SessionEntry, SessionError> {
+    let mut file = crate::file_replace::open(path, std::fs::File::options().read(true))
+        .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+    let mut buf = vec![0u8; usize::try_from(line_len).unwrap_or(0)];
+    file.seek(SeekFrom::Start(file_offset))
+        .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+    file.read_exact(&mut buf)
+        .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+    let line = std::str::from_utf8(&buf).map_err(|error| {
+        SessionError::io(
+            path.to_path_buf(),
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+        )
+    })?;
+    let record: DiskRecord =
+        nesting::from_str(line).map_err(|source| SessionError::InvalidJsonLine {
+            path: path.to_path_buf(),
+            line: 0,
+            source,
+        })?;
+    match record {
+        DiskRecord::Entry { entry, .. } if entry.id == entry_id => Ok(entry),
+        _ => Err(SessionError::InvalidRecordSequence {
+            path: path.to_path_buf(),
+            line: 0,
+            message: format!("indexed entry {entry_id} moved or changed on disk"),
+        }),
+    }
+}
+
 /// Read specific `SessionEntry` records by byte offset from an open file.
 pub(crate) fn read_entries_at_offsets(
     file: &mut std::fs::File,

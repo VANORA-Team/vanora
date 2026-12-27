@@ -257,7 +257,7 @@ fn input_steps(
             } => {
                 let mut signed = false;
                 for block in google_replay_content(
-                    replay.as_ref(),
+                    replay.as_deref(),
                     text,
                     tool_calls,
                     &context.provider,
@@ -344,6 +344,7 @@ fn input_steps(
                 }
                 steps.push(step);
             }
+            Message::Archived(_) => {}
         }
     }
     Ok(steps)

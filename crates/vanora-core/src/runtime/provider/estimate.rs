@@ -141,6 +141,10 @@ pub(crate) fn estimate_message_tokens(message: &Message) -> u64 {
                 })
             },
         ),
+        Message::Archived(archived) => archived
+            .load_message()
+            .map(|loaded| estimate_message_tokens(&loaded))
+            .unwrap_or(0),
     }
 }
 
@@ -196,6 +200,7 @@ fn message_timestamp(message: &Message) -> Option<u64> {
         }
         Message::Assistant { replay, .. } => replay.as_ref().map(|replay| replay.timestamp),
         Message::ToolResult { replay, .. } => replay.as_ref().map(|replay| replay.timestamp),
+        Message::Archived(_) => None,
     }?;
     (timestamp > 0).then_some(timestamp)
 }
@@ -250,7 +255,7 @@ pub(crate) fn assistant_context_tokens(message: &Message) -> Option<u64> {
     else {
         return None;
     };
-    if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) {
+    if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_deref()) {
         return None;
     }
     replay

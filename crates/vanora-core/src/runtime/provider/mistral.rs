@@ -94,6 +94,7 @@ impl MistralProvider {
         }
         for message in &messages {
             match message {
+                Message::Archived(_) => {}
                 Message::Developer { text, .. } => {
                     chat_messages.push(json!({
                         "role": "user",
@@ -155,7 +156,7 @@ impl MistralProvider {
                     let blocks = replay_mistral_assistant_content(
                         text,
                         tool_calls,
-                        replay.as_ref(),
+                        replay.as_deref(),
                         &self.model,
                     );
                     let mut replay_tool_calls = Vec::new();
@@ -222,7 +223,7 @@ impl MistralProvider {
                     is_error,
                     replay,
                 } => {
-                    let replayed = replay.as_ref();
+                    let replayed = replay.as_deref();
                     let is_error = replayed.map_or(*is_error, |result| result.is_error);
                     let (content, images) =
                         mistral_tool_result_content(content, replayed, is_error, supports_images);
@@ -1241,7 +1242,8 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
             | Message::UserAt { .. }
             | Message::UserWithImages { .. }
             | Message::Developer { .. }
-            | Message::Notification { .. } => {}
+            | Message::Notification { .. }
+            | Message::Archived(_) => {}
         }
         transformed.push(message);
     }
@@ -1266,7 +1268,7 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
-                if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) {
+                if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_deref()) {
                     for call in tool_calls {
                         dropped_tool_call_ids.insert(call.id.clone());
                     }
@@ -1282,7 +1284,7 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
                 }
                 after_dropped_assistant = false;
                 let calls =
-                    replay_mistral_assistant_content(text, tool_calls, replay.as_ref(), model)
+                    replay_mistral_assistant_content(text, tool_calls, replay.as_deref(), model)
                         .into_iter()
                         .filter_map(|block| match block {
                             PiAssistantContent::ToolCall(call) => Some((call.id, call.name)),
@@ -1324,6 +1326,7 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
                 dropped_tool_call_ids.clear();
                 result.push(message.clone());
             }
+            Message::Archived(_) => {}
         }
     }
     close_mistral_tool_calls(

@@ -170,7 +170,7 @@ impl AzureOpenAiResponsesProvider {
                         message_index,
                         text,
                         tool_calls,
-                        replay: replay.as_ref(),
+                        replay: replay.as_deref(),
                         provider: "azure",
                         api: "azure-openai-responses",
                         model: &self.model,
@@ -198,11 +198,12 @@ impl AzureOpenAiResponsesProvider {
                         "call_id": normalize_responses_id(call_id),
                         "output": super::openai::response_tool_result_output(
                             content,
-                            replay.as_ref(),
+                            replay.as_deref(),
                             supports_images,
                         )
                     }));
                 }
+                Message::Archived(_) => {}
             }
         }
 

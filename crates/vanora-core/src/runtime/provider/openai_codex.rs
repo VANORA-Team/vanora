@@ -2070,7 +2070,7 @@ fn codex_input_message(
                 message_index,
                 text,
                 tool_calls,
-                replay: replay.as_ref(),
+                replay: replay.as_deref(),
                 provider: "openai-codex",
                 api: "openai-codex-responses",
                 model,
@@ -2094,11 +2094,12 @@ fn codex_input_message(
                 "call_id": normalize_call_id(call_id),
                 "output": super::openai::response_tool_result_output(
                     content,
-                    replay.as_ref(),
+                    replay.as_deref(),
                     supports_images,
                 )
             }));
         }
+        Message::Archived(_) => {}
     }
     Ok(input)
 }
@@ -2271,7 +2272,7 @@ mod tests {
                 stop_reason: completion.stop_reason,
                 usage: None,
                 response_id: None,
-                replay: Some(replay),
+                replay: Some(Box::new(replay)),
             }
         };
 

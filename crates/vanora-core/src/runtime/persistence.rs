@@ -706,6 +706,11 @@ pub(crate) fn decode_persisted_session(
 
 /// Decode a persisted session using its compact byte-offset index without
 /// materializing a full [`SessionSnapshot`] JSON DOM.
+///
+/// Messages strictly before the active compaction checkpoint's retained tail
+/// are emitted as compact [`model::Message::Archived`] pointers without even
+/// reading their JSON lines from disk; only state entries and post-compaction
+/// messages are seek-read and deserialized.
 pub(crate) fn decode_persisted_session_indexed(
     store: &SessionStore,
     id: SessionId,
@@ -713,7 +718,9 @@ pub(crate) fn decode_persisted_session_indexed(
     Arc<crate::runtime::storage::transcript::index::IndexedSession>,
     DecodedPersistedSession,
 )> {
-    use crate::runtime::storage::transcript::index::{IndexedEntryDigest, read_entries_at_offsets};
+    use crate::runtime::storage::transcript::index::{
+        IndexedEntryDigest, msg_flags, read_entries_at_offsets,
+    };
 
     let mut out: Option<
         Result<(
@@ -721,13 +728,17 @@ pub(crate) fn decode_persisted_session_indexed(
             DecodedPersistedSession,
         )>,
     > = None;
+    let session_file: Arc<Path> = Arc::from(store.session_path(id));
 
     let index_arc = store.load_index(id)?;
     store.with_indexed_session(id, |index, file, path| {
         let work = (|| -> Result<DecodedPersistedSession> {
             let branch = index.active_branch_indices()?;
 
-            let mut projected_count = 0usize;
+            // Map each projected message entry's branch position to its 0-based
+            // message index so compaction retained_source_start maps back to a
+            // branch position cleanly.
+            let mut projected_branch_positions: Vec<usize> = Vec::new();
             let mut last_agent_settings: Option<u32> = None;
             let mut last_goal: Option<u32> = None;
             let mut last_todo: Option<u32> = None;
@@ -736,12 +747,23 @@ pub(crate) fn decode_persisted_session_indexed(
             let mut context_edit_indices: Vec<u32> = Vec::new();
             let mut codemode_indices: Vec<u32> = Vec::new();
 
-            for &idx in &branch {
+            let mut newest_compaction_pos: Option<usize> = None;
+            for (pos, &idx) in branch.iter().enumerate() {
                 let meta = &index.entries[idx as usize];
                 if meta.digest.is_projected_message() {
-                    projected_count += 1;
+                    projected_branch_positions.push(pos);
                 }
                 match meta.digest {
+                    IndexedEntryDigest::Compaction { .. } => {
+                        newest_compaction_pos = Some(pos);
+                    }
+                    IndexedEntryDigest::Message(msg)
+                        if msg.has(
+                            msg_flags::IS_LOCAL_CHECKPOINT | msg_flags::IS_SERVER_CHECKPOINT,
+                        ) =>
+                    {
+                        newest_compaction_pos = Some(pos);
+                    }
                     IndexedEntryDigest::ContextEdit => context_edit_indices.push(idx),
                     IndexedEntryDigest::GoalState => last_goal = Some(idx),
                     IndexedEntryDigest::TodoState => last_todo = Some(idx),
@@ -757,6 +779,84 @@ pub(crate) fn decode_persisted_session_indexed(
                     IndexedEntryDigest::PermissionState => permission_indices.push(idx),
                     IndexedEntryDigest::CodeModeStore => codemode_indices.push(idx),
                     IndexedEntryDigest::AgentSettingsChange => last_agent_settings = Some(idx),
+                    _ => {}
+                }
+            }
+
+            // Compute the earliest branch position whose projected messages must
+            // be materialized in RAM (at and after the newest compaction's kept tail).
+            let mut keep_from_pos = 0usize;
+            if let Some(cp_pos) = newest_compaction_pos {
+                let cp_idx = branch[cp_pos];
+                match index.entries[cp_idx as usize].digest {
+                    IndexedEntryDigest::Compaction {
+                        first_kept_entry_id: Some(first_kept_id),
+                    } => {
+                        keep_from_pos = branch[..cp_pos]
+                            .iter()
+                            .position(|&idx| index.entries[idx as usize].id == first_kept_id)
+                            .unwrap_or(cp_pos);
+                    }
+                    IndexedEntryDigest::Compaction {
+                        first_kept_entry_id: None,
+                    } => {
+                        keep_from_pos = cp_pos;
+                    }
+                    IndexedEntryDigest::Message(_) => {
+                        // Legacy local or server compaction checkpoint stored as a message entry:
+                        // seek just this one entry to read retained_source_start / retained_messages.
+                        if let Some(cp_entry) =
+                            read_entries_at_offsets(file, path, index, &[cp_idx])?.pop()
+                            && let Ok(cp_msg) =
+                                serde_json::from_value::<model::Message>(cp_entry.data)
+                            && let Some((retained_start, retained_count)) =
+                                agent::checkpoint_retained_cutoff(&cp_msg)
+                        {
+                            if let Some(start_msg_idx) = retained_start {
+                                keep_from_pos = projected_branch_positions
+                                    .get(start_msg_idx)
+                                    .copied()
+                                    .unwrap_or(cp_pos);
+                            } else if retained_count == 0 {
+                                keep_from_pos = cp_pos;
+                            } else {
+                                // Legacy checkpoint without explicit source start: walk backward
+                                // counting `retained_count` non-checkpoint non-excluded messages.
+                                let cp_msg_pos = projected_branch_positions
+                                    .iter()
+                                    .position(|&p| p == cp_pos)
+                                    .unwrap_or(0);
+                                let mut kept = 0usize;
+                                let mut start_pos = cp_pos;
+                                for &candidate_pos in
+                                    projected_branch_positions[..cp_msg_pos].iter().rev()
+                                {
+                                    let meta = &index.entries[branch[candidate_pos] as usize];
+                                    let skip = match meta.digest {
+                                        IndexedEntryDigest::Compaction { .. } => true,
+                                        IndexedEntryDigest::Message(m) => m.has(
+                                            msg_flags::IS_LOCAL_CHECKPOINT
+                                                | msg_flags::IS_SERVER_CHECKPOINT
+                                                | msg_flags::EXCLUDE_FROM_CONTEXT
+                                                | msg_flags::STOP_REASON_STEERED,
+                                        ),
+                                        _ => false,
+                                    };
+                                    if skip {
+                                        continue;
+                                    }
+                                    start_pos = candidate_pos;
+                                    kept += 1;
+                                    if kept >= retained_count {
+                                        break;
+                                    }
+                                }
+                                keep_from_pos = start_pos;
+                            }
+                        } else {
+                            keep_from_pos = cp_pos;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -784,7 +884,7 @@ pub(crate) fn decode_persisted_session_indexed(
             if let Some(idx) = last_agent_settings {
                 seek_set.insert(idx);
             }
-            for &idx in &branch {
+            for &idx in &branch[keep_from_pos..] {
                 if index.entries[idx as usize].digest.is_projected_message() {
                     seek_set.insert(idx);
                 }
@@ -795,8 +895,15 @@ pub(crate) fn decode_persisted_session_indexed(
             let mut entry_map: HashMap<u32, SessionEntry> =
                 seek_indices.into_iter().zip(loaded_entries).collect();
 
-            let mut messages = Vec::with_capacity(projected_count);
-            let mut message_entry_ids = Vec::with_capacity(projected_count);
+            let interned_identities: Vec<Arc<(String, String, String)>> = index
+                .assistant_identities
+                .iter()
+                .cloned()
+                .map(Arc::new)
+                .collect();
+
+            let mut messages = Vec::with_capacity(projected_branch_positions.len());
+            let mut message_entry_ids = Vec::with_capacity(projected_branch_positions.len());
             let mut excluded_entry_ids = std::collections::HashSet::new();
             let mut goal = GoalState::default();
             let mut todos = TodoState::default();
@@ -804,11 +911,30 @@ pub(crate) fn decode_persisted_session_indexed(
             let mut permission_axes = None;
             let mut codemode_store = codemode::CodeModeStore::default();
 
-            for &idx in &branch {
+            for (pos, &idx) in branch.iter().enumerate() {
                 let meta = &index.entries[idx as usize];
+                if pos < keep_from_pos && meta.digest.is_projected_message() {
+                    if let IndexedEntryDigest::Message(msg) = meta.digest
+                        && msg.has(msg_flags::EXCLUDE_FROM_CONTEXT)
+                    {
+                        excluded_entry_ids.insert(meta.id);
+                    }
+                    messages.push(model::Message::Archived(
+                        model::ArchivedMessage::from_indexed(
+                            Arc::clone(&session_file),
+                            meta,
+                            &interned_identities,
+                        ),
+                    ));
+                    message_entry_ids.push(meta.id);
+                    continue;
+                }
+
                 match meta.digest {
                     IndexedEntryDigest::Message(_) => {
-                        let entry = entry_map.remove(&idx).expect("message was seek-read");
+                        let entry = entry_map
+                            .remove(&idx)
+                            .expect("post-compaction message was seek-read");
                         if entry
                             .data
                             .get(RPC_BASH_DATA_FIELD)
@@ -827,14 +953,16 @@ pub(crate) fn decode_persisted_session_indexed(
                         is_runtime_notification: true,
                         ..
                     } => {
-                        let entry = entry_map.remove(&idx).expect("notification was seek-read");
+                        let entry = entry_map
+                            .remove(&idx)
+                            .expect("post-compaction notification was seek-read");
                         messages.push(decode_runtime_notification(&entry)?);
                         message_entry_ids.push(entry.id);
                     }
                     IndexedEntryDigest::Compaction { .. } => {
                         let entry = entry_map
                             .remove(&idx)
-                            .expect("compaction entry was seek-read");
+                            .expect("post-compaction compaction entry was seek-read");
                         messages.push(agent::compaction_entry_message(&entry.data).with_context(
                             || format!("decode persisted compaction entry {}", entry.id),
                         )?);
@@ -843,7 +971,7 @@ pub(crate) fn decode_persisted_session_indexed(
                     IndexedEntryDigest::BranchSummary { non_empty: true } => {
                         let entry = entry_map
                             .remove(&idx)
-                            .expect("branch summary was seek-read");
+                            .expect("post-compaction branch summary was seek-read");
                         let summary = BranchSummaryData::from_entry(&entry).with_context(|| {
                             format!("decode persisted branch summary entry {}", entry.id)
                         })?;
@@ -957,6 +1085,67 @@ pub(crate) fn decode_persisted_session_indexed(
         Ok(())
     })?;
     out.expect("indexed decode ran")
+}
+
+/// Immediately replace persisted pre-compaction messages in `messages` with
+/// compact [`model::Message::Archived`] byte-offset pointers after a live
+/// automatic or manual compaction completes, keeping continuous long-running
+/// sessions bounded in memory.
+pub(crate) fn archive_compacted_messages(
+    messages: &mut [model::Message],
+    persistence: Option<&Persistence>,
+    entry_ids: &[EntryId],
+) {
+    let Some(persistence) = persistence.filter(|p| p.is_persisted()) else {
+        return;
+    };
+    let Some((cp_index, (retained_start, retained_count))) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, msg)| agent::checkpoint_retained_cutoff(msg).map(|cut| (i, cut)))
+    else {
+        return;
+    };
+    let cutoff = match retained_start {
+        Some(start) => start.min(cp_index),
+        None if retained_count == 0 => cp_index,
+        None => return,
+    };
+    if cutoff == 0
+        || messages[..cutoff]
+            .iter()
+            .all(|msg| matches!(msg, model::Message::Archived(_)))
+    {
+        return;
+    }
+    let Ok(index) = persistence.store.load_index(persistence.id) else {
+        return;
+    };
+    let session_file: Arc<Path> = Arc::from(persistence.store.session_path(persistence.id));
+    let interned_identities: Vec<Arc<(String, String, String)>> = index
+        .assistant_identities
+        .iter()
+        .cloned()
+        .map(Arc::new)
+        .collect();
+    for (i, message) in messages.iter_mut().enumerate().take(cutoff) {
+        if matches!(message, model::Message::Archived(_)) {
+            continue;
+        }
+        let Some(&entry_id) = entry_ids.get(i) else {
+            continue;
+        };
+        let Some(&entry_idx) = index.by_id.get(&entry_id) else {
+            continue;
+        };
+        let meta = &index.entries[entry_idx as usize];
+        *message = model::Message::Archived(model::ArchivedMessage::from_indexed(
+            Arc::clone(&session_file),
+            meta,
+            &interned_identities,
+        ));
+    }
 }
 
 /// Format Unix milliseconds as JavaScript Date.toISOString() does, which is

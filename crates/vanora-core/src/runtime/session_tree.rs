@@ -3035,4 +3035,117 @@ pub(crate) mod branch_navigation_tests {
             assert_eq!(session.sandbox_mode(), SandboxMode::ReadOnly);
         }
     }
+
+    #[tokio::test]
+    async fn resumed_and_live_compacted_sessions_archive_pre_compaction_messages_with_exact_parity()
+    {
+        use crate::runtime::model::{Message, ToolCall};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let transport = Arc::new(SummaryTransport::new("## Goal\nArchived prefix summary"));
+        let mut config = run_config(directory.path());
+        config.request_options.http_transport = Some(transport);
+        let mut session = AgentSession::create(config.clone(), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+
+        let target_file = directory.path().join("notes.txt");
+        let file_bytes = b"hello from disk\n";
+        std::fs::write(&target_file, file_bytes).unwrap();
+
+        append_message(&mut session, user("inspect notes.txt", 1));
+        append_message(
+            &mut session,
+            Message::Assistant {
+                text: "Reading notes.txt".into(),
+                tool_calls: vec![ToolCall {
+                    id: "call-read-1".into(),
+                    name: "read".into(),
+                    input: json!({ "path": target_file.to_string_lossy() }),
+                    arguments_error: None,
+                }],
+                stop_reason: Some("toolUse".into()),
+                usage: None,
+                response_id: None,
+                replay: None,
+            },
+        );
+        append_message(
+            &mut session,
+            Message::ToolResult {
+                id: "call-read-1".into(),
+                content: "hello from disk\n".repeat(128),
+                is_error: false,
+                replay: None,
+            },
+        );
+        append_message(&mut session, assistant("final retained reply"));
+
+        let original_first_three = serde_json::to_value(&session.messages[..3]).unwrap();
+        session.compaction_settings.keep_recent_tokens = 1;
+        let _ = session.compact(None).await.unwrap();
+
+        // Live compaction archives pre-cutoff messages in place.
+        assert!(
+            session.messages[..3]
+                .iter()
+                .all(|m| matches!(m, Message::Archived(_))),
+            "expected pre-compaction messages to be archived after live compaction"
+        );
+        assert!(
+            !matches!(session.messages.last(), Some(Message::Archived(_))),
+            "retained tail must stay materialized"
+        );
+        assert_eq!(
+            serde_json::to_value(&session.messages[..3]).unwrap(),
+            original_first_three,
+            "archived messages must serialize identically to original JSON"
+        );
+
+        let identity = session.provider.history_identity();
+        let live_projected = agent::context_projection(
+            &session.messages,
+            identity,
+            &session.retry_excluded_messages,
+        );
+        assert!(
+            live_projected
+                .iter()
+                .all(|m| !matches!(m, Message::Archived(_)))
+        );
+        drop(session);
+
+        // Resuming from disk also restores pre-compaction messages as `Message::Archived`.
+        let resumed = AgentSession::resume(config, store, id).unwrap();
+        assert!(
+            resumed.messages[..3]
+                .iter()
+                .all(|m| matches!(m, Message::Archived(_))),
+            "expected resumed pre-compaction messages to stay archived"
+        );
+        assert_eq!(
+            serde_json::to_value(&resumed.messages[..3]).unwrap(),
+            original_first_three
+        );
+        let resumed_projected = agent::context_projection(
+            &resumed.messages,
+            resumed.provider.history_identity(),
+            &resumed.retry_excluded_messages,
+        );
+        assert!(
+            resumed_projected
+                .iter()
+                .all(|m| !matches!(m, Message::Archived(_)))
+        );
+
+        // Persisted sessions keep read_snapshot.entries empty.
+        assert!(
+            resumed
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entries
+                .is_empty()
+        );
+    }
 }

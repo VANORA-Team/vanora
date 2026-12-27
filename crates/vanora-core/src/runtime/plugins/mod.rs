@@ -31,7 +31,7 @@ mod trust;
 mod wasm_bridge;
 mod wasm_driver;
 
-pub(crate) use actions::{PluginActions, SamplingCallback, SubagentCallback};
+pub(crate) use actions::{LazySessionMessages, PluginActions, SamplingCallback, SubagentCallback};
 pub use discovery::project_plugin_hashes;
 pub(crate) use hooks::HookBus;
 pub use im_guide::{ImSetupGuide, read_installed_im_setup_guide};

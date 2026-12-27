@@ -376,7 +376,7 @@ impl OpenAiProvider {
                             message_index,
                             text,
                             tool_calls,
-                            replay: replay.as_ref(),
+                            replay: replay.as_deref(),
                             provider: &self.provider,
                             api: "openai-responses",
                             model: &self.model,
@@ -429,9 +429,10 @@ impl OpenAiProvider {
                     input.push(json!({
                         "type": item_type,
                         "call_id": normalize_responses_id(call_id),
-                        "output": response_tool_result_output(content, replay.as_ref(), supports_images)
+                        "output": response_tool_result_output(content, replay.as_deref(), supports_images)
                     }));
                 }
+                Message::Archived(_) => {}
             }
             message_index += 1;
         }
@@ -2297,7 +2298,8 @@ fn responses_headers(params: ResponsesHeadersParams<'_>) -> Result<HeaderMap> {
                 | Message::UserAt { .. }
                 | Message::UserWithImages { .. }
                 | Message::Developer { .. }
-                | Message::Notification { .. },
+                | Message::Notification { .. }
+                | Message::Archived(_),
             )
             | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
@@ -2316,7 +2318,8 @@ fn responses_headers(params: ResponsesHeadersParams<'_>) -> Result<HeaderMap> {
             | Message::UserAt { .. }
             | Message::Developer { .. }
             | Message::Notification { .. }
-            | Message::Assistant { .. } => false,
+            | Message::Assistant { .. }
+            | Message::Archived(_) => false,
         });
         if has_images {
             insert_responses_header(&mut headers, "Copilot-Vision-Request", "true")?;

@@ -19,8 +19,9 @@ mod turn_tests;
 mod work_state;
 
 pub(crate) use context::{
-    CompactionSettings, compact_manually, compaction_entry_data, compaction_entry_message,
-    context_checkpoint_index, context_projection, request_context_messages,
+    CompactionSettings, checkpoint_retained_cutoff, compact_manually, compaction_entry_data,
+    compaction_entry_message, context_checkpoint_index, context_projection,
+    request_context_messages,
 };
 pub(crate) use environment::{AnnouncedPermissions, AnnouncedState, Environment, sandbox_note};
 pub(crate) use retry::{RetryPolicy, is_permanent_provider_limit_error};

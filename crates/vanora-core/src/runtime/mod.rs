@@ -521,5 +521,15 @@ pub async fn classify(
     }
 }
 
+/// Compress an in-memory cold payload using fast level-1 zstd framing.
+pub fn compress_cold_payload(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    zstd::bulk::compress(bytes, 1)
+}
+
+/// Decompress a cold payload previously encoded with [`compress_cold_payload`].
+pub fn decompress_cold_payload(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    zstd::stream::decode_all(bytes)
+}
+
 #[cfg(test)]
 mod session_tests;

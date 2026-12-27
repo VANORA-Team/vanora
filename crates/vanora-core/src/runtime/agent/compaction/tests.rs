@@ -100,7 +100,7 @@ fn replay_thinking_counts_toward_the_context_estimate() {
         usage: None,
         stop_reason: Some("stop".to_owned()),
         response_id: None,
-        replay: Some(PiAssistantMessage {
+        replay: Some(Box::new(PiAssistantMessage {
             content: vec![PiAssistantContent::Thinking(PiThinkingContent {
                 thinking: thinking.clone(),
                 thinking_signature: None,
@@ -125,7 +125,7 @@ fn replay_thinking_counts_toward_the_context_estimate() {
             first_token_ms: None,
             responses_timing: Vec::new(),
             reasoning_deadline_ms: None,
-        }),
+        })),
     }];
     let view = ContextView::new(&messages, LOCAL_IDENTITY, &HashSet::new());
 

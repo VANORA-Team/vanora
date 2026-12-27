@@ -5,7 +5,7 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex, atomic::AtomicU32},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicU32},
     time::Duration,
 };
 
@@ -31,9 +31,39 @@ pub(crate) type SubagentCallback =
 
 pub(crate) type NotificationCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// Lazily materializes serialized session messages only if a plugin actually
+/// calls `"session.messages"`, avoiding an eager full-transcript JSON copy on
+/// every prompt turn.
+pub(crate) struct LazySessionMessages {
+    cached: OnceLock<Vec<Value>>,
+    loader: Box<dyn Fn() -> Vec<Value> + Send + Sync>,
+}
+
+impl LazySessionMessages {
+    pub(crate) fn from_values(values: Vec<Value>) -> Self {
+        let cached = OnceLock::new();
+        let _ = cached.set(values);
+        Self {
+            cached,
+            loader: Box::new(Vec::new),
+        }
+    }
+
+    pub(crate) fn lazy(loader: impl Fn() -> Vec<Value> + Send + Sync + 'static) -> Self {
+        Self {
+            cached: OnceLock::new(),
+            loader: Box::new(loader),
+        }
+    }
+
+    pub(crate) fn get(&self) -> &[Value] {
+        self.cached.get_or_init(&self.loader)
+    }
+}
+
 pub(crate) struct PluginActions {
     pub session_info: Value,
-    pub session_messages: Arc<Mutex<Vec<Value>>>,
+    pub session_messages: LazySessionMessages,
     pub persistence: Option<crate::runtime::Persistence>,
     pub session_entries: Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
     pub model_info: Value,
@@ -69,11 +99,7 @@ impl PluginActions {
             }
             "session.messages" => {
                 self.require_session_read(permissions)?;
-                let messages = self
-                    .session_messages
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
+                let messages = self.session_messages.get();
                 let total = messages.len();
                 let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let limit = params
@@ -82,9 +108,10 @@ impl PluginActions {
                     .unwrap_or(100)
                     .min(1000) as usize;
                 let page = messages
-                    .into_iter()
+                    .iter()
                     .skip(offset)
                     .take(limit)
+                    .cloned()
                     .collect::<Vec<_>>();
                 Ok(json!({ "messages": page, "total": total }))
             }
@@ -294,6 +321,23 @@ impl PluginActions {
     }
 
     fn session_entries(&self) -> PluginResult<Value> {
+        if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
+            let snapshot = persistence.store.load(persistence.id).map_err(|error| {
+                PluginError::new(
+                    PluginErrorCode::Io,
+                    format!("load session entries: {error}"),
+                )
+            })?;
+            let entries = serde_json::to_value(&snapshot.entries).map_err(|error| {
+                PluginError::new(
+                    PluginErrorCode::Runtime,
+                    format!("cannot serialize session entries: {error}"),
+                )
+            })?;
+            return Ok(json!({ "entries": entries, "total": snapshot.entries.len() }));
+        }
         let snapshot = self
             .session_entries
             .lock()
@@ -596,7 +640,7 @@ mod tests {
     fn make_actions(root: &std::path::Path, permissions: SessionPermissions) -> PluginActions {
         PluginActions {
             session_info: json!({ "id": "s1" }),
-            session_messages: Arc::new(Mutex::new(Vec::new())),
+            session_messages: LazySessionMessages::from_values(Vec::new()),
             persistence: None,
             session_entries: Arc::new(Mutex::new(
                 crate::runtime::storage::transcript::SessionSnapshot {

@@ -1080,7 +1080,7 @@ fn pi_context(
                 existing_tool_result_ids.insert(id.clone());
                 if let Some(replay) = replay {
                     transcript.push(
-                        serde_json::to_value(PiMessage::ToolResult((*replay).clone()))
+                        serde_json::to_value(PiMessage::ToolResult((**replay).clone()))
                             .context("encode Pi Messages tool-result replay")?,
                     );
                 } else {
@@ -1094,6 +1094,7 @@ fn pi_context(
                     }));
                 }
             }
+            Message::Archived(_) => {}
         }
     }
     close_pending_tool_calls(

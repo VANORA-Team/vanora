@@ -1306,7 +1306,7 @@ fn google_contents(
                 after_dropped_assistant = false;
 
                 let parts = google_assistant_parts(GoogleAssistantPartsParams {
-                    replay: replay.as_ref(),
+                    replay: replay.as_deref(),
                     text,
                     tool_calls,
                     provider,
@@ -1343,7 +1343,7 @@ fn google_contents(
                         format!("Google function response {id:?} has no matching function call")
                     })?;
                 let (text_result, image_parts) =
-                    google_tool_result_content(replay.as_ref(), content, supports_images);
+                    google_tool_result_content(replay.as_deref(), content, supports_images);
                 let has_text = !text_result.trim().is_empty();
                 let has_images = !image_parts.is_empty();
                 let response_value = if has_text {
@@ -1385,6 +1385,7 @@ fn google_contents(
                     contents.push(json!({"role": "user", "parts": parts}));
                 }
             }
+            Message::Archived(_) => {}
         }
     }
     append_missing_vertex_tool_results(

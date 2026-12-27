@@ -277,7 +277,111 @@ impl UserInput {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Compact on-disk pointer replacing a pre-compaction message in RAM.
+///
+/// Preserves exact 0-based indices in `AgentSession.messages` while freeing
+/// megabytes of old tool outputs, reasoning blocks, and replay payloads. Any
+/// caller that explicitly needs the full message (serialization, export, or
+/// cross-provider compaction fallback) materializes it on demand by seeking
+/// `(file_offset, line_len)` in `session_file`.
+#[derive(Clone, Debug)]
+pub(crate) struct ArchivedMessage {
+    pub(crate) session_file: Arc<std::path::Path>,
+    pub(crate) entry_id: crate::runtime::storage::transcript::EntryId,
+    pub(crate) file_offset: u64,
+    pub(crate) line_len: u32,
+    pub(crate) role: crate::runtime::storage::transcript::index::IndexedMessageRole,
+    pub(crate) flags: u16,
+    pub(crate) assistant_identity: Option<Arc<(String, String, String)>>,
+}
+
+impl ArchivedMessage {
+    pub(crate) fn from_indexed(
+        session_file: Arc<std::path::Path>,
+        meta: &crate::runtime::storage::transcript::index::IndexedEntry,
+        interned_identities: &[Arc<(String, String, String)>],
+    ) -> Self {
+        use crate::runtime::storage::transcript::index::{
+            IndexedEntryDigest, IndexedMessageRole, msg_flags,
+        };
+        let (role, flags, assistant_identity) = match meta.digest {
+            IndexedEntryDigest::Message(msg) => {
+                let identity = msg
+                    .assistant_identity_idx
+                    .and_then(|idx| interned_identities.get(idx as usize))
+                    .cloned();
+                (msg.role, msg.flags, identity)
+            }
+            IndexedEntryDigest::CustomMessage {
+                is_runtime_notification: true,
+                ..
+            } => (IndexedMessageRole::Notification, 0, None),
+            IndexedEntryDigest::BranchSummary { .. } => (IndexedMessageRole::User, 0, None),
+            IndexedEntryDigest::Compaction { .. } => (
+                IndexedMessageRole::Assistant,
+                msg_flags::IS_LOCAL_CHECKPOINT,
+                None,
+            ),
+            _ => (IndexedMessageRole::Other, 0, None),
+        };
+        Self {
+            session_file,
+            entry_id: meta.id,
+            file_offset: meta.file_offset,
+            line_len: meta.line_len,
+            role,
+            flags,
+            assistant_identity,
+        }
+    }
+
+    pub(crate) fn has_flag(&self, flag: u16) -> bool {
+        (self.flags & flag) != 0
+    }
+
+    /// Seek and decode the original [`Message`] from the persisted JSONL file.
+    pub(crate) fn load_message(&self) -> anyhow::Result<Message> {
+        let entry = crate::runtime::storage::transcript::index::read_entry_at_byte_offset(
+            &self.session_file,
+            self.entry_id,
+            self.file_offset,
+            self.line_len,
+        )?;
+        match entry.kind.as_str() {
+            "message" => Ok(serde_json::from_value(entry.data)?),
+            "custom_message" if entry.data["customType"] == RUNTIME_NOTIFICATION_TYPE => {
+                crate::runtime::persistence::decode_runtime_notification(&entry)
+            }
+            crate::runtime::storage::transcript::COMPACTION_ENTRY_KIND => {
+                crate::runtime::agent::compaction_entry_message(&entry.data)
+            }
+            crate::runtime::storage::transcript::BRANCH_SUMMARY_ENTRY_KIND => {
+                let summary =
+                    crate::runtime::storage::transcript::BranchSummaryData::from_entry(&entry)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "archived branch summary entry {} is malformed",
+                                self.entry_id
+                            )
+                        })?;
+                Ok(Message::UserAt {
+                    text: crate::runtime::agent::branch_summary::branch_summary_context_text(
+                        &summary.summary,
+                    ),
+                    timestamp: entry.created_at_ms,
+                    author: None,
+                    room_class: None,
+                })
+            }
+            other => anyhow::bail!(
+                "archived entry {} has unsupported kind {other:?}",
+                self.entry_id
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Message {
@@ -332,7 +436,7 @@ pub(crate) enum Message {
         /// Canonical provider-replay record. The legacy text and tool-call
         /// fields above remain projections used by the current agent loop.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        replay: Option<PiAssistantMessage>,
+        replay: Option<Box<PiAssistantMessage>>,
     },
     ToolResult {
         id: String,
@@ -341,8 +445,144 @@ pub(crate) enum Message {
         /// Canonical Pi-shaped tool result, retained for session replay and
         /// providers that accept structured tool-result content.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        replay: Option<PiToolResultMessage>,
+        replay: Option<Box<PiToolResultMessage>>,
     },
+    /// Pre-compaction message kept only as an on-disk byte-offset pointer.
+    #[serde(skip_deserializing)]
+    Archived(ArchivedMessage),
+}
+
+impl Serialize for Message {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+        enum MessageRef<'a> {
+            User(&'a str),
+            UserAt {
+                text: &'a str,
+                timestamp: u64,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                author: &'a Option<crate::protocol::MessageAuthor>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                room_class: &'a Option<crate::protocol::RoomMessageClass>,
+            },
+            UserWithImages {
+                text: &'a str,
+                images: &'a [ImageContent],
+                timestamp: u64,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                author: &'a Option<crate::protocol::MessageAuthor>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                room_class: &'a Option<crate::protocol::RoomMessageClass>,
+            },
+            Developer {
+                text: &'a str,
+                timestamp: u64,
+            },
+            Notification {
+                text: &'a str,
+                timestamp: u64,
+                #[serde(skip_serializing_if = "is_shown")]
+                display: bool,
+            },
+            Assistant {
+                text: &'a str,
+                tool_calls: &'a [ToolCall],
+                usage: &'a Option<ProviderUsage>,
+                stop_reason: &'a Option<String>,
+                response_id: &'a Option<String>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                replay: Option<&'a PiAssistantMessage>,
+            },
+            ToolResult {
+                id: &'a str,
+                content: &'a str,
+                is_error: bool,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                replay: Option<&'a PiToolResultMessage>,
+            },
+        }
+
+        match self {
+            Self::User(text) => MessageRef::User(text).serialize(serializer),
+            Self::UserAt {
+                text,
+                timestamp,
+                author,
+                room_class,
+            } => MessageRef::UserAt {
+                text,
+                timestamp: *timestamp,
+                author,
+                room_class,
+            }
+            .serialize(serializer),
+            Self::UserWithImages {
+                text,
+                images,
+                timestamp,
+                author,
+                room_class,
+            } => MessageRef::UserWithImages {
+                text,
+                images,
+                timestamp: *timestamp,
+                author,
+                room_class,
+            }
+            .serialize(serializer),
+            Self::Developer { text, timestamp } => MessageRef::Developer {
+                text,
+                timestamp: *timestamp,
+            }
+            .serialize(serializer),
+            Self::Notification {
+                text,
+                timestamp,
+                display,
+            } => MessageRef::Notification {
+                text,
+                timestamp: *timestamp,
+                display: *display,
+            }
+            .serialize(serializer),
+            Self::Assistant {
+                text,
+                tool_calls,
+                usage,
+                stop_reason,
+                response_id,
+                replay,
+            } => MessageRef::Assistant {
+                text,
+                tool_calls,
+                usage,
+                stop_reason,
+                response_id,
+                replay: replay.as_deref(),
+            }
+            .serialize(serializer),
+            Self::ToolResult {
+                id,
+                content,
+                is_error,
+                replay,
+            } => MessageRef::ToolResult {
+                id,
+                content,
+                is_error: *is_error,
+                replay: replay.as_deref(),
+            }
+            .serialize(serializer),
+            Self::Archived(archived) => {
+                let loaded = archived.load_message().map_err(serde::ser::Error::custom)?;
+                loaded.serialize(serializer)
+            }
+        }
+    }
 }
 
 fn shown() -> bool {
@@ -549,14 +789,15 @@ impl Message {
             Self::Assistant {
                 replay: Some(message),
                 ..
-            } => PiMessage::Assistant(message.clone()),
+            } => PiMessage::Assistant((**message).clone()),
             Self::ToolResult {
                 replay: Some(message),
                 ..
-            } => PiMessage::ToolResult(message.clone()),
+            } => PiMessage::ToolResult((**message).clone()),
             Self::Assistant { replay: None, .. } | Self::ToolResult { replay: None, .. } => {
                 anyhow::bail!("message has no Pi replay record for JSON event output")
             }
+            Self::Archived(archived) => return archived.load_message()?.pi_event_value(timestamp),
         };
         Ok(serde_json::to_value(message)?)
     }

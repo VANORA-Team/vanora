@@ -1095,11 +1095,48 @@ impl AgentSession {
         let thinking = model_selection::thinking_selection_level_name(self.thinking_selection())
             .map(str::to_owned);
         let image_resize = self.image_resize_options().cloned();
-        let messages = self
-            .messages
-            .iter()
-            .filter_map(|message| serde_json::to_value(message).ok())
-            .collect::<Vec<_>>();
+        let session_messages =
+            if let Some(persistence) = self.persistence.clone().filter(Persistence::is_persisted) {
+                plugins::LazySessionMessages::lazy(move || {
+                    persistence
+                        .store
+                        .load(persistence.id)
+                        .ok()
+                        .and_then(|snapshot| {
+                            crate::runtime::persistence::decode_persisted_session(&snapshot).ok()
+                        })
+                        .map(|(messages, ..)| {
+                            messages
+                                .iter()
+                                .filter_map(|message| serde_json::to_value(message).ok())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            } else if self.plugins.is_empty() {
+                let snapshot = Arc::clone(&self.read_snapshot);
+                plugins::LazySessionMessages::lazy(move || {
+                    let snapshot = snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    crate::runtime::persistence::decode_persisted_session(&snapshot)
+                        .map(|(messages, ..)| {
+                            messages
+                                .iter()
+                                .filter_map(|message| serde_json::to_value(message).ok())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            } else {
+                let messages = self
+                    .messages
+                    .iter()
+                    .filter_map(|message| serde_json::to_value(message).ok())
+                    .collect::<Vec<_>>();
+                plugins::LazySessionMessages::from_values(messages)
+            };
 
         let sample_provider = self.provider.clone();
         let sample_request_options = self.request_options.clone();
@@ -1330,7 +1367,7 @@ impl AgentSession {
                 "thinkingLevel": thinking,
                 "mode": "tui",
             }),
-            session_messages: Arc::new(Mutex::new(messages)),
+            session_messages,
             persistence: self.persistence.clone(),
             session_entries: Arc::clone(&self.read_snapshot),
             model_info: model,

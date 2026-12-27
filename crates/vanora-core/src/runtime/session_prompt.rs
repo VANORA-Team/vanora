@@ -127,7 +127,7 @@ pub(crate) fn terminal_failure_assistant_message(
         usage: Some(usage),
         stop_reason: Some(stop_reason.to_owned()),
         response_id: None,
-        replay: Some(replay),
+        replay: Some(Box::new(replay)),
     };
     let event = message.pi_event_value(timestamp)?;
     Ok((message, event))
@@ -1342,6 +1342,16 @@ impl AgentSession {
                 // End resource access before announcing the end of the user
                 // request. A pending model switch above continues the same turn.
                 drop(resource_turn.take());
+                {
+                    let ids = session_message_entry_ids
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    crate::runtime::persistence::archive_compacted_messages(
+                        messages,
+                        persistence,
+                        &ids,
+                    );
+                }
                 start_turn = 1;
                 start_with_follow_up = false;
                 if cancelled {
@@ -1851,6 +1861,11 @@ impl AgentSession {
                 &mut persist,
             )
             .await?;
+            crate::runtime::persistence::archive_compacted_messages(
+                &mut self.messages,
+                persistence,
+                &message_entry_ids,
+            );
             let compaction_tokens = compacted
                 .usage
                 .as_ref()

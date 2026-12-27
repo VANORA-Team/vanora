@@ -241,13 +241,22 @@ impl MultiUserContext {
 
     /// Whether multi-user room routing and author context injection are active.
     pub(crate) fn is_active(&self, messages: &[Message]) -> bool {
+        use crate::runtime::storage::transcript::index::msg_flags;
         if self.is_privacy_enforced() {
             return true;
         }
-        messages.iter().any(|message| {
-            message.author().is_some_and(|author| {
+        messages.iter().any(|message| match message {
+            Message::Archived(archived) if archived.has_flag(msg_flags::HAS_MULTI_USER_AUTHOR) => {
+                archived.load_message().ok().is_some_and(|loaded| {
+                    loaded.author().is_some_and(|author| {
+                        matches!(author.role, crate::protocol::ParticipantRole::Message)
+                    })
+                })
+            }
+            Message::Archived(_) => false,
+            _ => message.author().is_some_and(|author| {
                 matches!(author.role, crate::protocol::ParticipantRole::Message)
-            })
+            }),
         })
     }
 

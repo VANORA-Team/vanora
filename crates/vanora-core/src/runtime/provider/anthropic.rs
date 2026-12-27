@@ -630,7 +630,7 @@ fn anthropic_reply_message(
         usage: completion.usage.clone(),
         stop_reason: completion.stop_reason.clone(),
         response_id: completion.response_id.clone(),
-        replay: Some(replay),
+        replay: Some(Box::new(replay)),
     };
     anthropic_messages(
         &[reply],
@@ -2044,6 +2044,9 @@ fn anthropic_messages(
     let mut index = 0;
     while index < messages.len() {
         match &messages[index] {
+            Message::Archived(_) => {
+                index += 1;
+            }
             Message::Developer { text, .. } => {
                 close_pending_tool_calls(
                     &mut result,

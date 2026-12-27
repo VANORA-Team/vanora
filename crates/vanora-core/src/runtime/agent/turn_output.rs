@@ -187,7 +187,7 @@ pub(crate) fn assistant_message_from_completion(
         usage: completion.usage.clone(),
         stop_reason: completion.stop_reason.clone(),
         response_id: completion.response_id.clone(),
-        replay: Some(replay),
+        replay: Some(Box::new(replay)),
     };
     super::bridge_privacy::redact_message(&mut message);
     (message, tool_calls)
@@ -240,7 +240,7 @@ where
         usage: None,
         stop_reason: Some("aborted".to_owned()),
         response_id: None,
-        replay: Some(replay),
+        replay: Some(Box::new(replay)),
     };
     super::bridge_privacy::redact_message(&mut message);
     if !assistant_started {
@@ -438,7 +438,7 @@ pub(crate) fn tool_result_message_with_blocks_and_details(
         id: call.id.clone(),
         content,
         is_error,
-        replay: Some(replay),
+        replay: Some(Box::new(replay)),
     }
 }
 

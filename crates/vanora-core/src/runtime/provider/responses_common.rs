@@ -117,6 +117,7 @@ pub(super) fn prepare_responses_messages(messages: &[Message]) -> Vec<Cow<'_, Me
 
     for message in messages {
         match message {
+            Message::Archived(_) => {}
             Message::Assistant {
                 tool_calls,
                 stop_reason,

@@ -104,15 +104,29 @@ pub(super) fn load(
     messages: &[Message],
     limit: usize,
 ) -> Result<Vec<WorkflowRecord>> {
-    let calls = messages
-        .iter()
-        .flat_map(|message| match message {
-            Message::Assistant { tool_calls, .. } => tool_calls.as_slice(),
-            _ => &[],
-        })
-        .filter(|call| call.name == "workflow")
-        .map(|call| call.id.as_str())
-        .collect::<HashSet<_>>();
+    use crate::runtime::storage::transcript::index::msg_flags;
+    let mut calls = HashSet::<String>::new();
+    for message in messages {
+        match message {
+            Message::Assistant { tool_calls, .. } => {
+                for call in tool_calls {
+                    if call.name == "workflow" {
+                        calls.insert(call.id.clone());
+                    }
+                }
+            }
+            Message::Archived(archived) if archived.has_flag(msg_flags::HAS_WORKFLOW_CALL) => {
+                if let Ok(Message::Assistant { tool_calls, .. }) = archived.load_message() {
+                    for call in tool_calls {
+                        if call.name == "workflow" {
+                            calls.insert(call.id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if calls.is_empty() {
         return Ok(Vec::new());
     }

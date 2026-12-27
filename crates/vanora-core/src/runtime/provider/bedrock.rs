@@ -952,6 +952,9 @@ fn bedrock_messages(
     let mut index = 0;
     while index < messages.len() {
         match &messages[index] {
+            Message::Archived(_) => {
+                index += 1;
+            }
             Message::Developer { text, .. } => {
                 result.push(
                     BedrockMessage::builder()
@@ -1385,6 +1388,7 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                 dropped_tool_call_ids.clear();
                 transformed.push(message.clone());
             }
+            Message::Archived(_) => {}
         }
     }
 
@@ -3270,7 +3274,7 @@ mod tests {
                 usage: None,
                 stop_reason: Some("stop".to_owned()),
                 response_id: None,
-                replay: Some(crate::runtime::model::PiAssistantMessage {
+                replay: Some(Box::new(crate::runtime::model::PiAssistantMessage {
                     content: vec![
                         PiAssistantContent::Thinking(crate::runtime::model::PiThinkingContent {
                             thinking: "secret glm chain of thought".to_owned(),
@@ -3301,7 +3305,7 @@ mod tests {
                     first_token_ms: None,
                     responses_timing: Vec::new(),
                     reasoning_deadline_ms: None,
-                }),
+                })),
             },
             Message::User("second".to_owned()),
         ];

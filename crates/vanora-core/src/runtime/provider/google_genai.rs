@@ -2053,7 +2053,7 @@ fn google_contents(
                 after_dropped_assistant = false;
 
                 let parts = google_assistant_parts(GoogleAssistantPartsParams {
-                    replay: replay.as_ref(),
+                    replay: replay.as_deref(),
                     text,
                     tool_calls,
                     provider,
@@ -2093,7 +2093,7 @@ fn google_contents(
                     tool_results.insert(id.clone(), ());
                 }
                 let (text_result, image_parts) =
-                    google_tool_result_content(replay.as_ref(), content, supports_images);
+                    google_tool_result_content(replay.as_deref(), content, supports_images);
                 let has_text = !text_result.trim().is_empty();
                 let has_images = !image_parts.is_empty();
                 let response_value = if has_text {
@@ -2130,6 +2130,7 @@ fn google_contents(
                     contents.push(json!({"role": "user", "parts": parts}));
                 }
             }
+            Message::Archived(_) => {}
         }
     }
 
@@ -2764,7 +2765,7 @@ mod tests {
             usage: result.usage,
             stop_reason: result.stop_reason,
             response_id: result.response_id,
-            replay: Some(replay),
+            replay: Some(Box::new(replay)),
         });
         messages.push(Message::ToolResult {
             id: "c1".to_owned(),
@@ -2969,7 +2970,7 @@ mod tests {
                 usage: result.usage,
                 stop_reason: result.stop_reason,
                 response_id: result.response_id,
-                replay: Some(replay),
+                replay: Some(Box::new(replay)),
             },
             Message::ToolResult {
                 id: "t1".to_owned(),

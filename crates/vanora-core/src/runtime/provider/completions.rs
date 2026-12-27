@@ -150,6 +150,7 @@ impl OpenAiCompletionsProvider {
         while message_index < transcript_messages.len() {
             let message = &transcript_messages[message_index];
             match message {
+                Message::Archived(_) => {}
                 Message::Developer { text, .. } => {
                     if requires_assistant_after_tool_result && last_was_tool_result {
                         transcript.push(json!({
@@ -222,7 +223,7 @@ impl OpenAiCompletionsProvider {
                     let blocks = replay_assistant_content(
                         text,
                         tool_calls,
-                        replay.as_ref(),
+                        replay.as_deref(),
                         &self.provider,
                         "openai-completions",
                         &self.model,
@@ -2247,7 +2248,8 @@ fn completions_headers(params: CompletionsHeadersParams<'_>) -> Result<HeaderMap
                 | Message::UserAt { .. }
                 | Message::UserWithImages { .. }
                 | Message::Developer { .. }
-                | Message::Notification { .. },
+                | Message::Notification { .. }
+                | Message::Archived(_),
             )
             | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
@@ -2398,7 +2400,8 @@ fn has_tool_history(messages: &[Message]) -> bool {
         | Message::UserAt { .. }
         | Message::UserWithImages { .. }
         | Message::Developer { .. }
-        | Message::Notification { .. } => false,
+        | Message::Notification { .. }
+        | Message::Archived(_) => false,
     })
 }
 
@@ -2808,7 +2811,7 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
-                if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) {
+                if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_deref()) {
                     for call in tool_calls {
                         dropped_tool_call_ids.insert(call.id.clone());
                     }
@@ -2826,7 +2829,7 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                 let calls = replay_assistant_content(
                     text,
                     tool_calls,
-                    replay.as_ref(),
+                    replay.as_deref(),
                     provider,
                     "openai-completions",
                     model,
@@ -2870,6 +2873,7 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                 dropped_tool_call_ids.clear();
                 result.push(message.clone());
             }
+            Message::Archived(_) => {}
         }
     }
     close_pending_tool_calls(
@@ -3717,7 +3721,7 @@ mod tests {
             usage: first.usage.clone(),
             stop_reason: first.stop_reason.clone(),
             response_id: first.response_id.clone(),
-            replay: Some(crate::runtime::model::PiAssistantMessage {
+            replay: Some(Box::new(crate::runtime::model::PiAssistantMessage {
                 content: first.content,
                 api: "openai-completions".to_owned(),
                 provider: "github-copilot".to_owned(),
@@ -3738,7 +3742,7 @@ mod tests {
                 first_token_ms: None,
                 responses_timing: Vec::new(),
                 reasoning_deadline_ms: None,
-            }),
+            })),
         };
         let _ = provider
             .complete_with_stream_events(

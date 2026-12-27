@@ -388,7 +388,19 @@ fn branch_summary_prompt(
 fn serialize_conversation<'a>(messages: impl IntoIterator<Item = &'a Message>) -> String {
     let mut parts = Vec::new();
     for message in messages {
+        let loaded;
+        let message = match message {
+            Message::Archived(archived) => match archived.load_message() {
+                Ok(msg) => {
+                    loaded = msg;
+                    &loaded
+                }
+                Err(_) => continue,
+            },
+            other => other,
+        };
         match message {
+            Message::Archived(_) => {}
             Message::User(text) | Message::UserAt { text, .. } => {
                 if !text.is_empty() {
                     parts.push(format!("[User]: {text}"));

@@ -498,6 +498,12 @@ pub(crate) fn compaction_entry_message(data: &Value) -> Result<Message> {
     compaction::compaction_entry_message(data)
 }
 
+/// Return `(retained_source_start, retained_messages)` if `message` is a
+/// local or server compaction checkpoint.
+pub(crate) fn checkpoint_retained_cutoff(message: &Message) -> Option<(Option<usize>, usize)> {
+    compaction::checkpoint_retained_cutoff(message)
+}
+
 /// The messages a request for `identity` sends from `messages`: the newest compaction checkpoint
 /// that applies in place of what it summarized, without the messages a retry excluded.
 pub(crate) fn request_context_messages(

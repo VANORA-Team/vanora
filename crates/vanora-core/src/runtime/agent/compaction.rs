@@ -963,6 +963,10 @@ impl ContextView {
                             replay.api.as_str(),
                             replay.model.as_str(),
                         )),
+                        Message::Archived(archived) => archived
+                            .assistant_identity
+                            .as_deref()
+                            .map(|(p, a, m)| (p.as_str(), a.as_str(), m.as_str())),
                         _ => None,
                     })
                     .is_some_and(|previous| previous != id)
@@ -999,6 +1003,20 @@ impl ContextView {
 
     fn project_message<'a>(&self, messages: &'a [Message], index: usize) -> Cow<'a, Message> {
         let message = &messages[index];
+        let materialized = match message {
+            Message::Archived(archived) => match archived.load_message() {
+                Ok(loaded) => Some(loaded),
+                Err(error) => {
+                    log::warn!(
+                        "vanora: failed to materialize archived message {}: {error:#}",
+                        archived.entry_id
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+        let effective = materialized.as_ref().unwrap_or(message);
         let compacted_prefix = self
             .compacted_assistant
             .filter(|(source, ..)| *source == index);
@@ -1008,7 +1026,7 @@ impl ContextView {
                 .checkpoint_index
                 .is_some_and(|checkpoint| index < checkpoint))
             && matches!(
-                message,
+                effective,
                 Message::Assistant { usage: Some(_), .. }
                     | Message::Assistant {
                         replay: Some(_),
@@ -1016,9 +1034,12 @@ impl ContextView {
                     }
             );
         if compacted_prefix.is_none() && !stale_usage {
-            return Cow::Borrowed(message);
+            return match materialized {
+                Some(loaded) => Cow::Owned(loaded),
+                None => Cow::Borrowed(message),
+            };
         }
-        let mut projected = message.clone();
+        let mut projected = materialized.unwrap_or_else(|| message.clone());
         if let Message::Assistant {
             usage,
             replay,
@@ -1090,7 +1111,12 @@ impl ContextView {
             && self.skipped_server_checkpoint.is_none()
         {
             match (self.sources.first(), self.sources.last()) {
-                (Some(&first), Some(&last)) if last - first + 1 == self.sources.len() => {
+                (Some(&first), Some(&last))
+                    if last - first + 1 == self.sources.len()
+                        && !messages[first..=last]
+                            .iter()
+                            .any(|message| matches!(message, Message::Archived(_))) =>
+                {
                     return Cow::Borrowed(&messages[first..=last]);
                 }
                 (None, _) => return Cow::Borrowed(&[]),
@@ -1109,7 +1135,17 @@ impl ContextView {
         const MAX_PREVIEW_CHARS: usize = 256;
         let mut metas = Vec::with_capacity(self.sources.len());
         for &src_idx in &self.sources {
-            let msg = &messages[src_idx];
+            let loaded;
+            let msg = match &messages[src_idx] {
+                Message::Archived(archived) => match archived.load_message() {
+                    Ok(message) => {
+                        loaded = message;
+                        &loaded
+                    }
+                    Err(_) => continue,
+                },
+                other => other,
+            };
             if server_compaction_checkpoint(msg).is_some() {
                 continue;
             }
@@ -1152,6 +1188,7 @@ impl ContextView {
                     });
                     ("toolResult".to_owned(), names, has_img, content.as_str())
                 }
+                Message::Archived(_) => continue,
             };
             let preview_text = if raw_preview.chars().count() <= MAX_PREVIEW_CHARS {
                 raw_preview.to_owned()
@@ -1320,8 +1357,15 @@ impl ContextView {
 }
 
 fn replace_projected_message_text(message: &Message, replacement: &str) -> Message {
+    if let Message::Archived(archived) = message {
+        return archived
+            .load_message()
+            .map(|loaded| replace_projected_message_text(&loaded, replacement))
+            .unwrap_or_else(|_| Message::User(replacement.to_owned()));
+    }
     let text = replacement.to_owned();
     match message {
+        Message::Archived(_) => unreachable!(),
         Message::User(_) => Message::User(text),
         Message::UserAt {
             timestamp,
@@ -1421,6 +1465,11 @@ fn excluded_from_context(
 ) -> bool {
     excluded_messages.contains(&index)
         || matches!(message, Message::Assistant { stop_reason: Some(reason), .. } if reason == "steered")
+        || matches!(
+            message,
+            Message::Archived(archived)
+                if archived.has_flag(crate::runtime::storage::transcript::index::msg_flags::STOP_REASON_STEERED)
+        )
 }
 
 fn push_visible_sources(
@@ -1467,6 +1516,18 @@ fn validated_retained_start(
     (visible_count <= retained_count && retained_count <= raw_count).then_some(source_start)
 }
 
+/// Return `(retained_source_start, retained_messages)` if `message` is a
+/// local or server compaction checkpoint.
+pub(crate) fn checkpoint_retained_cutoff(message: &Message) -> Option<(Option<usize>, usize)> {
+    if let Some(cp) = checkpoint_from_message(message) {
+        return Some((cp.retained_source_start, cp.retained_messages));
+    }
+    if let Some(cp) = server_compaction_checkpoint(message) {
+        return Some((cp.retained_source_start, cp.retained_messages));
+    }
+    None
+}
+
 /// Check whether the newest stored agent record is a compaction checkpoint.
 pub(super) fn is_checkpoint_message(message: &Message) -> bool {
     is_any_checkpoint_message(message)
@@ -1500,15 +1561,32 @@ fn select_checkpoint(
     messages: &[Message],
     identity: Option<(&str, &str, &str)>,
 ) -> (Option<(usize, Checkpoint)>, Option<usize>) {
+    use crate::runtime::storage::transcript::index::msg_flags;
     let mut skipped_server_checkpoint = None;
     for (index, message) in messages.iter().enumerate().rev() {
-        if let Some(checkpoint) = checkpoint_from_message(message) {
+        let loaded;
+        let effective = match message {
+            Message::Archived(archived) => {
+                if !archived
+                    .has_flag(msg_flags::IS_LOCAL_CHECKPOINT | msg_flags::IS_SERVER_CHECKPOINT)
+                {
+                    continue;
+                }
+                let Ok(msg) = archived.load_message() else {
+                    continue;
+                };
+                loaded = msg;
+                &loaded
+            }
+            other => other,
+        };
+        if let Some(checkpoint) = checkpoint_from_message(effective) {
             return (
                 Some((index, Checkpoint::Local(checkpoint))),
                 skipped_server_checkpoint,
             );
         }
-        if let Some(checkpoint) = server_compaction_checkpoint(message) {
+        if let Some(checkpoint) = server_compaction_checkpoint(effective) {
             // A foreign checkpoint is still a history boundary. Only the explicit
             // local summarization view may read the records that it replaced.
             if let Some(identity) = identity {
@@ -1557,7 +1635,16 @@ fn retained_message_count_from(messages: &[Message], start: usize) -> usize {
 }
 
 fn is_any_checkpoint_message(message: &Message) -> bool {
-    checkpoint_from_message(message).is_some() || server_compaction_checkpoint(message).is_some()
+    match message {
+        Message::Archived(archived) => archived.has_flag(
+            crate::runtime::storage::transcript::index::msg_flags::IS_LOCAL_CHECKPOINT
+                | crate::runtime::storage::transcript::index::msg_flags::IS_SERVER_CHECKPOINT,
+        ),
+        _ => {
+            checkpoint_from_message(message).is_some()
+                || server_compaction_checkpoint(message).is_some()
+        }
+    }
 }
 
 fn is_checkpoint_for_identity(message: &Message, identity: (&str, &str, &str)) -> bool {
@@ -1586,12 +1673,25 @@ fn is_user_message(message: &Message) -> bool {
         | Message::Developer { .. }
         | Message::Notification { .. } => true,
         Message::Assistant { .. } | Message::ToolResult { .. } => false,
+        Message::Archived(archived) => matches!(
+            archived.role,
+            crate::runtime::storage::transcript::index::IndexedMessageRole::User
+                | crate::runtime::storage::transcript::index::IndexedMessageRole::Developer
+                | crate::runtime::storage::transcript::index::IndexedMessageRole::Notification
+        ),
     }
 }
 
 fn is_compaction_cut_point(message: &Message) -> bool {
     !is_any_checkpoint_message(message)
-        && (is_user_message(message) || matches!(message, Message::Assistant { .. }))
+        && (is_user_message(message)
+            || matches!(message, Message::Assistant { .. })
+            || matches!(
+                message,
+                Message::Archived(archived)
+                    if archived.role
+                        == crate::runtime::storage::transcript::index::IndexedMessageRole::Assistant
+            ))
 }
 
 fn compaction_cut(
@@ -1842,6 +1942,17 @@ fn serialize_transcript<'a>(
     let mut transcript = String::new();
     for message in messages {
         let start = transcript.len();
+        let loaded;
+        let message = match message {
+            Message::Archived(archived) => match archived.load_message() {
+                Ok(msg) => {
+                    loaded = msg;
+                    &loaded
+                }
+                Err(_) => continue,
+            },
+            other => other,
+        };
         if server_compaction_checkpoint(message).is_some() {
             continue;
         }
@@ -1852,6 +1963,7 @@ fn serialize_transcript<'a>(
             continue;
         }
         match message {
+            Message::Archived(_) => {}
             Message::User(text) | Message::UserAt { text, .. } => {
                 transcript.push_str("User: ");
                 transcript.push_str(text);
