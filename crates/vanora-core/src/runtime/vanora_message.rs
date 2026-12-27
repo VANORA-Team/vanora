@@ -414,6 +414,24 @@ fn build_request_payload(
     let mut compaction_checkpoint: Option<Value> = None;
     let mut semantic_messages = Vec::with_capacity(messages.len());
     for message in messages {
+        let materialized;
+        let message = match message {
+            Message::Archived(archived) => {
+                // Archived compaction checkpoints must be materialized before
+                // `server_compaction_checkpoint` can recognize them.
+                let should_load = archived.has_flag(
+                    crate::runtime::storage::transcript::index::msg_flags::IS_LOCAL_CHECKPOINT
+                        | crate::runtime::storage::transcript::index::msg_flags::IS_SERVER_CHECKPOINT,
+                );
+                if should_load && let Ok(loaded) = archived.load_message() {
+                    materialized = loaded;
+                    &materialized
+                } else {
+                    continue;
+                }
+            }
+            other => other,
+        };
         if let Some(checkpoint) = server_compaction_checkpoint(message) {
             if checkpoint.provider == provider_id
                 && checkpoint.api == "vanora-message"
@@ -561,6 +579,12 @@ fn thinking_level_wire(level: ThinkingLevel) -> &'static str {
 }
 
 fn message_to_semantic(message: &Message) -> Option<Value> {
+    if let Message::Archived(archived) = message {
+        return archived
+            .load_message()
+            .ok()
+            .and_then(|loaded| message_to_semantic(&loaded));
+    }
     match message {
         Message::User(text) | Message::UserAt { text, .. } => Some(json!({
             "role": "user",
@@ -644,6 +668,7 @@ fn message_to_semantic(message: &Message) -> Option<Value> {
             "isError": is_error,
             "content": [{ "type": "text", "text": content }],
         })),
+        Message::Archived(_) => None,
     }
 }
 

@@ -1610,6 +1610,7 @@ async fn run_prompt_body(
                     provider,
                     compaction_settings,
                     compaction_trigger_percent,
+                    &observed_request_options,
                 )
             })
             .flatten();
