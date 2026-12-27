@@ -19,6 +19,7 @@ pub enum ChatApi {
     GoogleVertex,
     MistralConversations,
     PiMessages,
+    VanoraMessage,
     PluginSeam,
 }
 
@@ -36,6 +37,7 @@ impl ChatApi {
             Self::GoogleVertex => "google-vertex",
             Self::MistralConversations => "mistral-conversations",
             Self::PiMessages => "pi-messages",
+            Self::VanoraMessage => "vanora-message",
             Self::PluginSeam => "plugin-seam",
         }
     }
@@ -63,6 +65,7 @@ impl FromStr for ChatApi {
             "google-vertex" => Ok(Self::GoogleVertex),
             "mistral-conversations" => Ok(Self::MistralConversations),
             "pi-messages" => Ok(Self::PiMessages),
+            "vanora-message" => Ok(Self::VanoraMessage),
             "plugin-seam" => Ok(Self::PluginSeam),
             _ => bail!("unknown Pi chat API {value:?}"),
         }
@@ -483,12 +486,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         id: super::vanora_api::ID,
         name: "Vanora API",
         base_url: Some(super::vanora_api::BASE_URL),
-        chat_apis: &[
-            ChatApi::OpenAiCompletions,
-            ChatApi::OpenAiResponses,
-            ChatApi::AnthropicMessages,
-            ChatApi::GoogleGenerativeAi,
-        ],
+        chat_apis: &[ChatApi::VanoraMessage],
         api_key_env: &["VANORA_DEV_API_KEY"],
         classifier_apis: &[],
         image_apis: &[crate::runtime::images::OPENAI_IMAGES_API],

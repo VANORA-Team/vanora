@@ -305,7 +305,7 @@ impl ModelRecord {
                     None => openai_fast_description(&self.id),
                 }
             }
-            ("vanora", "openai-responses")
+            ("vanora", "vanora-message")
                 if self.extra.get("supportsFast").and_then(Value::as_bool) == Some(true) =>
             {
                 Some("Faster responses, increased usage")

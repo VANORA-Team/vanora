@@ -398,6 +398,7 @@ enum ProviderAdapter {
     GoogleVertex(GoogleVertexProvider),
     Mistral(MistralProvider),
     PiMessages(PiMessagesProvider),
+    VanoraMessage(crate::runtime::vanora_message::VanoraMessageClient),
     PluginSeam(crate::runtime::plugins::PluginProviderAdapter),
 }
 
@@ -782,6 +783,15 @@ impl ProviderClient {
                 base_url: base_url.expect("Pi Messages has a registered endpoint"),
                 api_key,
             }),
+            ChatApi::VanoraMessage => ProviderAdapter::VanoraMessage(
+                crate::runtime::vanora_message::VanoraMessageClient {
+                    client,
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    base_url: base_url.expect("Vanora Message has a registered endpoint"),
+                    api_key,
+                },
+            ),
             ChatApi::PluginSeam => {
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let adapter = crate::runtime::plugins::global_plugins()
@@ -1031,6 +1041,33 @@ impl ProviderClient {
                 "cache_retention",
                 "session_id",
                 "debug",
+            ],
+            ProviderAdapter::VanoraMessage(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "cache_retention",
+                "session_id",
+                "prompt_cache_key",
+                "disable_continuation",
+                "model_speed",
+                "service_tier",
+                "responses_compaction",
+                "transport",
             ],
             ProviderAdapter::OpenAiCodexResponses(_) => &[
                 "api_key",
@@ -1589,7 +1626,7 @@ impl ProviderClient {
         let max_output_tokens = self.max_output_tokens();
         if !matches!(
             self.api,
-            ChatApi::PiMessages | ChatApi::BedrockConverseStream
+            ChatApi::PiMessages | ChatApi::VanoraMessage | ChatApi::BedrockConverseStream
         ) && (effective_options.max_tokens.is_some() || max_output_tokens > 0)
         {
             let context_tokens = if context_window > 0 {
@@ -1619,6 +1656,7 @@ impl ProviderClient {
                 | ChatApi::AzureOpenAiResponses
                 | ChatApi::OpenAiCodexResponses
                 | ChatApi::PiMessages
+                | ChatApi::VanoraMessage
         ) && self.supports_mid_convo_system_messages;
         let folded_system;
         let system = if !keeps_mid_convo
@@ -1806,6 +1844,18 @@ impl ProviderClient {
                     )
                     .await
             }
+            ProviderAdapter::VanoraMessage(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
             ProviderAdapter::PluginSeam(provider) => {
                 provider
                     .complete_with_stream_events(
@@ -1860,7 +1910,7 @@ impl ProviderClient {
             // Vanora publishes its own rates. Priority transport alone does not
             // establish that the gateway charges OpenAI's priority multiplier.
             let multiplier =
-                if self.provider_id == vanora_api::ID && self.api == ChatApi::OpenAiResponses {
+                if self.provider_id == vanora_api::ID && self.api == ChatApi::VanoraMessage {
                     1.0
                 } else {
                     completion.cost_multiplier.unwrap_or(1.0)
@@ -1909,6 +1959,7 @@ impl ProviderClient {
             ProviderAdapter::GoogleVertex(_) => "google-vertex",
             ProviderAdapter::Mistral(_) => "mistral-conversations",
             ProviderAdapter::PiMessages(_) => "pi-messages",
+            ProviderAdapter::VanoraMessage(_) => "vanora-message",
             ProviderAdapter::PluginSeam(_) => "plugin-seam",
         }
     }
@@ -2040,6 +2091,7 @@ fn default_base_url(api: ChatApi) -> Option<&'static str> {
         }
         ChatApi::MistralConversations => Some("https://api.mistral.ai"),
         ChatApi::PiMessages => Some("https://radius.pi.dev"),
+        ChatApi::VanoraMessage => Some(vanora_api::BASE_URL),
         ChatApi::AzureOpenAiResponses
         | ChatApi::OpenAiCodexResponses
         | ChatApi::GoogleVertex
@@ -2520,7 +2572,7 @@ mod tests {
         }));
     }
 
-    fn all_chat_apis() -> [ChatApi; 11] {
+    fn all_chat_apis() -> [ChatApi; 12] {
         [
             ChatApi::OpenAiCompletions,
             ChatApi::OpenAiResponses,
@@ -2533,6 +2585,7 @@ mod tests {
             ChatApi::GoogleVertex,
             ChatApi::MistralConversations,
             ChatApi::PiMessages,
+            ChatApi::VanoraMessage,
         ]
     }
 
@@ -2918,55 +2971,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vanora_responses_preserves_optional_tool_parameters() -> Result<()> {
+    async fn vanora_message_preserves_optional_tool_parameters() -> Result<()> {
         let update = crate::runtime::tools::definitions()
             .into_iter()
             .find(|tool| tool.name == "team_task_update")
             .unwrap();
         let history = search_history(&update.name);
         let tools = [tool("tool_search", "Find tools"), update];
-        for (compat, expected) in [
-            (None, Some(json!(false))),
-            (
-                Some(json!({"supportsNativeToolSearch":true})),
-                Some(json!(false)),
-            ),
-            (Some(json!({"supportsToolSearch":true})), Some(json!(false))),
-            (Some(json!({"supportsStrictMode":false})), None),
-        ] {
-            let mut model = configured_model(ChatApi::OpenAiResponses);
-            model.provider = VANORA_PROVIDER_ID.into();
-            model.compat = compat.clone();
-            let client = ProviderClient::new_with_model_record(
-                ProviderKind {
-                    spec: get_provider(VANORA_PROVIDER_ID),
-                    configured: None,
-                },
-                None,
-                ("custom-model", Some(model)),
-                "test-key".into(),
-                None,
-                None,
-                None,
-            )?;
-            let (body, _) = capture_client_history(
-                &client,
-                Arc::default(),
-                &tools,
-                ProviderRequestOptions::default(),
-                &history,
-            )
-            .await;
-            let definition = body["input"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|item| item["type"] == "tool_search_output")
-                .map_or(&body["tools"][1], |item| &item["tools"][0]);
-            assert_eq!(definition["name"], "team_task_update");
-            assert_eq!(definition["parameters"]["required"], json!(["id"]));
-            assert_eq!(definition.get("strict"), expected.as_ref(), "{compat:?}");
-        }
+        let mut model = configured_model(ChatApi::VanoraMessage);
+        model.provider = VANORA_PROVIDER_ID.into();
+        let client = ProviderClient::new_with_model_record(
+            ProviderKind {
+                spec: get_provider(VANORA_PROVIDER_ID),
+                configured: None,
+            },
+            None,
+            ("custom-model", Some(model)),
+            "test-key".into(),
+            None,
+            None,
+            None,
+        )?;
+        let (body, _) = capture_client_history(
+            &client,
+            Arc::default(),
+            &tools,
+            ProviderRequestOptions::default(),
+            &history,
+        )
+        .await;
+        let definition = body["context"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "team_task_update")
+            .unwrap();
+        assert_eq!(definition["parameters"]["required"], json!(["id"]));
+        assert!(definition.get("strict").is_none());
         Ok(())
     }
 
@@ -3489,12 +3530,10 @@ mod tests {
         }
     }
 
-    // Only a full Responses completion exposes the interaction between the API's
-    // priority tier and the gateway's own model prices.
     #[tokio::test]
     async fn vanora_fast_uses_gateway_rates_for_priority_requests() -> Result<()> {
         use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
-        let mut model = configured_model(ChatApi::OpenAiResponses);
+        let mut model = configured_model(ChatApi::VanoraMessage);
         model.provider = "vanora".into();
         model.extra.insert("supportsFast".into(), json!(true));
         model.cost.output = Some(3.0);
@@ -3509,10 +3548,11 @@ mod tests {
             None,
         )?;
         let transport = MockTransport::with_handler(|_| {
-            let event = json!({"type":"response.completed", "response":{
-                "status":"completed", "service_tier":"priority", "usage":{"input_tokens":0,"output_tokens":1000,"total_tokens":1000}
-            }});
-            MockResponse::new(200, format!("data: {event}\n\n"))
+            let done = json!({
+                "stopReason": "stop",
+                "usage": {"inputTokens": 0, "outputTokens": 1000, "totalTokens": 1000}
+            });
+            MockResponse::new(200, format!("event: done\ndata: {done}\n\n"))
         });
         let options = ProviderRequestOptions {
             http_transport: Some(transport.clone()),
@@ -3523,7 +3563,7 @@ mod tests {
             .complete(&[], "system", &[], &options, &mut |_| Ok(()))
             .await?;
         let body: Value = serde_json::from_slice(transport.request(0).body.as_deref().unwrap())?;
-        assert_eq!(body["service_tier"], "priority");
+        assert_eq!(body["options"]["speed"], "fast");
         assert_eq!(completion.usage.unwrap().cost.unwrap().total, 0.003);
         Ok(())
     }
