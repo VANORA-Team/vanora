@@ -603,13 +603,16 @@ impl AgentSession {
                 .persistence
                 .as_ref()
                 .context("retry requires a saved session")?;
-            let snapshot = persistence
+            let mut snapshot = persistence
                 .store
                 .clear_retry_error(persistence.id, EntryId::from_uuid(target))?;
             let (messages, exclusions, ..) = decode_persisted_session(&snapshot)?;
             self.messages = messages;
             self.retry_excluded_messages = exclusions;
             self.invalidate_context_usage();
+            persistence.remember_index(snapshot.entries.len(), snapshot.active_leaf);
+            snapshot.entries.clear();
+            snapshot.entries.shrink_to_fit();
             *self
                 .read_snapshot
                 .lock()

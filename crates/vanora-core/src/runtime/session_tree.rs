@@ -173,6 +173,33 @@ pub async fn restore_session_run_config_with_auth_and_resolution(
     .await
 }
 
+/// Like [`restore_session_run_config_with_auth`], reading only the newest
+/// `model_change` entry from `store` using the compact byte-offset `index`.
+pub(crate) async fn restore_session_run_config_indexed_with_auth(
+    base: &RunConfig,
+    store: &SessionStore,
+    index: &crate::runtime::storage::transcript::index::IndexedSession,
+    refresh_inherited_auth: bool,
+) -> Result<RunConfig> {
+    let Some(selection) =
+        crate::runtime::model_selection::persisted_model_selection_indexed(store, index)?
+    else {
+        return inherited_run_config(base, refresh_inherited_auth).await;
+    };
+    let model_config = ModelConfig::load_default_shared()?;
+    let fallback_model_id =
+        (base.provider.id() == selection.provider).then_some(base.model.as_str());
+    run_config_for_selection_with_config(
+        base,
+        selection,
+        refresh_inherited_auth,
+        &model_config,
+        fallback_model_id,
+    )
+    .await
+    .map(|(config, _)| config)
+}
+
 /// Resolve the selected identity using the same authentication as session restoration.
 pub(crate) async fn run_config_for_selection(
     base: &RunConfig,
@@ -470,8 +497,8 @@ impl AgentSession {
     ) -> Result<Self> {
         let persistence = Persistence::existing(store, id);
         let writer = persistence.acquire_writer()?;
-        let snapshot = persistence.store.continue_active(id)?;
-        let mut session = Self::restore_snapshot(config, snapshot, persistence, true, None)?;
+        let _ = persistence.store.continue_active_indexed(id)?;
+        let mut session = Self::restore_indexed(config, persistence, true, None)?;
         session.exclusive_writer = Some(writer);
         Ok(session)
     }
@@ -492,10 +519,9 @@ impl AgentSession {
         id: SessionId,
         explicit_tool_dir: bool,
     ) -> Result<Self> {
-        let snapshot = store.continue_active(id)?;
-        Self::restore_snapshot(
+        let _ = store.continue_active_indexed(id)?;
+        Self::restore_indexed(
             config,
-            snapshot,
             Persistence::existing(store, id),
             explicit_tool_dir,
             None,
@@ -508,10 +534,9 @@ impl AgentSession {
         store: SessionStore,
         id: SessionId,
     ) -> Result<Self> {
-        let snapshot = store.continue_active(id)?;
-        Self::restore_snapshot(
+        let _ = store.continue_active_indexed(id)?;
+        Self::restore_indexed(
             config.runtime,
-            snapshot,
             Persistence::existing(store, id),
             true,
             config.host_task_checkout,
@@ -533,16 +558,154 @@ impl AgentSession {
         Ok(session)
     }
 
-    fn restore_snapshot(
-        mut config: RunConfig,
-        snapshot: SessionSnapshot,
+    fn restore_indexed(
+        config: RunConfig,
         persistence: Persistence,
         explicit_tool_dir: bool,
         host_task_checkout: Option<super::session_config::HostTaskCheckout>,
     ) -> Result<Self> {
-        apply_session_working_directory(&mut config, &snapshot, persistence.id, explicit_tool_dir);
+        use crate::runtime::storage::transcript::index::IndexedEntryDigest;
+        let (index, decoded) = crate::runtime::persistence::decode_persisted_session_indexed(
+            &persistence.store,
+            persistence.id,
+        )?;
+        let branch = index.active_branch_indices()?;
+        let last_thinking_idx = branch.iter().rev().copied().find(|&idx| {
+            matches!(
+                index.entries[idx as usize].digest,
+                IndexedEntryDigest::ThinkingLevelChange
+            )
+        });
+        let thinking_entry = match last_thinking_idx {
+            Some(idx) => persistence
+                .store
+                .read_indexed_entries(index.id, &index, &[idx])?
+                .pop(),
+            None => None,
+        };
+        let persisted_selection =
+            crate::runtime::model_selection::decode_thinking_level_entry(thinking_entry.as_ref())?;
+        let last_goal_entry_id = branch
+            .iter()
+            .rev()
+            .copied()
+            .find(|&idx| {
+                matches!(
+                    index.entries[idx as usize].digest,
+                    IndexedEntryDigest::GoalState
+                )
+            })
+            .map(|idx| index.entries[idx as usize].id);
+        let has_import_notice = branch
+            .iter()
+            .rev()
+            .take_while(|&&idx| {
+                !matches!(
+                    index.entries[idx as usize].digest,
+                    IndexedEntryDigest::Message(_)
+                )
+            })
+            .any(|&idx| {
+                matches!(
+                    index.entries[idx as usize].digest,
+                    IndexedEntryDigest::SessionImport
+                )
+            });
+        let saved_model = crate::runtime::model_selection::persisted_model_selection_indexed(
+            &persistence.store,
+            &index,
+        )?;
+        let cwd = index.cwd().map(Path::to_path_buf);
+        let session_name = index.display_name().map(str::to_owned);
+        persistence.remember_index(index.entries.len(), index.active_leaf);
+        let header_snapshot = SessionSnapshot {
+            id: index.id,
+            created_at_ms: index.created_at_ms,
+            metadata: index.metadata.clone(),
+            entries: Vec::new(),
+            active_leaf: index.active_leaf,
+        };
+        Self::restore_decoded(
+            config,
+            cwd,
+            session_name,
+            persisted_selection,
+            decoded,
+            last_goal_entry_id,
+            has_import_notice,
+            saved_model,
+            header_snapshot,
+            persistence,
+            explicit_tool_dir,
+            host_task_checkout,
+        )
+    }
+
+    fn restore_snapshot(
+        config: RunConfig,
+        mut snapshot: SessionSnapshot,
+        persistence: Persistence,
+        explicit_tool_dir: bool,
+        host_task_checkout: Option<super::session_config::HostTaskCheckout>,
+    ) -> Result<Self> {
+        let cwd = session_working_directory(&snapshot);
         let session_name = snapshot.display_name().map(str::to_owned);
         let persisted_selection = persisted_thinking_selection(&snapshot)?;
+        let decoded = decode_persisted_session(&snapshot)?;
+        let branch = snapshot.active_branch()?;
+        let last_goal_entry_id = branch
+            .iter()
+            .rev()
+            .find(|entry| entry.kind == "goal_state")
+            .map(|entry| entry.id);
+        let has_import_notice = branch
+            .iter()
+            .rev()
+            .take_while(|entry| entry.kind != "message")
+            .any(|entry| entry.kind == storage::transcript::SESSION_IMPORT_ENTRY_KIND);
+        let saved_model = persisted_model_selection(&snapshot)?;
+        if persistence.is_persisted() {
+            persistence.remember_index(snapshot.entries.len(), snapshot.active_leaf);
+            snapshot.entries.clear();
+            snapshot.entries.shrink_to_fit();
+        }
+        Self::restore_decoded(
+            config,
+            cwd,
+            session_name,
+            persisted_selection,
+            decoded,
+            last_goal_entry_id,
+            has_import_notice,
+            saved_model,
+            snapshot,
+            persistence,
+            explicit_tool_dir,
+            host_task_checkout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_decoded(
+        mut config: RunConfig,
+        cwd: Option<PathBuf>,
+        session_name: Option<String>,
+        persisted_selection: ThinkingSelection,
+        decoded: crate::runtime::persistence::DecodedPersistedSession,
+        last_goal_entry_id: Option<EntryId>,
+        has_import_notice: bool,
+        saved_model: Option<PersistedModelSelection>,
+        header_snapshot: SessionSnapshot,
+        persistence: Persistence,
+        explicit_tool_dir: bool,
+        host_task_checkout: Option<super::session_config::HostTaskCheckout>,
+    ) -> Result<Self> {
+        crate::runtime::persistence::apply_session_working_directory_cwd(
+            &mut config,
+            cwd,
+            persistence.id,
+            explicit_tool_dir,
+        );
         let requested_selection = config.thinking_selection;
         config.thinking_selection = match requested_selection {
             ThinkingSelection::Unspecified => persisted_selection,
@@ -557,7 +720,7 @@ impl AgentSession {
             persisted_axes,
             codemode_store,
             settings,
-        ) = decode_persisted_session(&snapshot)?;
+        ) = decoded;
 
         let mut start = config.with_session_defaults(settings);
         start.host_task_checkout = host_task_checkout;
@@ -600,21 +763,15 @@ impl AgentSession {
             && session.thinking_selection.requested() != persisted_selection;
         session
             .background_subagents
-            .prepare_recovery(snapshot.id.to_string());
+            .prepare_recovery(header_snapshot.id.to_string());
         session.messages = messages;
         session.retry_excluded_messages = retry_excluded_messages;
-        session.restore_branch_goal(goal, &snapshot)?;
+        session.restore_branch_goal_entry(goal, last_goal_entry_id);
         session.todos = todos;
         session.restore_permissions(plan, persisted_axes);
         // The next prompt shows the notice, so it stays due until the branch
         // has a message that is newer than the import.
-        if snapshot
-            .active_branch()?
-            .into_iter()
-            .rev()
-            .take_while(|entry| entry.kind != "message")
-            .any(|entry| entry.kind == storage::transcript::SESSION_IMPORT_ENTRY_KIND)
-        {
+        if has_import_notice {
             session.pending_notices.push(
                 "This session comes from a file that recorded permissions or plan mode. Vanora did not apply them. The session uses the permissions of a new one. Change them with `/permissions`.".to_owned(),
             );
@@ -624,7 +781,7 @@ impl AgentSession {
         // A saved model the catalog no longer has would otherwise be
         // substituted again on every resume. Record the substitution once so
         // the branch stores the model the session actually uses.
-        let substitution = persisted_model_selection(&snapshot)?.filter(|selection| {
+        let substitution = saved_model.filter(|selection| {
             let (provider_id, _, model_id) = session.provider.history_identity();
             (selection.provider != provider_id || selection.model_id != model_id)
                 && crate::runtime::model_selection::model_record_for_identity(
@@ -638,7 +795,7 @@ impl AgentSession {
         *session
             .read_snapshot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = header_snapshot;
         session.persistence = Some(persistence);
         if substitution.is_some() {
             let (provider_id, _, model_id) = session.provider.history_identity();
@@ -878,11 +1035,17 @@ impl AgentSession {
         self.mid_convo_state = agent::MidConvoState::default();
         self.invalidate_context_usage();
         let branch_id = branch.id;
-        self.persistence = Some(if save_now {
-            Persistence::existing(store, branch_id)
+        let mut branch = branch;
+        let next_persistence = if save_now {
+            let p = Persistence::existing(store, branch_id);
+            p.remember_index(branch.entries.len(), branch.active_leaf);
+            branch.entries.clear();
+            branch.entries.shrink_to_fit();
+            p
         } else {
             Persistence::pending(store, branch_id)
-        });
+        };
+        self.persistence = Some(next_persistence);
         self.restore_workflow_history();
         *self
             .read_snapshot
@@ -972,20 +1135,11 @@ impl AgentSession {
         Ok(())
     }
 
-    fn restore_branch_goal(
-        &mut self,
-        mut goal: GoalState,
-        snapshot: &SessionSnapshot,
-    ) -> Result<()> {
+    fn restore_branch_goal_entry(&mut self, mut goal: GoalState, last_goal_entry: Option<EntryId>) {
         // Reopening history does not restore its running future. Mark only the
         // interrupted entry so reads agree without writing to the selected branch.
         let interrupted = if goal.note_failed_pass(true, false) {
-            snapshot
-                .active_branch()?
-                .into_iter()
-                .rev()
-                .find(|entry| entry.kind == "goal_state")
-                .map(|entry| entry.id)
+            last_goal_entry
         } else {
             None
         };
@@ -994,6 +1148,16 @@ impl AgentSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = interrupted;
         self.goal = goal;
+    }
+
+    fn restore_branch_goal(&mut self, goal: GoalState, snapshot: &SessionSnapshot) -> Result<()> {
+        let last_goal_entry = snapshot
+            .active_branch()?
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == "goal_state")
+            .map(|entry| entry.id);
+        self.restore_branch_goal_entry(goal, last_goal_entry);
         Ok(())
     }
 
@@ -1053,6 +1217,57 @@ impl AgentSession {
     }
 
     pub(crate) fn refresh_from_active_branch(&mut self) -> Result<()> {
+        if let Some(persistence) = self.persistence.clone().filter(Persistence::is_persisted) {
+            use crate::runtime::storage::transcript::index::IndexedEntryDigest;
+            let (
+                index,
+                (
+                    messages,
+                    retry_excluded_messages,
+                    goal,
+                    todos,
+                    plan,
+                    persisted_axes,
+                    codemode_store,
+                    settings,
+                ),
+            ) = crate::runtime::persistence::decode_persisted_session_indexed(
+                &persistence.store,
+                persistence.id,
+            )?;
+            let last_goal_entry = index
+                .active_branch_indices()?
+                .into_iter()
+                .rev()
+                .find(|&idx| {
+                    matches!(
+                        index.entries[idx as usize].digest,
+                        IndexedEntryDigest::GoalState
+                    )
+                })
+                .map(|idx| index.entries[idx as usize].id);
+            self.messages = messages;
+            self.retry_excluded_messages = retry_excluded_messages;
+            self.restore_branch_goal_entry(goal, last_goal_entry);
+            self.todos = todos;
+            self.apply_decoded_branch_runtime(plan, persisted_axes, settings);
+            self.codemode_store = codemode_store;
+            self.workflows.clear();
+            self.restore_workflow_history();
+            self.invalidate_context_usage();
+            persistence.remember_index(index.entries.len(), index.active_leaf);
+            *self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = SessionSnapshot {
+                id: index.id,
+                created_at_ms: index.created_at_ms,
+                metadata: index.metadata.clone(),
+                entries: Vec::new(),
+                active_leaf: index.active_leaf,
+            };
+            return Ok(());
+        }
         let snapshot = self.active_session_snapshot()?;
         let (
             messages,
@@ -1085,8 +1300,8 @@ impl AgentSession {
     /// phone. Returns whether anything was reloaded. A session that is not
     /// saved yet has no file to follow.
     ///
-    /// The check compares the file's entries with the ones in memory through
-    /// the store's cache, so an unchanged file costs a metadata lookup.
+    /// The check compares the file's entry count and leaf through the store's
+    /// byte-offset index cache, so an unchanged file costs a metadata lookup.
     pub fn reload_if_changed_elsewhere(&mut self) -> Result<bool> {
         let Some(persistence) = &self.persistence else {
             return Ok(false);
@@ -1094,15 +1309,8 @@ impl AgentSession {
         if !persistence.is_persisted() {
             return Ok(false);
         }
-        let on_disk = persistence.store.load_shared(persistence.id)?;
-        let unchanged = {
-            let local = self
-                .read_snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            local.entries.len() == on_disk.entries.len() && local.active_leaf == on_disk.active_leaf
-        };
-        if unchanged {
+        let on_disk = persistence.store.load_index(persistence.id)?;
+        if persistence.matches_index(&on_disk) {
             return Ok(false);
         }
         self.refresh_from_active_branch()?;
@@ -2335,8 +2543,7 @@ pub(crate) mod branch_navigation_tests {
             .apply_goal_action(&json!({"action": "set", "objective": "Throttled writes", "automatic_turn_limit": 4}))
             .unwrap();
         let set_entries = session
-            .read_snapshot
-            .lock()
+            .active_session_snapshot()
             .unwrap()
             .active_branch()
             .unwrap()
@@ -2347,8 +2554,7 @@ pub(crate) mod branch_navigation_tests {
         prompt_session(&mut session).await;
 
         let entries = session
-            .read_snapshot
-            .lock()
+            .active_session_snapshot()
             .unwrap()
             .active_branch()
             .unwrap()

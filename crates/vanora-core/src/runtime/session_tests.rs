@@ -4583,30 +4583,41 @@ mod session_initialization_tests {
         let read_snapshot = Arc::new(Mutex::new(session.clone()));
         let persistence = Persistence::existing(store.clone(), session.id);
 
-        for text in ["first", "second", "third"] {
+        for (expected_len, text) in [(1, "first"), (2, "second"), (3, "third")] {
             let entry = persistence
                 .append(&read_snapshot, "message", json!(text), false)
                 .unwrap();
             let local = read_snapshot.lock().unwrap().clone();
-            assert_eq!(local.entries.last(), Some(&entry));
+            assert!(
+                local.entries.is_empty(),
+                "persisted sessions do not retain full DOM entries in read_snapshot"
+            );
             assert_eq!(local.active_leaf, Some(entry.id));
-            assert_eq!(local, store.load(session.id).unwrap());
+            let index = store.load_index(session.id).unwrap();
+            assert_eq!(index.entries.len(), expected_len);
+            assert_eq!(index.active_leaf, Some(entry.id));
+            assert!(persistence.matches_index(&index));
         }
 
-        // An append this persistence handle did not see leaves the in-memory
-        // copy behind, forcing the next append to reload the stored session.
+        // An append this persistence handle did not see leaves the tracked
+        // state behind until the next append or reload observes it.
         store
             .append(session.id, "message", json!("elsewhere"))
             .unwrap();
-        assert_eq!(read_snapshot.lock().unwrap().entries.len(), 3);
-        assert_eq!(store.load(session.id).unwrap().entries.len(), 4);
+        let after_elsewhere = store.load_index(session.id).unwrap();
+        assert_eq!(after_elsewhere.entries.len(), 4);
+        assert!(!persistence.matches_index(&after_elsewhere));
+
         let entry = persistence
             .append(&read_snapshot, "message", json!("after elsewhere"), false)
             .unwrap();
         let local = read_snapshot.lock().unwrap().clone();
-        assert_eq!(local.entries.last(), Some(&entry));
-        assert_eq!(local, store.load(session.id).unwrap());
-        assert_eq!(local.entries.len(), 5);
+        assert!(local.entries.is_empty());
+        assert_eq!(local.active_leaf, Some(entry.id));
+        let index = store.load_index(session.id).unwrap();
+        assert_eq!(index.entries.len(), 5);
+        assert_eq!(index.active_leaf, Some(entry.id));
+        assert!(persistence.matches_index(&index));
     }
 
     #[test]
@@ -4661,22 +4672,23 @@ mod session_initialization_tests {
         let first = persistence
             .append(&read_snapshot, "message", json!("first"), false)
             .unwrap();
-        let cached = persistence.snapshot(&read_snapshot).unwrap();
-        assert_eq!(persistence.load_count(), 0);
-        assert_eq!(cached.entries.last(), Some(&first));
-        assert_eq!(cached, read_snapshot.lock().unwrap().clone());
+        let index = store.load_index(session.id).unwrap();
+        assert!(persistence.matches_index(&index));
+        assert_eq!(index.active_leaf, Some(first.id));
+        assert!(read_snapshot.lock().unwrap().entries.is_empty());
 
-        // The in-memory leaf no longer describes the file this handle wrote.
-        read_snapshot.lock().unwrap().active_leaf = None;
-        let reloaded = persistence.snapshot(&read_snapshot).unwrap();
+        // An explicit snapshot read loads on demand without pinning DOMs in memory.
+        let loaded = persistence.snapshot(&read_snapshot).unwrap();
         assert_eq!(persistence.load_count(), 1);
-        assert_eq!(reloaded.active_leaf, Some(first.id));
+        assert_eq!(loaded.entries.last(), Some(&first));
 
-        // An append from another handle changes the file the remembered state
-        // proved, so the next read must load the new entry.
+        // An append from another handle invalidates the remembered index state.
         let elsewhere = store
             .append(session.id, "message", json!("elsewhere"))
             .unwrap();
+        let updated = store.load_index(session.id).unwrap();
+        assert!(!persistence.matches_index(&updated));
+        assert_eq!(updated.active_leaf, Some(elsewhere.id));
         let reloaded = persistence.snapshot(&read_snapshot).unwrap();
         assert_eq!(persistence.load_count(), 2);
         assert_eq!(reloaded.entries.last(), Some(&elsewhere));

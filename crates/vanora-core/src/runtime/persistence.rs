@@ -87,9 +87,6 @@ impl Persistence {
         read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
     ) -> Result<crate::runtime::storage::transcript::SessionSnapshot> {
         if self.is_persisted() {
-            if let Some(snapshot) = self.appended_snapshot(read_snapshot) {
-                return Ok(snapshot);
-            }
             #[cfg(test)]
             self.loads.fetch_add(1, Ordering::Relaxed);
             return Ok(self.store.load(self.id)?);
@@ -100,20 +97,28 @@ impl Persistence {
             .clone())
     }
 
-    /// Return the in-memory copy while it still describes the file this handle
-    /// last appended to. A file length or timestamp this handle did not write
-    /// means another writer changed the session, so the caller must reload.
-    pub(crate) fn appended_snapshot(
+    /// Whether the on-disk `index` still matches the file state last written or
+    /// loaded by this session runtime.
+    pub(crate) fn matches_index(
         &self,
-        read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
-    ) -> Option<crate::runtime::storage::transcript::SessionSnapshot> {
-        let appended = self
+        index: &crate::runtime::storage::transcript::index::IndexedSession,
+    ) -> bool {
+        let Some(appended) = self
             .appended
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .copied()?;
-        let metadata = std::fs::metadata(self.store.session_path(self.id)).ok()?;
+            .copied()
+        else {
+            return false;
+        };
+        if index.entries.len() != appended.entry_count || index.active_leaf != appended.active_leaf
+        {
+            return false;
+        }
+        let Ok(metadata) = std::fs::metadata(self.store.session_path(self.id)) else {
+            return false;
+        };
         #[cfg(unix)]
         let same_inode = {
             use std::os::unix::fs::MetadataExt as _;
@@ -121,37 +126,14 @@ impl Persistence {
         };
         #[cfg(not(unix))]
         let same_inode = true;
-        if !same_inode
-            || metadata.len() != appended.len
-            || metadata.modified().ok() != appended.modified
-        {
-            return None;
-        }
-        let snapshot = read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if snapshot.entries.len() != appended.entry_count
-            || snapshot.active_leaf != appended.active_leaf
-        {
-            return None;
-        }
-        Some(snapshot.clone())
+        same_inode
+            && metadata.len() == appended.len
+            && metadata.modified().ok() == appended.modified
     }
 
-    pub(crate) fn remember_appended(
-        &self,
-        read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
-    ) {
-        let snapshot = read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.remember_appended_locked(&snapshot);
-    }
-
-    fn remember_appended_locked(
-        &self,
-        snapshot: &crate::runtime::storage::transcript::SessionSnapshot,
-    ) {
+    /// Record the entry count and leaf cursor observed for the current session
+    /// file without keeping the full `SessionEntry` DOM vector in RAM.
+    pub(crate) fn remember_index(&self, entry_count: usize, active_leaf: Option<EntryId>) {
         let Ok(metadata) = std::fs::metadata(self.store.session_path(self.id)) else {
             return;
         };
@@ -167,8 +149,8 @@ impl Persistence {
             dev: metadata.dev(),
             #[cfg(unix)]
             ino: metadata.ino(),
-            entry_count: snapshot.entries.len(),
-            active_leaf: snapshot.active_leaf,
+            entry_count,
+            active_leaf,
         });
     }
 
@@ -199,35 +181,33 @@ impl Persistence {
                         snapshot.active_leaf = entry.parent_id;
                         return Err(error.into());
                     }
+                    let entry_count = snapshot.entries.len();
+                    let active_leaf = snapshot.active_leaf;
+                    // Persisted sessions read history via `SessionStore::load_index`;
+                    // keep only header metadata and active leaf on `read_snapshot`.
+                    snapshot.entries.clear();
+                    snapshot.entries.shrink_to_fit();
                     self.persisted.store(true, Ordering::Release);
                     drop(snapshot);
-                    self.remember_appended(read_snapshot);
+                    self.remember_index(entry_count, active_leaf);
                 }
                 return Ok(entry);
             }
         }
 
-        // The in-memory copy stays locked across the write, so two appends of
-        // this runtime (a turn and a background subagent's usage record, say)
-        // reach the file and the copy in the same order.
+        // Keep `read_snapshot` locked across the write so concurrent appends
+        // from this runtime update `active_leaf` and `appended` in file order.
         let mut local = read_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let AppendedSessionEntry { entry, index } =
             self.store.append_with_index(self.id, kind, data)?;
-        // The store just wrote at `index`, so a copy with exactly that many
-        // entries only needs the appended entry instead of a full reload.
-        if local.entries.len() == index {
-            local.entries.push(entry.clone());
-            local.active_leaf = Some(entry.id);
-            self.remember_appended_locked(&local);
-        } else {
-            *local = self.store.load(self.id)?;
-            *self
-                .appended
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        local.active_leaf = Some(entry.id);
+        if !local.entries.is_empty() {
+            local.entries.clear();
+            local.entries.shrink_to_fit();
         }
+        self.remember_index(index + 1, Some(entry.id));
         Ok(entry)
     }
 
@@ -235,10 +215,9 @@ impl Persistence {
     /// usage, to the saved session this handle names, from outside the turn
     /// that owns the session.
     ///
-    /// The in-memory copy takes the entry too while it still describes this
-    /// session exactly, so the session never mistakes its own record for a
-    /// change made by another runtime. A copy that moved on (to a fork, or
-    /// after another writer's change) is left for the next reload.
+    /// Updates the tracked on-disk leaf and entry count while this session
+    /// still owns the same ID so `reload_if_changed_elsewhere` does not mistake
+    /// our own bookkeeping record for an external writer's edit.
     pub(crate) fn append_bookkeeping(
         &self,
         read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
@@ -260,11 +239,12 @@ impl Persistence {
         }
         let AppendedSessionEntry { entry, index } =
             self.store.append_with_index(self.id, kind, data)?;
-        if local.entries.len() == index {
-            local.entries.push(entry.clone());
-            local.active_leaf = Some(entry.id);
-            self.remember_appended_locked(&local);
+        local.active_leaf = Some(entry.id);
+        if !local.entries.is_empty() {
+            local.entries.clear();
+            local.entries.shrink_to_fit();
         }
+        self.remember_index(index + 1, Some(entry.id));
         Ok(())
     }
 }
@@ -277,11 +257,13 @@ pub(crate) fn persist_pending_snapshot(
     if persisted.load(Ordering::Acquire) {
         return Ok(());
     }
-    let snapshot = read_snapshot
+    let mut snapshot = read_snapshot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !persisted.load(Ordering::Acquire) {
         store.create_snapshot(&snapshot)?;
+        snapshot.entries.clear();
+        snapshot.entries.shrink_to_fit();
         persisted.store(true, Ordering::Release);
     }
     Ok(())
@@ -321,6 +303,34 @@ pub fn session_additional_workspace_directories(
         .unwrap_or_else(|| Ok(Vec::new()))
 }
 
+pub(crate) fn session_additional_workspace_directories_indexed(
+    store: &SessionStore,
+    id: SessionId,
+) -> Result<Vec<PathBuf>> {
+    use crate::runtime::storage::transcript::index::{IndexedEntryDigest, read_entries_at_offsets};
+    let mut result: Option<Result<Vec<PathBuf>>> = None;
+    store.with_indexed_session(id, |index, file, path| {
+        let work = (|| -> Result<Vec<PathBuf>> {
+            let branch = index.active_branch_indices()?;
+            let Some(last_idx) = branch.into_iter().rev().find(|&idx| {
+                matches!(
+                    index.entries[idx as usize].digest,
+                    IndexedEntryDigest::WorkspaceAdditionalDirectories
+                )
+            }) else {
+                return Ok(Vec::new());
+            };
+            let Some(entry) = read_entries_at_offsets(file, path, index, &[last_idx])?.pop() else {
+                return Ok(Vec::new());
+            };
+            serde_json::from_value(entry.data).map_err(Into::into)
+        })();
+        result = Some(work);
+        Ok(())
+    })?;
+    result.expect("indexed workspace additional directories read ran")
+}
+
 pub fn session_working_directory(snapshot: &SessionSnapshot) -> Option<PathBuf> {
     snapshot.cwd().map(Path::to_path_buf)
 }
@@ -333,10 +343,24 @@ pub(crate) fn apply_session_working_directory(
     session_id: SessionId,
     explicit_override: bool,
 ) {
+    apply_session_working_directory_cwd(
+        config,
+        session_working_directory(snapshot),
+        session_id,
+        explicit_override,
+    );
+}
+
+pub(crate) fn apply_session_working_directory_cwd(
+    config: &mut RunConfig,
+    cwd: Option<PathBuf>,
+    session_id: SessionId,
+    explicit_override: bool,
+) {
     if explicit_override {
         return;
     }
-    match session_working_directory(snapshot) {
+    match cwd {
         Some(cwd) => {
             config.agent_project_dir = cwd.join(".vanora/agents");
             config.tool_dir = cwd;
@@ -497,29 +521,52 @@ pub(crate) fn active_conversation(
     persistence: Option<&Persistence>,
     read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
 ) -> Result<(Vec<EntryId>, Option<agent::AnnouncedPermissions>)> {
-    let read = |snapshot: &SessionSnapshot| -> Result<_> {
-        let branch = snapshot.active_branch()?;
-        let announced = branch
-            .iter()
-            .rev()
-            .find_map(|entry| entry.data.get(ANNOUNCED_PERMISSIONS_FIELD))
-            .and_then(|value| agent::AnnouncedPermissions::deserialize(value).ok());
-        let entry_ids = branch
-            .into_iter()
-            .filter(|entry| is_projected_message_entry(entry))
-            .map(|entry| entry.id)
-            .collect();
-        Ok((entry_ids, announced))
-    };
-    if let Some(persistence) = persistence {
-        read(&persistence.snapshot(read_snapshot)?)
-    } else {
-        read(
-            &read_snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+    if let Some(persistence) = persistence
+        && persistence.is_persisted()
+    {
+        use crate::runtime::storage::transcript::index::read_entries_at_offsets;
+        return persistence
+            .store
+            .with_indexed_session(persistence.id, |index, file, path| {
+                let branch = index.active_branch_indices()?;
+                let entry_ids = branch
+                    .iter()
+                    .filter_map(|&idx| {
+                        let entry = &index.entries[idx as usize];
+                        entry.digest.is_projected_message().then_some(entry.id)
+                    })
+                    .collect();
+                let announced_idx = branch.iter().rev().copied().find(|&idx| {
+                    index.entries[idx as usize]
+                        .digest
+                        .has_announced_permissions()
+                });
+                let announced = match announced_idx {
+                    Some(idx) => read_entries_at_offsets(file, path, index, &[idx])?
+                        .pop()
+                        .and_then(|entry| entry.data.get(ANNOUNCED_PERMISSIONS_FIELD).cloned())
+                        .and_then(|value| agent::AnnouncedPermissions::deserialize(value).ok()),
+                    None => None,
+                };
+                Ok((entry_ids, announced))
+            })
+            .map_err(Into::into);
     }
+    let snapshot = read_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let branch = snapshot.active_branch()?;
+    let announced = branch
+        .iter()
+        .rev()
+        .find_map(|entry| entry.data.get(ANNOUNCED_PERMISSIONS_FIELD))
+        .and_then(|value| agent::AnnouncedPermissions::deserialize(value).ok());
+    let entry_ids = branch
+        .into_iter()
+        .filter(|entry| is_projected_message_entry(entry))
+        .map(|entry| entry.id)
+        .collect();
+    Ok((entry_ids, announced))
 }
 
 pub(crate) type DecodedPersistedSession = (
@@ -655,6 +702,261 @@ pub(crate) fn decode_persisted_session(
         codemode_store,
         persisted_session_settings(snapshot)?,
     ))
+}
+
+/// Decode a persisted session using its compact byte-offset index without
+/// materializing a full [`SessionSnapshot`] JSON DOM.
+pub(crate) fn decode_persisted_session_indexed(
+    store: &SessionStore,
+    id: SessionId,
+) -> Result<(
+    Arc<crate::runtime::storage::transcript::index::IndexedSession>,
+    DecodedPersistedSession,
+)> {
+    use crate::runtime::storage::transcript::index::{IndexedEntryDigest, read_entries_at_offsets};
+
+    let mut out: Option<
+        Result<(
+            Arc<crate::runtime::storage::transcript::index::IndexedSession>,
+            DecodedPersistedSession,
+        )>,
+    > = None;
+
+    let index_arc = store.load_index(id)?;
+    store.with_indexed_session(id, |index, file, path| {
+        let work = (|| -> Result<DecodedPersistedSession> {
+            let branch = index.active_branch_indices()?;
+
+            let mut projected_count = 0usize;
+            let mut last_agent_settings: Option<u32> = None;
+            let mut last_goal: Option<u32> = None;
+            let mut last_todo: Option<u32> = None;
+            let mut last_plan: Option<u32> = None;
+            let mut permission_indices: Vec<u32> = Vec::new();
+            let mut context_edit_indices: Vec<u32> = Vec::new();
+            let mut codemode_indices: Vec<u32> = Vec::new();
+
+            for &idx in &branch {
+                let meta = &index.entries[idx as usize];
+                if meta.digest.is_projected_message() {
+                    projected_count += 1;
+                }
+                match meta.digest {
+                    IndexedEntryDigest::ContextEdit => context_edit_indices.push(idx),
+                    IndexedEntryDigest::GoalState => last_goal = Some(idx),
+                    IndexedEntryDigest::TodoState => last_todo = Some(idx),
+                    IndexedEntryDigest::PlanState => {
+                        last_plan = Some(idx);
+                        // Keep permission updates that follow the latest plan state.
+                        let latest_perm = permission_indices.last().copied();
+                        permission_indices.clear();
+                        if let Some(p_idx) = latest_perm {
+                            permission_indices.push(p_idx);
+                        }
+                    }
+                    IndexedEntryDigest::PermissionState => permission_indices.push(idx),
+                    IndexedEntryDigest::CodeModeStore => codemode_indices.push(idx),
+                    IndexedEntryDigest::AgentSettingsChange => last_agent_settings = Some(idx),
+                    _ => {}
+                }
+            }
+
+            // Collect only the entry indices that genuinely need to be read from disk.
+            let mut seek_set = std::collections::BTreeSet::<u32>::new();
+            for &idx in &context_edit_indices {
+                seek_set.insert(idx);
+            }
+            if let Some(idx) = last_goal {
+                seek_set.insert(idx);
+            }
+            if let Some(idx) = last_todo {
+                seek_set.insert(idx);
+            }
+            if let Some(idx) = last_plan {
+                seek_set.insert(idx);
+            }
+            for &idx in &permission_indices {
+                seek_set.insert(idx);
+            }
+            for &idx in &codemode_indices {
+                seek_set.insert(idx);
+            }
+            if let Some(idx) = last_agent_settings {
+                seek_set.insert(idx);
+            }
+            for &idx in &branch {
+                if index.entries[idx as usize].digest.is_projected_message() {
+                    seek_set.insert(idx);
+                }
+            }
+
+            let seek_indices: Vec<u32> = seek_set.into_iter().collect();
+            let loaded_entries = read_entries_at_offsets(file, path, index, &seek_indices)?;
+            let mut entry_map: HashMap<u32, SessionEntry> =
+                seek_indices.into_iter().zip(loaded_entries).collect();
+
+            let mut messages = Vec::with_capacity(projected_count);
+            let mut message_entry_ids = Vec::with_capacity(projected_count);
+            let mut excluded_entry_ids = std::collections::HashSet::new();
+            let mut goal = GoalState::default();
+            let mut todos = TodoState::default();
+            let mut plan = PlanState::default();
+            let mut permission_axes = None;
+            let mut codemode_store = codemode::CodeModeStore::default();
+
+            for &idx in &branch {
+                let meta = &index.entries[idx as usize];
+                match meta.digest {
+                    IndexedEntryDigest::Message(_) => {
+                        let entry = entry_map.remove(&idx).expect("message was seek-read");
+                        if entry
+                            .data
+                            .get(RPC_BASH_DATA_FIELD)
+                            .and_then(|bash| bash.get("excludeFromContext"))
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            excluded_entry_ids.insert(entry.id);
+                        }
+                        messages.push(serde_json::from_value(entry.data).with_context(|| {
+                            format!("decode persisted conversation entry {}", entry.id)
+                        })?);
+                        message_entry_ids.push(entry.id);
+                    }
+                    IndexedEntryDigest::CustomMessage {
+                        is_runtime_notification: true,
+                        ..
+                    } => {
+                        let entry = entry_map.remove(&idx).expect("notification was seek-read");
+                        messages.push(decode_runtime_notification(&entry)?);
+                        message_entry_ids.push(entry.id);
+                    }
+                    IndexedEntryDigest::Compaction { .. } => {
+                        let entry = entry_map
+                            .remove(&idx)
+                            .expect("compaction entry was seek-read");
+                        messages.push(agent::compaction_entry_message(&entry.data).with_context(
+                            || format!("decode persisted compaction entry {}", entry.id),
+                        )?);
+                        message_entry_ids.push(entry.id);
+                    }
+                    IndexedEntryDigest::BranchSummary { non_empty: true } => {
+                        let entry = entry_map
+                            .remove(&idx)
+                            .expect("branch summary was seek-read");
+                        let summary = BranchSummaryData::from_entry(&entry).with_context(|| {
+                            format!("decode persisted branch summary entry {}", entry.id)
+                        })?;
+                        if !summary.summary.trim().is_empty() {
+                            messages.push(model::Message::UserAt {
+                                text: agent::branch_summary::branch_summary_context_text(
+                                    &summary.summary,
+                                ),
+                                timestamp: entry.created_at_ms,
+                                author: None,
+                                room_class: None,
+                            });
+                            message_entry_ids.push(entry.id);
+                        }
+                    }
+                    IndexedEntryDigest::ContextEdit => {
+                        let entry = entry_map.remove(&idx).expect("context_edit was seek-read");
+                        if let Some(entry_ids) =
+                            entry.data.get("excludeEntryIds").and_then(Value::as_array)
+                        {
+                            for value in entry_ids {
+                                let value = value.as_str().with_context(|| {
+                                    format!(
+                                        "context edit entry {} has a non-string target ID",
+                                        entry.id
+                                    )
+                                })?;
+                                excluded_entry_ids.insert(value.parse::<EntryId>().with_context(
+                                    || {
+                                        format!(
+                                            "context edit entry {} has an invalid target ID",
+                                            entry.id
+                                        )
+                                    },
+                                )?);
+                            }
+                        }
+                    }
+                    IndexedEntryDigest::GoalState if Some(idx) == last_goal => {
+                        let entry = entry_map.remove(&idx).expect("goal_state was seek-read");
+                        goal = serde_json::from_value(entry.data).with_context(|| {
+                            format!("decode persisted goal state entry {}", entry.id)
+                        })?;
+                    }
+                    IndexedEntryDigest::TodoState if Some(idx) == last_todo => {
+                        let entry = entry_map.remove(&idx).expect("todo_state was seek-read");
+                        todos = serde_json::from_value(entry.data).with_context(|| {
+                            format!("decode persisted TODO state entry {}", entry.id)
+                        })?;
+                    }
+                    IndexedEntryDigest::PlanState if Some(idx) == last_plan => {
+                        let entry = entry_map.remove(&idx).expect("plan_state was seek-read");
+                        plan = serde_json::from_value(entry.data).with_context(|| {
+                            format!("decode persisted plan state entry {}", entry.id)
+                        })?;
+                    }
+                    IndexedEntryDigest::PermissionState => {
+                        if let Some(entry) = entry_map.remove(&idx) {
+                            let axes = crate::runtime::permissions::PermissionAxes::deserialize(
+                                &entry.data,
+                            )
+                            .with_context(|| {
+                                format!("decode persisted permission state entry {}", entry.id)
+                            })?;
+                            if last_plan.is_some_and(|p| idx > p) {
+                                plan.permission_changed(axes.for_host().sandbox_mode);
+                            }
+                            permission_axes = Some(axes);
+                        }
+                    }
+                    IndexedEntryDigest::CodeModeStore => {
+                        let entry = entry_map
+                            .remove(&idx)
+                            .expect("codemode_store was seek-read");
+                        let writes: codemode::StoreWrites = serde_json::from_value(entry.data)
+                            .with_context(|| {
+                                format!("decode persisted CodeMode store entry {}", entry.id)
+                            })?;
+                        codemode::apply_store_writes(&mut codemode_store, &writes);
+                    }
+                    _ => {}
+                }
+            }
+
+            goal.mark_persisted();
+            let retry_excluded_messages = message_entry_ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry_id)| excluded_entry_ids.contains(entry_id).then_some(i))
+                .collect();
+            let settings_entry = last_agent_settings.and_then(|idx| entry_map.remove(&idx));
+            let settings = crate::runtime::model_selection::decode_session_settings_from_parts(
+                &index.metadata.0,
+                settings_entry.as_ref(),
+            )?;
+
+            messages.shrink_to_fit();
+            message_entry_ids.shrink_to_fit();
+            Ok((
+                messages,
+                retry_excluded_messages,
+                goal,
+                todos,
+                plan,
+                permission_axes,
+                codemode_store,
+                settings,
+            ))
+        })();
+        out = Some(work.map(|decoded| (Arc::clone(&index_arc), decoded)));
+        Ok(())
+    })?;
+    out.expect("indexed decode ran")
 }
 
 /// Format Unix milliseconds as JavaScript Date.toISOString() does, which is

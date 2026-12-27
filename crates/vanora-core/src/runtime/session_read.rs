@@ -292,7 +292,12 @@ const MIN_TIMED_RESPONSE_MS: u64 = 200;
 impl SessionTokenSpeed {
     /// Adds one saved response: its output tokens, its whole duration, and when its first token
     /// arrived, both in milliseconds after the request.
-    fn add(&mut self, output_tokens: u64, duration_ms: u64, first_token_ms: Option<u64>) {
+    pub(crate) fn add(
+        &mut self,
+        output_tokens: u64,
+        duration_ms: u64,
+        first_token_ms: Option<u64>,
+    ) {
         let writing_ms = duration_ms.saturating_sub(first_token_ms.unwrap_or(0));
         if output_tokens == 0 || writing_ms < MIN_TIMED_RESPONSE_MS {
             return;
@@ -852,6 +857,11 @@ impl SessionReadHandle {
 
     /// Read the latest HTML for a preview in the selected branch.
     pub fn html_preview(&self, id: &str) -> Result<Option<String>> {
+        if let Some((store, session_id)) = self.saved_session() {
+            return crate::runtime::html_preview::session_html_preview_indexed(
+                store, session_id, id,
+            );
+        }
         self.read_session(|snapshot| {
             Ok(crate::runtime::session_html_preview(snapshot, id)?.map(str::to_owned))
         })
@@ -859,6 +869,11 @@ impl SessionReadHandle {
 
     /// Read the side questions recorded on the selected branch, oldest first.
     pub fn side_question_history(&self) -> Result<Vec<crate::runtime::SideQuestionRecord>> {
+        if let Some((store, session_id)) = self.saved_session() {
+            return Ok(
+                crate::runtime::side_question::side_question_history_indexed(store, session_id),
+            );
+        }
         self.read_session(|snapshot| {
             Ok(crate::runtime::side_question::side_question_history(
                 snapshot,
@@ -903,6 +918,11 @@ impl SessionReadHandle {
     pub(crate) fn conversation_messages(
         &self,
     ) -> Result<(Vec<model::Message>, std::collections::HashSet<usize>)> {
+        if let Some((store, id)) = self.saved_session() {
+            let (_, (messages, excluded, ..)) =
+                crate::runtime::persistence::decode_persisted_session_indexed(store, id)?;
+            return Ok((messages, excluded));
+        }
         self.read_session(|snapshot| {
             let (messages, excluded, ..) =
                 crate::runtime::persistence::decode_persisted_session(snapshot)?;
@@ -1032,6 +1052,11 @@ impl SessionReadHandle {
     /// the session. Matches `stats` of [`SessionReadHandle::load_flat`].
     pub fn load_stats(&self) -> Result<SessionStatsSnapshot> {
         let session_id = self.session_id();
+        if let Some((store, id)) = self.saved_session() {
+            let mut stats = store.load_index(id)?.stats.clone();
+            stats.session_id = session_id.map(|id| id.to_string());
+            return Ok(stats);
+        }
         self.read_session(|snapshot| Ok(compute_session_stats(snapshot, session_id)))
     }
 
@@ -1039,6 +1064,29 @@ impl SessionReadHandle {
     /// the rest of the session. Matches `fork_messages` of
     /// [`SessionReadHandle::load_flat`].
     pub fn load_fork_messages(&self) -> Result<Vec<Value>> {
+        if let Some((store, id)) = self.saved_session() {
+            use crate::runtime::storage::transcript::index::{
+                IndexedEntryDigest, IndexedMessageRole, msg_flags, read_entries_at_offsets,
+            };
+            return Ok(store.with_indexed_session(id, |index, file, path| {
+                let indices: Vec<u32> = index
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, entry)| match entry.digest {
+                        IndexedEntryDigest::Message(msg)
+                            if msg.role == IndexedMessageRole::User
+                                && msg.has(msg_flags::HAS_USER_FORK_CONTENT) =>
+                        {
+                            Some(i as u32)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let entries = read_entries_at_offsets(file, path, index, &indices)?;
+                Ok(session_fork_messages(&entries))
+            })?);
+        }
         self.read_session(|snapshot| Ok(session_fork_messages(&snapshot.entries)))
     }
 
@@ -1048,6 +1096,33 @@ impl SessionReadHandle {
         active_branch_only: bool,
         include_images: bool,
     ) -> Result<Vec<crate::protocol::ForkMessage>> {
+        if let Some((store, id)) = self.saved_session() {
+            use crate::runtime::storage::transcript::index::{
+                IndexedEntryDigest, IndexedMessageRole, msg_flags, read_entries_at_offsets,
+            };
+            return Ok(store.with_indexed_session(id, |index, file, path| {
+                let is_fork = |idx: u32| match index.entries[idx as usize].digest {
+                    IndexedEntryDigest::Message(msg) => {
+                        msg.role == IndexedMessageRole::User
+                            && msg.has(msg_flags::HAS_USER_FORK_CONTENT)
+                    }
+                    _ => false,
+                };
+                let indices: Vec<u32> = if active_branch_only {
+                    index
+                        .active_branch_indices()?
+                        .into_iter()
+                        .filter(|&idx| is_fork(idx))
+                        .collect()
+                } else {
+                    (0..index.entries.len() as u32)
+                        .filter(|&idx| is_fork(idx))
+                        .collect()
+                };
+                let entries = read_entries_at_offsets(file, path, index, &indices)?;
+                Ok(typed_fork_messages(&entries, include_images))
+            })?);
+        }
         self.read_session(|snapshot| {
             Ok(if active_branch_only {
                 typed_fork_messages(snapshot.active_branch()?, include_images)
@@ -1061,6 +1136,56 @@ impl SessionReadHandle {
     /// assistant messages. Matches `last_assistant_text` of
     /// [`SessionReadHandle::load_flat`].
     pub fn load_last_assistant_text(&self) -> Result<Option<String>> {
+        if let Some((store, id)) = self.saved_session() {
+            use crate::runtime::storage::transcript::index::{
+                IndexedEntryDigest, IndexedMessageRole, msg_flags, read_entries_at_offsets,
+            };
+            let mut result: Option<Result<Option<String>>> = None;
+            store.with_indexed_session(id, |index, file, path| {
+                let work = (|| -> Result<Option<String>> {
+                    let branch = index.active_branch_indices()?;
+                    let edit_indices: Vec<u32> = branch
+                        .iter()
+                        .copied()
+                        .filter(|&idx| {
+                            matches!(
+                                index.entries[idx as usize].digest,
+                                IndexedEntryDigest::ContextEdit
+                            )
+                        })
+                        .collect();
+                    let edits = read_entries_at_offsets(file, path, index, &edit_indices)?;
+                    let mut excluded_entry_ids = std::collections::HashSet::new();
+                    for entry in &edits {
+                        add_context_exclusions(entry, &mut excluded_entry_ids)?;
+                    }
+                    for idx in branch.into_iter().rev() {
+                        let meta = &index.entries[idx as usize];
+                        if excluded_entry_ids.contains(&meta.id) {
+                            continue;
+                        }
+                        if let IndexedEntryDigest::Message(msg) = meta.digest
+                            && msg.role == IndexedMessageRole::Assistant
+                            && (msg.has(msg_flags::STOP_IS_STOP) || msg.has(msg_flags::HAS_TEXT))
+                        {
+                            if !msg.has(msg_flags::HAS_TEXT) {
+                                return Ok(None);
+                            }
+                            let entries = read_entries_at_offsets(file, path, index, &[idx])?;
+                            let entry = entries.first().expect("indexed assistant entry");
+                            let message = decode_message_entry(entry)?;
+                            if let Some((_, text)) = assistant_text_candidate(entry.id, &message) {
+                                return Ok(text);
+                            }
+                        }
+                    }
+                    Ok(None)
+                })();
+                result = Some(work);
+                Ok(())
+            })?;
+            return result.expect("indexed assistant read ran");
+        }
         self.read_session(|snapshot| {
             let mut candidates = Vec::new();
             let mut excluded_entry_ids = std::collections::HashSet::new();
@@ -1108,6 +1233,19 @@ impl SessionReadHandle {
             .interrupted_goal_entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((store, id)) = self.saved_session()
+            && (!projection.entries || recent.is_some())
+        {
+            return project_indexed_session(
+                store,
+                id,
+                session_id,
+                projection,
+                recent,
+                selection,
+                interrupted_goal_entry,
+            );
+        }
         if projection.history {
             // Decoding every message takes long enough that an in-memory
             // session is copied first rather than read under its lock.
@@ -1132,6 +1270,286 @@ impl SessionReadHandle {
             )
         })
     }
+}
+
+fn project_indexed_session(
+    store: &SessionStore,
+    id: SessionId,
+    session_id: Option<SessionId>,
+    projection: Projection,
+    recent: Option<(NonZeroUsize, usize)>,
+    selection: Option<&super::session_model::LiveSelection>,
+    interrupted_goal_entry: Option<EntryId>,
+) -> Result<(SessionReadSnapshot, Option<EntryId>)> {
+    use crate::runtime::storage::transcript::index::{
+        IndexedEntryDigest, read_entries_at_offsets, read_history_page_entries_before,
+    };
+
+    let mut result: Option<Result<(SessionReadSnapshot, Option<EntryId>)>> = None;
+    store.with_indexed_session(id, |index, file, path| {
+        let work = (|| -> Result<(SessionReadSnapshot, Option<EntryId>)> {
+            let mut stats = if projection.history {
+                index.stats.clone()
+            } else {
+                SessionStatsSnapshot::default()
+            };
+            if projection.history {
+                stats.session_id = session_id.map(|id| id.to_string());
+            }
+
+            let branch = index.active_branch_indices()?;
+            let mut message_count = 0usize;
+            let mut last_agent_settings: Option<u32> = None;
+            let mut last_model_change: Option<u32> = None;
+            let mut last_thinking_change: Option<u32> = None;
+            let mut last_goal: Option<u32> = None;
+            let mut last_todo: Option<u32> = None;
+            let mut last_plan: Option<u32> = None;
+            let mut permission_after_plan: Vec<u32> = Vec::new();
+            let mut context_edits: Vec<u32> = Vec::new();
+            let mut codemode_stores: Vec<u32> = Vec::new();
+
+            for &idx in &branch {
+                match index.entries[idx as usize].digest {
+                    IndexedEntryDigest::Message(_)
+                    | IndexedEntryDigest::Compaction { .. }
+                    | IndexedEntryDigest::BranchSummary { .. }
+                    | IndexedEntryDigest::CustomMessage {
+                        is_runtime_notification: true,
+                        ..
+                    } => {
+                        message_count += 1;
+                    }
+                    IndexedEntryDigest::AgentSettingsChange => last_agent_settings = Some(idx),
+                    IndexedEntryDigest::ModelChange => last_model_change = Some(idx),
+                    IndexedEntryDigest::ThinkingLevelChange => last_thinking_change = Some(idx),
+                    IndexedEntryDigest::GoalState => last_goal = Some(idx),
+                    IndexedEntryDigest::TodoState => last_todo = Some(idx),
+                    IndexedEntryDigest::PlanState => {
+                        last_plan = Some(idx);
+                        permission_after_plan.clear();
+                    }
+                    IndexedEntryDigest::PermissionState if last_plan.is_some() => {
+                        permission_after_plan.push(idx);
+                    }
+                    IndexedEntryDigest::ContextEdit if projection.history => {
+                        context_edits.push(idx);
+                    }
+                    IndexedEntryDigest::CodeModeStore if projection.history => {
+                        codemode_stores.push(idx);
+                    }
+                    _ => {}
+                }
+            }
+
+            let read_one = |file: &mut std::fs::File,
+                            idx: Option<u32>|
+             -> Result<
+                Option<crate::runtime::storage::transcript::SessionEntry>,
+            > {
+                match idx {
+                    Some(idx) => Ok(read_entries_at_offsets(file, path, index, &[idx])?.pop()),
+                    None => Ok(None),
+                }
+            };
+
+            let agent_settings_entry = read_one(file, last_agent_settings)?;
+            let agent_settings =
+                crate::runtime::model_selection::decode_session_settings_from_parts(
+                    &index.metadata.0,
+                    agent_settings_entry.as_ref(),
+                )?;
+
+            let (model, thinking_selection) = if let Some(selected) = selection {
+                let (model, thinking) = selected.read()?;
+                (Some(model), thinking)
+            } else {
+                let model_entry = read_one(file, last_model_change)?;
+                let model = crate::runtime::model_selection::persisted_model_selection_from_parts(
+                    model_entry.as_ref(),
+                    &index.metadata.0,
+                )?
+                .as_ref()
+                .map(|selection| {
+                    model_info_value(
+                        model_record_for_identity(&selection.provider, &selection.model_id)?
+                            .as_ref(),
+                        &selection.provider,
+                        &selection.model_id,
+                        selection.api.as_deref(),
+                        None,
+                    )
+                })
+                .transpose()?;
+                let thinking_entry = read_one(file, last_thinking_change)?;
+                let thinking = crate::runtime::model_selection::decode_thinking_level_entry(
+                    thinking_entry.as_ref(),
+                )?;
+                (model, thinking)
+            };
+
+            let mut goal = GoalState::default();
+            if let Some(entry) = read_one(file, last_goal)? {
+                goal = GoalState::deserialize(&entry.data)
+                    .with_context(|| format!("decode persisted goal state entry {}", entry.id))?;
+                if Some(entry.id) == interrupted_goal_entry {
+                    goal.note_failed_pass(true, false);
+                }
+            }
+
+            let mut todos = TodoState::default();
+            if let Some(entry) = read_one(file, last_todo)? {
+                todos = TodoState::deserialize(&entry.data)
+                    .with_context(|| format!("decode persisted TODO state entry {}", entry.id))?;
+            }
+
+            let mut plan = PlanState::default();
+            if let Some(entry) = read_one(file, last_plan)? {
+                plan = PlanState::deserialize(&entry.data)
+                    .with_context(|| format!("decode persisted plan state entry {}", entry.id))?;
+                if plan.is_active() && !permission_after_plan.is_empty() {
+                    let perms = read_entries_at_offsets(file, path, index, &permission_after_plan)?;
+                    for entry in &perms {
+                        let axes =
+                            crate::runtime::permissions::PermissionAxes::deserialize(&entry.data)
+                                .with_context(|| {
+                                format!("decode persisted permission state entry {}", entry.id)
+                            })?;
+                        plan.permission_changed(axes.for_host().sandbox_mode);
+                    }
+                }
+            }
+
+            let mut messages = Vec::new();
+            let mut assistant_candidates = Vec::new();
+            let mut excluded_entry_ids = std::collections::HashSet::new();
+            let mut entries_values = Vec::new();
+            let mut fork_messages = Vec::new();
+            let mut older_before = None;
+            let mut labels = HashMap::new();
+
+            if projection.history {
+                if !context_edits.is_empty() {
+                    let edits = read_entries_at_offsets(file, path, index, &context_edits)?;
+                    for entry in &edits {
+                        add_context_exclusions(entry, &mut excluded_entry_ids)?;
+                    }
+                }
+                if !codemode_stores.is_empty() {
+                    let stores = read_entries_at_offsets(file, path, index, &codemode_stores)?;
+                    for entry in &stores {
+                        let _: codemode::StoreWrites =
+                            codemode::StoreWrites::deserialize(&entry.data).with_context(|| {
+                                format!("decode persisted CodeMode store entry {}", entry.id)
+                            })?;
+                    }
+                }
+                if let Some((max_entries, max_entry_bytes)) = recent {
+                    let (page_entries, cursor) = read_history_page_entries_before(
+                        file,
+                        path,
+                        index,
+                        None,
+                        max_entries,
+                        max_entry_bytes,
+                    )?;
+                    older_before = cursor;
+                    for entry in &page_entries {
+                        match entry.kind.as_str() {
+                            "branch_summary" => {
+                                let summary =
+                                    BranchSummaryData::from_entry(entry).with_context(|| {
+                                        format!(
+                                            "decode persisted branch summary entry {}",
+                                            entry.id
+                                        )
+                                    })?;
+                                if !summary.summary.trim().is_empty() {
+                                    messages.push(serde_json::json!({
+                                        "type": "branch_summary",
+                                        "payload": serde_json::to_value(summary)?,
+                                    }));
+                                }
+                            }
+                            COMPACTION_ENTRY_KIND => {
+                                let message = agent::compaction_entry_message(&entry.data)
+                                    .with_context(|| {
+                                        format!("decode persisted compaction entry {}", entry.id)
+                                    })?;
+                                messages.push(serde_json::to_value(message)?);
+                            }
+                            "message" => {
+                                let message = decode_message_entry(entry)?;
+                                assistant_candidates
+                                    .extend(assistant_text_candidate(entry.id, &message));
+                                messages.push(serde_json::to_value(message)?);
+                            }
+                            "custom_message"
+                                if entry.data["customType"]
+                                    == crate::runtime::RUNTIME_NOTIFICATION_TYPE =>
+                            {
+                                let message =
+                                    crate::runtime::persistence::decode_runtime_notification(
+                                        entry,
+                                    )?;
+                                messages.push(serde_json::to_value(message)?);
+                            }
+                            _ => {}
+                        }
+                    }
+                    fork_messages = session_fork_messages(&page_entries);
+                    if projection.entries {
+                        entries_values = page_entries
+                            .iter()
+                            .map(serde_json::to_value)
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                    }
+                }
+                let label_indices: Vec<u32> = index
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| {
+                        matches!(e.digest, IndexedEntryDigest::Label).then_some(i as u32)
+                    })
+                    .collect();
+                if !label_indices.is_empty() {
+                    let label_entries = read_entries_at_offsets(file, path, index, &label_indices)?;
+                    labels =
+                        crate::runtime::storage::transcript::resolve_session_labels(&label_entries)
+                            .into_iter()
+                            .map(|(target, label)| (target.to_string(), label))
+                            .collect();
+                }
+            }
+
+            let last_assistant_text =
+                newest_assistant_text(assistant_candidates, &excluded_entry_ids);
+            let view = SessionReadSnapshot {
+                session_id,
+                session_name: index.display_name().map(str::to_owned),
+                message_count,
+                stats,
+                model,
+                thinking_selection,
+                auto_compaction_enabled: agent_settings.auto_compaction_enabled,
+                auto_retry_enabled: agent_settings.auto_retry_enabled,
+                goal: serde_json::to_value(goal)?,
+                todos: serde_json::to_value(todos)?,
+                plan: serde_json::to_value(plan)?,
+                messages,
+                fork_messages,
+                entries: entries_values,
+                labels,
+                active_leaf: index.active_leaf.map(|leaf| leaf.to_string()),
+                last_assistant_text,
+            };
+            Ok((view, older_before))
+        })();
+        result = Some(work);
+        Ok(())
+    })?;
+    result.expect("indexed projection ran")
 }
 
 fn project_session(

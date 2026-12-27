@@ -58,7 +58,10 @@ impl SessionManager {
         &self,
         id: SessionId,
         grants: &SessionGrantStore,
-    ) -> std::result::Result<Arc<SessionSnapshot>, SessionAccessError> {
+    ) -> std::result::Result<
+        Arc<crate::runtime::storage::transcript::index::IndexedSession>,
+        SessionAccessError,
+    > {
         let (workspace, store) = self
             .find_legacy_session(id, grants)
             .map_err(SessionAccessError::Failed)?
@@ -73,7 +76,7 @@ impl SessionManager {
         // must pass the same identity checks as an explicit session import.
         match self.persist_session_import(import, grants, false) {
             Ok(_) | Err(SessionImportError::AlreadyExists(_)) => {
-                self.store.load_shared(id).map_err(SessionAccessError::from)
+                self.store.load_index(id).map_err(SessionAccessError::from)
             }
             Err(SessionImportError::Archived(_)) => Err(SessionAccessError::Archived(id)),
             Err(SessionImportError::Retired(_)) => Err(SessionAccessError::NotFound(id)),

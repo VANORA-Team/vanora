@@ -17,14 +17,7 @@ use axum::{
 use axum_server::tls_rustls::RustlsConfig;
 use serde::Deserialize;
 use serde_json::json;
-use std::{
-    collections::{HashMap, VecDeque},
-    future::Future,
-    num::NonZeroUsize,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    time::SystemTime,
-};
+use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc};
 use tokio::{net::TcpListener, sync::broadcast, sync::oneshot};
 
 use crate::remote::relay::TaskReports;
@@ -50,7 +43,6 @@ use crate::server::durable::{
 };
 use crate::server::multiplex::connection_websocket;
 use crate::server::remote::session_websocket;
-use crate::server::sync::mutex_lock;
 use crate::server::{https, session_export, session_history, session_requests};
 
 use anyhow::Context;
@@ -60,9 +52,6 @@ use std::time::Duration;
 pub(crate) const SESSION_ERROR_CODE_HEADER: &str = "x-vanora-error-code";
 const MIN_OWNER_TOKEN_LENGTH: usize = 32;
 const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
-/// Parsed saved-session snapshots kept for repeated history pages. Each entry
-/// is one full session, so the bound stays small.
-const SAVED_SESSION_CACHE_ENTRIES: usize = 4;
 
 /// Identify terminal access failures and retryable restoration errors.
 pub(crate) fn session_access_error_response(error: SessionAccessError) -> Response {
@@ -120,7 +109,6 @@ pub(crate) struct ServerState {
     pub(crate) grants: Arc<SessionGrantStore>,
     pub(crate) provider_auth: Arc<tokio::sync::Semaphore>,
     pub(crate) grant_revocations: broadcast::Sender<SessionGrantId>,
-    saved_sessions: Arc<Mutex<SavedSessionCache>>,
     pub(crate) downloads: Arc<session_export::DownloadSlots>,
     pub(crate) local_plugins: LocalPluginRegistry,
     pub(crate) ws_queues: Arc<ConnectionQueueMetrics>,
@@ -169,7 +157,6 @@ pub(crate) fn lan_state_for_test(
         grants: Arc::new(SessionGrantStore::open_in(core)?),
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
-        saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
         downloads: Arc::default(),
         local_plugins,
         ws_queues: Arc::new(ConnectionQueueMetrics::default()),
@@ -447,7 +434,6 @@ pub async fn serve_inner(
         grants: Arc::new(grants),
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
-        saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
         downloads: Arc::default(),
         local_plugins,
         ws_queues: Arc::new(ConnectionQueueMetrics::default()),
@@ -1175,7 +1161,6 @@ async fn change_saved_model(
             ChangeSavedModelError::BranchChanged => StatusCode::CONFLICT.into(),
             ChangeSavedModelError::Interrupted => StatusCode::INTERNAL_SERVER_ERROR.into(),
         })?;
-    mutex_lock(&state.saved_sessions).invalidate(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1197,7 +1182,6 @@ async fn rename_saved_session(
         .rename_saved_session(id, name.to_owned())
         .await
         .map_err(SessionHttpError::Access)?;
-    mutex_lock(&state.saved_sessions).invalidate(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1214,7 +1198,6 @@ async fn delete_saved_session(
         .delete_saved_session(id)
         .await
         .map_err(SessionHttpError::Access)?;
-    mutex_lock(&state.saved_sessions).invalidate(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1672,10 +1655,13 @@ pub(crate) async fn read_saved_http_session<T: Send + 'static>(
 ) -> Result<T, SessionHttpError> {
     authorized_task_session(state, principal, session_id).await?;
     let sessions = state.sessions.clone();
-    let saved_sessions = Arc::clone(&state.saved_sessions);
     let result = tokio::task::spawn_blocking(move || {
         ensure_active_saved_session(&sessions, session_id)?;
-        let snapshot = cached_saved_snapshot(&sessions.store, &saved_sessions, session_id)?;
+        let snapshot = sessions
+            .store
+            .load_shared(session_id)
+            .map_err(SessionAccessError::from)
+            .map_err(saved_session_access_error)?;
         read(snapshot)
     })
     .await;
@@ -1686,127 +1672,25 @@ pub(crate) async fn read_saved_http_session<T: Send + 'static>(
     result.map_err(|error| saved_session_access_error(SessionAccessError::Failed(error.into())))?
 }
 
-/// Statistics identifying the exact saved file a snapshot was parsed from.
-///
-/// Every writer appends to or atomically replaces the JSONL file, so a length
-/// or modification-time change means the next page must be parsed again.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SavedFileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl SavedFileStamp {
-    fn read(path: &std::path::Path) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt as _;
-        let metadata = std::fs::metadata(path)?;
-        Ok(Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            dev: metadata.dev(),
-            #[cfg(unix)]
-            ino: metadata.ino(),
-        })
-    }
-}
-
-#[derive(Default)]
-struct SavedSessionCache {
-    entries: HashMap<SessionId, CachedSavedSession>,
-    order: VecDeque<SessionId>,
-}
-
-struct CachedSavedSession {
-    stamp: SavedFileStamp,
-    snapshot: Arc<SessionSnapshot>,
-}
-
-impl SavedSessionCache {
-    fn get(
-        &mut self,
-        session_id: SessionId,
-        stamp: SavedFileStamp,
-    ) -> Option<Arc<SessionSnapshot>> {
-        let cached = self.entries.get(&session_id)?;
-        if cached.stamp != stamp {
-            self.remove(session_id);
-            return None;
-        }
-        let snapshot = Arc::clone(&cached.snapshot);
-        self.touch(session_id);
-        Some(snapshot)
-    }
-
-    fn insert(
-        &mut self,
-        session_id: SessionId,
-        stamp: SavedFileStamp,
-        snapshot: Arc<SessionSnapshot>,
-    ) {
-        self.entries
-            .insert(session_id, CachedSavedSession { stamp, snapshot });
-        self.touch(session_id);
-        while self.entries.len() > SAVED_SESSION_CACHE_ENTRIES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn invalidate(&mut self, session_id: SessionId) {
-        self.remove(session_id);
-    }
-
-    fn touch(&mut self, session_id: SessionId) {
-        self.order.retain(|cached| *cached != session_id);
-        self.order.push_back(session_id);
-    }
-
-    fn remove(&mut self, session_id: SessionId) {
-        self.entries.remove(&session_id);
-        self.order.retain(|cached| *cached != session_id);
-    }
-}
-
-/// Load one saved session, reusing its parsed snapshot while the file is
-/// unchanged. The stamps are read before and after the locked `SessionStore::load`
-/// and must match; a concurrent append therefore skips the cache instead of
-/// caching a snapshot under the wrong file state.
-fn cached_saved_snapshot(
-    store: &SessionStore,
-    cache: &Mutex<SavedSessionCache>,
+/// Run a saved-session read using the store's compact byte-offset index rather
+/// than materializing a full [`SessionSnapshot`] JSON DOM.
+pub(crate) async fn read_saved_http_session_indexed<T: Send + 'static>(
+    state: &ServerState,
+    principal: &AuthenticatedPrincipal,
     session_id: SessionId,
-) -> Result<Arc<SessionSnapshot>, SessionHttpError> {
-    let path = store.session_path(session_id);
-    let stamp = SavedFileStamp::read(&path).ok();
-    if let Some(stamp) = stamp
-        && let Some(snapshot) = mutex_lock(cache).get(session_id, stamp)
-    {
-        return Ok(snapshot);
-    }
-    if stamp.is_none() {
-        mutex_lock(cache).invalidate(session_id);
-    }
-    // The store's own cache parses only appended lines after a change, so a
-    // page read after the session grew does not reparse the whole file.
-    let snapshot = store
-        .load_shared(session_id)
-        .map_err(SessionAccessError::from)
-        .map_err(saved_session_access_error)?;
-    if let Some(stamp) = stamp
-        && SavedFileStamp::read(&path).ok() == Some(stamp)
-    {
-        mutex_lock(cache).insert(session_id, stamp, Arc::clone(&snapshot));
-    }
-    Ok(snapshot)
+    read: impl FnOnce(&SessionStore) -> Result<T, SessionHttpError> + Send + 'static,
+) -> Result<T, SessionHttpError> {
+    authorized_task_session(state, principal, session_id).await?;
+    let sessions = state.sessions.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        ensure_active_saved_session(&sessions, session_id)?;
+        read(&sessions.store)
+    })
+    .await;
+    recheck_session_grant(principal, session_id, &state.grants)?;
+    authorized_task_session(state, principal, session_id).await?;
+    ensure_active_saved_session(&state.sessions, session_id)?;
+    result.map_err(|error| saved_session_access_error(SessionAccessError::Failed(error.into())))?
 }
 
 pub(crate) fn ensure_active_saved_session(

@@ -154,8 +154,8 @@ fn has_personal_desktop_history(
     sessions: &crate::server::SessionManager,
     session_id: SessionId,
 ) -> Result<bool, StatusCode> {
-    let snapshot = match sessions.store.load_shared(session_id) {
-        Ok(snapshot) => snapshot,
+    let index = match sessions.store.load_index(session_id) {
+        Ok(index) => index,
         // A newly opened worker can exist before any conversation is saved.
         Err(SessionError::SessionNotFound(_))
             if sessions
@@ -169,18 +169,7 @@ fn has_personal_desktop_history(
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
     // A share grant can read saved history across branches.
-    Ok(snapshot.entries.iter().any(|entry| {
-        entry.kind == "message"
-            && entry.data["type"] == "tool_result"
-            && entry.data["payload"]["replay"]["toolName"] == "computer_use"
-            && matches!(
-                entry
-                    .data
-                    .pointer("/payload/replay/details/session/scope/kind")
-                    .and_then(serde_json::Value::as_str),
-                Some("target" | "display")
-            )
-    }))
+    Ok(index.has_personal_desktop_history())
 }
 
 pub(crate) async fn revoke_session_grant(

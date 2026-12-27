@@ -1734,11 +1734,23 @@ impl AgentSession {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
+        let (entry_count, active_leaf) = {
+            let snapshot = self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (snapshot.entries.len(), snapshot.active_leaf)
+        };
+        let was_persisted = persistence.is_persisted();
         crate::runtime::persistence::persist_pending_snapshot(
             &persistence.store,
             &persistence.persisted,
             &self.read_snapshot,
-        )
+        )?;
+        if !was_persisted && persistence.is_persisted() {
+            persistence.remember_index(entry_count, active_leaf);
+        }
+        Ok(())
     }
 
     /// A future that reads what the account's plan has left, so a frontend can show it as soon as
@@ -1850,42 +1862,40 @@ impl AgentSession {
 
     /// The side questions this session recorded on its active branch, oldest first.
     pub fn side_question_history(&self) -> Vec<SideQuestionRecord> {
-        let snapshot = match &self.persistence {
-            Some(persistence) => persistence.snapshot(&self.read_snapshot).ok(),
-            None => None,
+        if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
+            return crate::runtime::side_question::side_question_history_indexed(
+                &persistence.store,
+                persistence.id,
+            );
         }
-        .unwrap_or_else(|| {
-            self.read_snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        });
+        let snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         crate::runtime::side_question::side_question_history(&snapshot)
     }
 
     /// Session statistics with the current context estimate attached.
     pub fn session_stats(&self) -> SessionStatsSnapshot {
-        let (snapshot, session_id) = match &self.persistence {
-            Some(persistence) => (
-                persistence
-                    .snapshot(&self.read_snapshot)
-                    .unwrap_or_else(|_| {
-                        self.read_snapshot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clone()
-                    }),
-                Some(persistence.id),
-            ),
-            None => (
-                self.read_snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
-                None,
-            ),
+        let mut stats = if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+            && let Ok(index) = persistence.store.load_index(persistence.id)
+        {
+            let mut stats = index.stats.clone();
+            stats.session_id = Some(persistence.id.to_string());
+            stats
+        } else {
+            let snapshot = self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let session_id = self.persistence.as_ref().map(|p| p.id);
+            compute_session_stats(&snapshot, session_id)
         };
-        let mut stats = compute_session_stats(&snapshot, session_id);
         stats.context_usage = self.context_usage();
         stats
     }
@@ -1926,19 +1936,26 @@ impl AgentSession {
         target: EntryId,
         label: Option<String>,
     ) -> Result<crate::protocol::EntryLabelResult> {
-        let snapshot = match &self.persistence {
-            Some(persistence) => persistence.snapshot(&self.read_snapshot)?,
-            None => self
+        let on_active_branch = if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
+            let index = persistence.store.load_index(persistence.id)?;
+            index.by_id.get(&target).is_some_and(|&target_idx| {
+                index
+                    .active_branch_indices()
+                    .is_ok_and(|branch| branch.contains(&target_idx))
+            })
+        } else {
+            let snapshot = self
                 .read_snapshot
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snapshot
+                .active_branch()?
+                .iter()
+                .any(|entry| entry.id == target)
         };
-        if !snapshot
-            .active_branch()?
-            .iter()
-            .any(|entry| entry.id == target)
-        {
+        if !on_active_branch {
             anyhow::bail!("session entry {target} is not on the active branch");
         }
 
@@ -1953,15 +1970,6 @@ impl AgentSession {
             "label",
             data,
         )?;
-        if let Some(persistence) = &self.persistence
-            && persistence.is_persisted()
-        {
-            *self
-                .read_snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                persistence.store.load(persistence.id)?;
-        }
         Ok(crate::protocol::EntryLabelResult {
             entry_id: target.to_string(),
             label_timestamp: label
@@ -2155,7 +2163,14 @@ impl AgentSession {
                 canonical.push(root);
             }
         }
-        let stored = {
+        let stored = if let Some(persistence) = &self.persistence
+            && persistence.is_persisted()
+        {
+            crate::runtime::persistence::session_additional_workspace_directories_indexed(
+                &persistence.store,
+                persistence.id,
+            )?
+        } else {
             let snapshot = self
                 .read_snapshot
                 .lock()

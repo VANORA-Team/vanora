@@ -1411,11 +1411,11 @@ impl SessionManager {
             .map(Some)
     }
 
-    async fn scoped_workspace_resources(
+    async fn scoped_workspace_resources_for_cwd(
         &self,
-        snapshot: &crate::runtime::SessionSnapshot,
+        cwd: Option<&Path>,
     ) -> Result<Option<WorkspaceSessionResources>> {
-        self.workspace_resources(snapshot.cwd().unwrap_or(self.default_workspace()))
+        self.workspace_resources(cwd.unwrap_or(self.default_workspace()))
             .await
     }
 
@@ -1782,16 +1782,17 @@ impl SessionManager {
         if let Some(session) = self.supervisor.get(session_id) {
             return Ok(session);
         }
-        let snapshot = self.store.load_shared(session_id)?;
+        let index = self.store.load_index(session_id)?;
         let resources = self
             .workspace_resources(workspace)
             .await
             .map_err(SessionAccessError::Failed)?;
         let mut base = self.workspace_run_config(workspace);
         base.thinking_selection = ThinkingSelection::Unspecified;
-        let mut config = crate::runtime::restore_session_run_config_with_auth(
+        let mut config = crate::runtime::restore_session_run_config_indexed_with_auth(
             &base,
-            &snapshot,
+            &self.store,
+            &index,
             self.refresh_provider_auth,
         )
         .await
@@ -1845,7 +1846,7 @@ impl SessionManager {
         } = launcher(launch, workspace.to_path_buf())
             .await
             .map_err(SessionAccessError::Failed)?;
-        let snapshot = self.store.load_shared(session_id)?;
+        let index = self.store.load_index(session_id)?;
         let decision = self
             .workspace_trust_store()
             .status(workspace)
@@ -1863,9 +1864,10 @@ impl SessionManager {
         base.thinking_selection = ThinkingSelection::Unspecified;
         base.tool_dir = workspace.to_path_buf();
         base.agent_project_dir = workspace.join(".vanora/agents");
-        let mut config = crate::runtime::restore_session_run_config_with_auth(
+        let mut config = crate::runtime::restore_session_run_config_indexed_with_auth(
             &base,
-            &snapshot,
+            &self.store,
+            &index,
             self.refresh_provider_auth,
         )
         .await
@@ -2226,7 +2228,7 @@ impl SessionManager {
         // writing a new session file. Otherwise a missing provider credential
         // could leave a persisted branch with no attached worker.
         let resources = self
-            .scoped_workspace_resources(&source)
+            .scoped_workspace_resources_for_cwd(source.cwd())
             .await
             .map_err(ForkSessionError::Failed)?;
         let mut base = self.base_run_config();
@@ -2831,15 +2833,15 @@ impl SessionManager {
             return Ok(session);
         }
 
-        // The shared load caches the parsed session, so the resume below and
-        // the worker's first reads reuse it instead of parsing the file again.
+        // Loading the compact byte-offset index validates the file and primes
+        // the store's index cache without materializing a full JSON DOM.
         let gates = (change, attach);
-        let (snapshot, _gates) = match (self.store.load_shared(session_id), legacy_grants) {
+        let (index, _gates) = match (self.store.load_index(session_id), legacy_grants) {
             (Err(SessionError::SessionNotFound(_)), Some(grants)) => {
                 let sessions = self.clone();
                 tokio::task::spawn_blocking(move || {
-                    let snapshot = sessions.recover_legacy_session(session_id, &grants)?;
-                    Ok::<_, SessionAccessError>((snapshot, gates))
+                    let index = sessions.recover_legacy_session(session_id, &grants)?;
+                    Ok::<_, SessionAccessError>((index, gates))
                 })
                 .await
                 .context("join legacy session recovery")
@@ -2850,7 +2852,7 @@ impl SessionManager {
 
         let reclaim_idle = config_override.is_none();
         let resources = self
-            .scoped_workspace_resources(&snapshot)
+            .scoped_workspace_resources_for_cwd(index.cwd())
             .await
             .map_err(SessionAccessError::Failed)?;
         let mut config = match config_override {
@@ -2861,9 +2863,10 @@ impl SessionManager {
                 // appending an override entry when a peer reopens it.
                 let mut base = self.base_run_config();
                 base.thinking_selection = ThinkingSelection::Unspecified;
-                crate::runtime::restore_session_run_config_with_auth(
+                crate::runtime::restore_session_run_config_indexed_with_auth(
                     &base,
-                    &snapshot,
+                    &self.store,
+                    &index,
                     self.refresh_provider_auth,
                 )
                 .await

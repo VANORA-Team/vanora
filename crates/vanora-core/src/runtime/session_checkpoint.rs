@@ -157,19 +157,32 @@ impl Recorder {
         let location = self.location.clone();
         let cancellation = cancellation.clone();
         let (session, entry) = {
-            let snapshot = self
-                .snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = snapshot
-                .entries
-                .iter()
-                .rev()
-                .find(|e| e.kind == "message" && e.data["type"] == "assistant")
-            else {
+            let (session_id, in_memory_entry) = {
+                let snapshot = self
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let found = snapshot
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == "message" && e.data["type"] == "assistant")
+                    .map(|e| e.id);
+                (snapshot.id, found)
+            };
+            let entry = match in_memory_entry {
+                Some(id) => Some(id),
+                None => self
+                    .location
+                    .store
+                    .load_index(session_id)
+                    .ok()
+                    .and_then(|index| index.last_assistant_entry_id()),
+            };
+            let Some(entry) = entry else {
                 return Ok(None);
             };
-            (snapshot.id, entry.id)
+            (session_id, entry)
         };
         let (pending, outcome) = tokio::task::spawn_blocking(move || -> Result<_> {
             let Some(workspace) = location.open()? else {

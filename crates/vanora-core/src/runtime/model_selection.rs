@@ -239,12 +239,40 @@ pub struct PersistedModelSelection {
 pub fn persisted_model_selection(
     snapshot: &crate::runtime::storage::transcript::SessionSnapshot,
 ) -> Result<Option<PersistedModelSelection>> {
-    if let Some(entry) = snapshot
+    let model_entry = snapshot
         .active_branch()?
         .into_iter()
         .rev()
-        .find(|entry| entry.kind == "model_change")
-    {
+        .find(|entry| entry.kind == "model_change");
+    persisted_model_selection_from_parts(model_entry, &snapshot.metadata.0)
+}
+
+/// Read the active branch's model selection using the compact byte-offset
+/// index, seeking at most one `model_change` entry from disk.
+pub(crate) fn persisted_model_selection_indexed(
+    store: &crate::runtime::storage::transcript::SessionStore,
+    index: &crate::runtime::storage::transcript::index::IndexedSession,
+) -> Result<Option<PersistedModelSelection>> {
+    use crate::runtime::storage::transcript::index::IndexedEntryDigest;
+    let branch = index.active_branch_indices()?;
+    let model_idx = branch.into_iter().rev().find(|&idx| {
+        matches!(
+            index.entries[idx as usize].digest,
+            IndexedEntryDigest::ModelChange
+        )
+    });
+    let model_entry = match model_idx {
+        Some(idx) => store.read_indexed_entries(index.id, index, &[idx])?.pop(),
+        None => None,
+    };
+    persisted_model_selection_from_parts(model_entry.as_ref(), &index.metadata.0)
+}
+
+pub(crate) fn persisted_model_selection_from_parts(
+    model_entry: Option<&crate::runtime::storage::transcript::SessionEntry>,
+    metadata: &Value,
+) -> Result<Option<PersistedModelSelection>> {
+    if let Some(entry) = model_entry {
         let provider = entry
             .data
             .get("provider")
@@ -267,7 +295,6 @@ pub fn persisted_model_selection(
         }));
     }
 
-    let metadata = &snapshot.metadata.0;
     let (Some(provider), Some(model_id)) = (
         metadata.get("provider").and_then(Value::as_str),
         metadata.get("model").and_then(Value::as_str),
@@ -1014,12 +1041,18 @@ pub(crate) fn thinking_selection_entry(selection: ThinkingSelection) -> Option<V
 pub(crate) fn persisted_thinking_selection(
     snapshot: &crate::runtime::storage::transcript::SessionSnapshot,
 ) -> Result<ThinkingSelection> {
-    let Some(entry) = snapshot
+    let entry = snapshot
         .active_branch()?
         .into_iter()
         .rev()
-        .find(|entry| entry.kind == "thinking_level_change")
-    else {
+        .find(|entry| entry.kind == "thinking_level_change");
+    decode_thinking_level_entry(entry)
+}
+
+pub(crate) fn decode_thinking_level_entry(
+    entry: Option<&crate::runtime::storage::transcript::SessionEntry>,
+) -> Result<ThinkingSelection> {
+    let Some(entry) = entry else {
         return Ok(ThinkingSelection::Unspecified);
     };
     let level = entry
@@ -1093,20 +1126,25 @@ pub(crate) fn decode_agent_settings(data: &Value, entry_id: EntryId) -> Result<A
 pub(crate) fn persisted_session_settings(
     snapshot: &crate::runtime::storage::transcript::SessionSnapshot,
 ) -> Result<SessionDefaults> {
-    let mut settings = snapshot
-        .metadata
-        .0
+    let entry = snapshot
+        .active_branch()?
+        .into_iter()
+        .rev()
+        .find(|entry| entry.kind == "agent_settings_change");
+    decode_session_settings_from_parts(&snapshot.metadata.0, entry)
+}
+
+pub(crate) fn decode_session_settings_from_parts(
+    metadata: &Value,
+    entry: Option<&crate::runtime::storage::transcript::SessionEntry>,
+) -> Result<SessionDefaults> {
+    let mut settings = metadata
         .get("runtimeDefaults")
         .map(SessionDefaults::deserialize)
         .transpose()
         .context("decode session runtime defaults")?
         .unwrap_or_default();
-    if let Some(entry) = snapshot
-        .active_branch()?
-        .into_iter()
-        .rev()
-        .find(|entry| entry.kind == "agent_settings_change")
-    {
+    if let Some(entry) = entry {
         let changes = decode_agent_settings(&entry.data, entry.id)?;
         settings.auto_compaction_enabled = changes.auto_compaction_enabled;
         settings.auto_retry_enabled = changes.auto_retry_enabled;

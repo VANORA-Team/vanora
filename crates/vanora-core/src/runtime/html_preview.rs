@@ -122,3 +122,38 @@ pub fn session_html_preview<'a>(
         .and_then(|entry| entry.data["html"].as_str())
         .filter(|html| !html.is_empty() && html.len() <= MAX_HTML_PREVIEW_BYTES))
 }
+
+/// Indexed equivalent of [`session_html_preview`], seeking only `html_preview`
+/// entries on the active branch from newest to oldest.
+pub(crate) fn session_html_preview_indexed(
+    store: &crate::runtime::SessionStore,
+    session_id: crate::runtime::SessionId,
+    preview_id: &str,
+) -> Result<Option<String>> {
+    use crate::runtime::storage::transcript::index::{IndexedEntryDigest, read_entries_at_offsets};
+    ensure!(valid_html_preview_id(preview_id), "invalid HTML preview ID");
+    store
+        .with_indexed_session(session_id, |index, file, path| {
+            let branch = index.active_branch_indices()?;
+            for idx in branch.into_iter().rev() {
+                if !matches!(
+                    index.entries[idx as usize].digest,
+                    IndexedEntryDigest::HtmlPreview
+                ) {
+                    continue;
+                }
+                let entries = read_entries_at_offsets(file, path, index, &[idx])?;
+                if let Some(entry) = entries.first()
+                    && entry.kind == ENTRY_KIND
+                    && entry.data["id"].as_str() == Some(preview_id)
+                {
+                    return Ok(entry.data["html"]
+                        .as_str()
+                        .filter(|html| !html.is_empty() && html.len() <= MAX_HTML_PREVIEW_BYTES)
+                        .map(str::to_owned));
+                }
+            }
+            Ok(None)
+        })
+        .map_err(Into::into)
+}

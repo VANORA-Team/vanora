@@ -499,14 +499,8 @@ async fn context_build_projects_omissions_summaries_and_system_prompt_without_mu
     );
 
     // Durable SessionSnapshot entries & in-memory messages must remain 100% untouched!
-    let snapshot_json = serde_json::to_string(
-        &session
-            .read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries,
-    )
-    .unwrap();
+    let snapshot_json =
+        serde_json::to_string(&session.active_session_snapshot().unwrap().entries).unwrap();
     let messages_json = serde_json::to_string(&session.messages).unwrap();
     assert!(messages_json.contains("VERY_LARGE_RAW_USER_TRANSCRIPT_ITEM"));
     assert!(snapshot_json.contains("VERY_LARGE_RAW_USER_TRANSCRIPT_ITEM"));

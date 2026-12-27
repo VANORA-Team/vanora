@@ -77,7 +77,40 @@ pub(crate) fn side_question_history(
     let Ok(branch) = snapshot.active_branch() else {
         return Vec::new();
     };
-    branch
+    side_question_records(branch)
+}
+
+/// Indexed equivalent of [`side_question_history`], reading only side-question
+/// `model_usage` entries on the active branch.
+pub(crate) fn side_question_history_indexed(
+    store: &crate::runtime::storage::transcript::SessionStore,
+    id: crate::runtime::storage::transcript::SessionId,
+) -> Vec<SideQuestionRecord> {
+    use crate::runtime::storage::transcript::index::{IndexedEntryDigest, read_entries_at_offsets};
+    store
+        .with_indexed_session(id, |index, file, path| {
+            let branch = index.active_branch_indices()?;
+            let matching: Vec<u32> = branch
+                .into_iter()
+                .filter(|&idx| {
+                    matches!(
+                        index.entries[idx as usize].digest,
+                        IndexedEntryDigest::ModelUsage {
+                            is_side_question: true
+                        }
+                    )
+                })
+                .collect();
+            let entries = read_entries_at_offsets(file, path, index, &matching)?;
+            Ok(side_question_records(entries.iter()))
+        })
+        .unwrap_or_default()
+}
+
+fn side_question_records<'a>(
+    entries: impl IntoIterator<Item = &'a crate::runtime::storage::transcript::SessionEntry>,
+) -> Vec<SideQuestionRecord> {
+    entries
         .into_iter()
         .filter(|entry| entry.kind == crate::runtime::session_read::MODEL_USAGE_ENTRY_KIND)
         .filter(|entry| entry.data["reason"] == SIDE_QUESTION_USAGE_REASON)

@@ -267,7 +267,6 @@ pub(crate) use session_config::{
     DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_RETRY_MAX_AGENT_DELAY_MS, DEFAULT_RETRY_MAX_RETRIES,
     RuntimeProviderOverrides, SubagentConfig, permission_axes_for_config,
 };
-pub(crate) use session_history::project_history_page;
 pub use session_history::{SessionHistoryPage, session_history_page};
 pub use session_model::{
     ModelCycleDirection, ModelSpeed, PendingSwitchHandle, SessionModelCatalog, ThinkingSelection,
@@ -292,13 +291,15 @@ pub use session_search::{
     validate_session_search_limit, validate_session_search_query,
 };
 pub use session_title::{PendingSessionTitleUsage, SessionTitle, SessionTitleSource};
-pub(crate) use session_tree::run_config_for_selection;
 pub use session_tree::{
     NavigateTreeOptions, NavigateTreeResult, SessionForkPosition, SessionForkResult,
     SessionForkSelectionError, SessionForkTarget, prepare_session_fork,
     prepare_session_fork_with_auth, restore_fork_run_config, restore_session_run_config,
     restore_session_run_config_with_auth, restore_session_run_config_with_auth_and_resolution,
     restore_session_run_config_with_resolution, select_session_fork_target,
+};
+pub(crate) use session_tree::{
+    restore_session_run_config_indexed_with_auth, run_config_for_selection,
 };
 pub(crate) use settings::read_user_settings_value;
 pub use settings::{

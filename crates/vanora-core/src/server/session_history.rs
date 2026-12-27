@@ -4,7 +4,7 @@ use crate::protocol::{
     DEFAULT_SESSION_HISTORY_PAGE_ENTRIES, MAX_SESSION_HISTORY_PAGE_ENTRIES, PROTOCOL_VERSION,
     SessionHistoryPageResponse,
 };
-use crate::runtime::{EntryId, SessionError, session_history_page};
+use crate::runtime::{EntryId, SessionError};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use super::{
     ServerState, SessionAccessError, SessionHttpError, authenticate, authorize_http_session_id,
-    read_http_session_snapshot, read_saved_http_session, saved_session_access_error,
+    read_http_session_snapshot, read_saved_http_session_indexed, saved_session_access_error,
 };
 
 pub(super) use crate::protocol::TARGET_SESSION_HISTORY_PAGE_BYTES as TARGET_PAGE_BYTES;
@@ -29,13 +29,11 @@ pub(super) async fn model_recovery(
     limit: NonZeroUsize,
     model: &crate::runtime::UnavailableModel,
 ) -> Result<Response, SessionHttpError> {
-    let recovery = read_saved_http_session(state, principal, id, move |snapshot| {
-        let branch = snapshot
-            .active_branch()
+    let recovery = read_saved_http_session_indexed(state, principal, id, move |store| {
+        let (index, page) = store
+            .read_history_page_before(id, None, limit, TARGET_PAGE_BYTES)
             .map_err(|error| saved_session_access_error(error.into()))?;
-        let page = crate::runtime::project_history_page(&branch, limit, TARGET_PAGE_BYTES)
-            .map_err(|error| saved_session_access_error(SessionAccessError::Failed(error)))?;
-        Ok((snapshot.active_leaf, page))
+        Ok((index.active_leaf, page))
     })
     .await?;
     let code = "session_model_unavailable";
@@ -92,17 +90,17 @@ pub(super) async fn get_older_page(
         .parse::<EntryId>()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let limit = page_limit(query.limit)?;
-    let page = read_saved_http_session(&state, &principal, session_id, move |snapshot| {
-        session_history_page(&snapshot, before, limit, TARGET_PAGE_BYTES).map_err(|error| {
-            if matches!(
-                error.downcast_ref::<SessionError>(),
-                Some(SessionError::EntryNotFound(_))
-            ) {
-                SessionHttpError::EntryNotFound
-            } else {
-                saved_session_access_error(SessionAccessError::Failed(error))
-            }
-        })
+    let page = read_saved_http_session_indexed(&state, &principal, session_id, move |store| {
+        store
+            .read_history_page_before(session_id, Some(before), limit, TARGET_PAGE_BYTES)
+            .map(|(_, page)| page)
+            .map_err(|error| {
+                if matches!(error, SessionError::EntryNotFound(_)) {
+                    SessionHttpError::EntryNotFound
+                } else {
+                    saved_session_access_error(SessionAccessError::Failed(error.into()))
+                }
+            })
     })
     .await?;
     Ok((

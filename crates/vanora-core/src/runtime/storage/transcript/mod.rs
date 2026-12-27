@@ -7,9 +7,10 @@
 //! project store remains available to callers that want per-project isolation.
 //! This module intentionally does not inspect or import legacy Pi data.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +25,7 @@ use uuid::Uuid;
 use super::nesting;
 use crate::file_replace;
 
+pub(crate) mod index;
 mod summary;
 
 /// Current on-disk schema version. Every JSONL record carries this version.
@@ -31,12 +33,6 @@ pub const SESSION_SCHEMA_VERSION: u32 = 1;
 
 const MAX_SESSION_HEADER_SCAN_BYTES: u64 = 1024 * 1024;
 
-/// Parsed sessions a store keeps for repeated readers. Each entry is a whole
-/// session, so the count stays small.
-const PARSED_SESSION_CACHE_ENTRIES: usize = 8;
-/// Total JSONL bytes behind the cached sessions. A few very long sessions must
-/// not pin unbounded memory; a session larger than this is never cached.
-const PARSED_SESSION_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 /// Bytes kept from the end of the last parsed line. A file that grew is only
 /// extended when these bytes still end its parsed prefix.
 const PARSED_TAIL_CHECK_BYTES: usize = 256;
@@ -606,20 +602,7 @@ impl SessionSnapshot {
     /// `labelsById` map. Entries are scanned in append order; a later label
     /// replaces the previous label, while a missing or empty label clears it.
     pub fn labels(&self) -> HashMap<EntryId, SessionEntryLabel> {
-        self.resolved_label_entries()
-            .into_iter()
-            .map(|(target, entry)| {
-                (
-                    target,
-                    SessionEntryLabel {
-                        label: label_text(entry)
-                            .expect("resolved labels only contain label text")
-                            .to_owned(),
-                        timestamp_ms: label_timestamp_ms(entry),
-                    },
-                )
-            })
-            .collect()
+        resolve_session_labels(&self.entries)
     }
 
     /// Resolve labels whose target entries are on the active branch.
@@ -637,23 +620,48 @@ impl SessionSnapshot {
     }
 
     fn resolved_label_entries(&self) -> HashMap<EntryId, &SessionEntry> {
-        let mut labels = HashMap::new();
-        for entry in &self.entries {
-            if entry.kind != LABEL_ENTRY_KIND {
-                continue;
-            }
-            let Some(target) = label_target_id(entry) else {
-                continue;
-            };
-            if label_text(entry).is_some_and(|label| !label.is_empty()) {
-                labels.insert(target, entry);
-            } else {
-                labels.remove(&target);
-            }
-        }
-        labels
+        resolved_label_entries_slice(&self.entries)
     }
+}
 
+fn resolved_label_entries_slice(entries: &[SessionEntry]) -> HashMap<EntryId, &SessionEntry> {
+    let mut resolved = HashMap::new();
+    for entry in entries {
+        if entry.kind != LABEL_ENTRY_KIND {
+            continue;
+        }
+        let Some(target) = label_target_id(entry) else {
+            continue;
+        };
+        if label_text(entry).is_some_and(|label| !label.is_empty()) {
+            resolved.insert(target, entry);
+        } else {
+            resolved.remove(&target);
+        }
+    }
+    resolved
+}
+
+pub(crate) fn resolve_session_labels(
+    entries: &[SessionEntry],
+) -> HashMap<EntryId, SessionEntryLabel> {
+    resolved_label_entries_slice(entries)
+        .into_iter()
+        .map(|(target, entry)| {
+            (
+                target,
+                SessionEntryLabel {
+                    label: label_text(entry)
+                        .expect("resolved labels only contain label text")
+                        .to_owned(),
+                    timestamp_ms: label_timestamp_ms(entry),
+                },
+            )
+        })
+        .collect()
+}
+
+impl SessionSnapshot {
     /// Switch the active leaf and append entries as one persisted update.
     ///
     /// Entries are parented from the new leaf in order. Passing no entries only
@@ -754,9 +762,9 @@ pub struct SessionStore {
     /// matches is the one this store wrote and the append needs no parse at all; any other writer
     /// changes the length or the time and sends the call back through the loading path.
     appended: Arc<Mutex<HashMap<SessionId, AppendedFileState>>>,
-    /// Parsed snapshots shared by every clone of this store, for readers that
-    /// load the same session repeatedly. See [`SessionStore::load_shared`].
-    parsed: Arc<Mutex<ParsedSessionCache>>,
+    /// Compact byte-offset session indexes shared by every clone of this store,
+    /// avoiding full JSON DOM retention across repeated readers.
+    indexed: Arc<Mutex<index::IndexedSessionCache>>,
     /// Counts writes that change which sessions a listing reports or what they
     /// are called, shared by every clone of this store. A Core tells connected
     /// devices to reload their session list when it moves. See
@@ -813,76 +821,6 @@ struct AppendedFileState {
     stamp: FileStamp,
     entry_count: usize,
     active_leaf: Option<EntryId>,
-}
-
-/// A parsed session and the exact file state it was read from.
-///
-/// Every writer appends to a session file or atomically replaces it. The
-/// first line and the end of the last parsed line identify the parsed prefix,
-/// so a file that only grew is extended by parsing just its new lines, while
-/// a replaced file is parsed again from the start.
-#[derive(Debug)]
-struct ParsedSession {
-    stamp: FileStamp,
-    /// Bytes up to and including the last complete line. A torn final record
-    /// stays unparsed, exactly as a full load leaves it.
-    complete_len: u64,
-    /// The first line of the file, which holds the header record. Empty when
-    /// the header does not start the file, which disables extension.
-    first_line: Vec<u8>,
-    /// The last bytes of the last complete line, ending at `complete_len`.
-    last_line_tail: Vec<u8>,
-    validator: RecordValidator,
-    snapshot: Arc<SessionSnapshot>,
-}
-
-impl ParsedSession {
-    fn is_current(&self, stamp: FileStamp) -> bool {
-        self.stamp == stamp
-    }
-}
-
-/// Least-recently-used parsed sessions, bounded by count and file bytes.
-#[derive(Debug, Default)]
-struct ParsedSessionCache {
-    entries: HashMap<SessionId, ParsedSession>,
-    /// Least recently used first.
-    order: VecDeque<SessionId>,
-    bytes: u64,
-}
-
-impl ParsedSessionCache {
-    fn take(&mut self, id: SessionId) -> Option<ParsedSession> {
-        let parsed = self.entries.remove(&id)?;
-        self.order.retain(|cached| *cached != id);
-        self.bytes = self.bytes.saturating_sub(parsed.complete_len);
-        Some(parsed)
-    }
-
-    /// Cache `parsed` and return what the bounds evicted, so the caller can
-    /// release large snapshots after unlocking the cache.
-    fn insert(&mut self, id: SessionId, parsed: ParsedSession) -> Vec<ParsedSession> {
-        let mut evicted = self.take(id).into_iter().collect::<Vec<_>>();
-        if parsed.complete_len > PARSED_SESSION_CACHE_BYTES {
-            evicted.push(parsed);
-            return evicted;
-        }
-        self.bytes = self.bytes.saturating_add(parsed.complete_len);
-        self.entries.insert(id, parsed);
-        self.order.push_back(id);
-        while self.entries.len() > PARSED_SESSION_CACHE_ENTRIES
-            || self.bytes > PARSED_SESSION_CACHE_BYTES
-        {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(parsed) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(parsed.complete_len);
-                evicted.push(parsed);
-            }
-        }
-        evicted
-    }
 }
 
 /// Session file state observed while holding the session's exclusive lock.
@@ -946,7 +884,7 @@ impl SessionStore {
         Self {
             sessions_dir: sessions_dir.as_ref().to_path_buf(),
             appended: Arc::new(Mutex::new(HashMap::new())),
-            parsed: Arc::new(Mutex::new(ParsedSessionCache::default())),
+            indexed: Arc::new(Mutex::new(index::IndexedSessionCache::default())),
             // A random start keeps a revision reported by an earlier process
             // from matching this one, so a device that reconnects to a
             // restarted Core always lists again.
@@ -1248,45 +1186,10 @@ impl SessionStore {
 
     /// Load a session and validate its complete JSONL record sequence.
     ///
-    /// A copy that [`SessionStore::load_shared`] already cached is reused while
-    /// it still describes the file, but this call never caches a session
-    /// itself: its caller takes ownership of the snapshot.
+    /// This parses the file on demand without pinning the materialized JSON DOM
+    /// in memory; callers that only need metadata, stats, branch structure, or
+    /// specific entries should use [`SessionStore::load_index`] instead.
     pub fn load(&self, id: SessionId) -> Result<SessionSnapshot, SessionError> {
-        self.load_cached(id, false).map(Arc::unwrap_or_clone)
-    }
-
-    /// Read a consistent saved session for copying to another store.
-    pub fn load_for_import(&self, id: SessionId) -> Result<SessionImport, SessionError> {
-        self.load(id).map(SessionImport)
-    }
-
-    /// Load a session through the parsed-snapshot cache shared by this store's
-    /// clones.
-    ///
-    /// An unchanged file is served from memory, and a file that only grew
-    /// since it was parsed has just its new lines read and validated. Readers
-    /// that query the same session repeatedly, such as state and statistics
-    /// requests during a run, therefore do not reparse the whole log.
-    pub fn load_shared(&self, id: SessionId) -> Result<Arc<SessionSnapshot>, SessionError> {
-        self.load_cached(id, true)
-    }
-
-    /// Load a session for a one-off read, such as a search over every saved
-    /// session.
-    ///
-    /// A copy the parsed-snapshot cache already holds is reused, but a new
-    /// parse is not cached: the cache keeps only a few sessions, and a scan
-    /// over many would push out the snapshots that live sessions read again
-    /// and again.
-    pub fn load_for_scan(&self, id: SessionId) -> Result<Arc<SessionSnapshot>, SessionError> {
-        self.load_cached(id, false)
-    }
-
-    fn load_cached(
-        &self,
-        id: SessionId,
-        cache_new: bool,
-    ) -> Result<Arc<SessionSnapshot>, SessionError> {
         let _lock = self.lock(id, LockKind::Shared)?;
         let path = self.session_path(id);
         let mut file = file_replace::open(&path, File::options().read(true)).map_err(|source| {
@@ -1296,144 +1199,248 @@ impl SessionStore {
                 SessionError::io(path.clone(), source)
             }
         })?;
-        // The shared lock keeps every writer out, so these statistics describe
-        // exactly the bytes read below.
         let metadata = file
             .metadata()
             .map_err(|source| SessionError::io(path.clone(), source))?;
         let stamp = FileStamp::from_metadata(&metadata);
-        let cached = self
-            .parsed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take(id);
-        let was_cached = cached.is_some();
-        let parsed = match cached {
-            Some(cached) if cached.is_current(stamp) => cached,
-            Some(cached) => match Self::extend_parsed(cached, &mut file, &path, stamp) {
-                Some(extended) => extended,
-                None => Self::parse_whole(&mut file, &path, id, stamp)?,
-            },
-            None => Self::parse_whole(&mut file, &path, id, stamp)?,
-        };
-        self.remember_loaded(id, &parsed);
-        let snapshot = Arc::clone(&parsed.snapshot);
-        if was_cached || cache_new {
-            let evicted = self
-                .parsed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id, parsed);
-            drop(evicted);
-        }
-        Ok(snapshot)
-    }
-
-    /// Parse a session file from its first byte.
-    fn parse_whole(
-        file: &mut File,
-        path: &Path,
-        id: SessionId,
-        stamp: FileStamp,
-    ) -> Result<ParsedSession, SessionError> {
-        file.seek(SeekFrom::Start(0))
-            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
         let mut validator = RecordValidator::default();
         let mut snapshot = None;
-        let mut first_line = None;
-        let mut last_line_tail = Vec::new();
         let complete_len = Self::read_record_lines(
-            BufReader::new(Read::take(&mut *file, stamp.len)),
-            path,
+            BufReader::new(Read::take(&mut file, stamp.len)),
+            &path,
             Some(id),
             &mut validator,
             &mut snapshot,
-            |line| {
-                if first_line.is_none() {
-                    first_line = Some(line.as_bytes().to_vec());
-                }
-                last_line_tail = line_tail(line);
-            },
+            |_| {},
         )?;
-        let snapshot = validator.finish(snapshot, path)?;
-        Ok(ParsedSession {
+        let snapshot = validator.finish(snapshot, &path)?;
+        self.remember_loaded_state(
+            id,
             stamp,
             complete_len,
-            first_line: first_line
-                .filter(|line| !line.trim_ascii().is_empty())
-                .unwrap_or_default(),
-            last_line_tail,
-            validator,
-            snapshot: Arc::new(snapshot),
+            snapshot.entries.len(),
+            snapshot.active_leaf,
+        );
+        Ok(snapshot)
+    }
+
+    /// Read a consistent saved session for copying to another store.
+    pub fn load_for_import(&self, id: SessionId) -> Result<SessionImport, SessionError> {
+        self.load(id).map(SessionImport)
+    }
+
+    /// Load a full session snapshot wrapped in an [`Arc`] without caching the
+    /// materialized DOM in memory.
+    pub fn load_shared(&self, id: SessionId) -> Result<Arc<SessionSnapshot>, SessionError> {
+        self.load(id).map(Arc::new)
+    }
+
+    /// Load a session for a one-off scan without caching the materialized DOM.
+    pub fn load_for_scan(&self, id: SessionId) -> Result<Arc<SessionSnapshot>, SessionError> {
+        self.load(id).map(Arc::new)
+    }
+
+    /// Read only the session's first header record without parsing its entries.
+    pub fn read_session_header(
+        &self,
+        id: SessionId,
+    ) -> Result<(SessionId, u64, SessionMetadata), SessionError> {
+        let _lock = self.lock(id, LockKind::Shared)?;
+        let path = self.session_path(id);
+        let file = file_replace::open(&path, File::options().read(true)).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                SessionError::SessionNotFound(id)
+            } else {
+                SessionError::io(path.clone(), source)
+            }
+        })?;
+        let mut reader = BufReader::new(file).take(MAX_SESSION_HEADER_SCAN_BYTES + 1);
+        let mut buffer = Vec::new();
+        let mut line_number = 0usize;
+        while let Some(line) = read_record_line(&mut reader, &mut buffer, &path)? {
+            line_number += 1;
+            if reader.limit() == 0 {
+                return Err(SessionError::InvalidRecordSequence {
+                    path,
+                    line: line_number,
+                    message: "header record exceeds scan limit".into(),
+                });
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: DiskRecord =
+                nesting::from_str(line).map_err(|source| SessionError::InvalidJsonLine {
+                    path: path.clone(),
+                    line: line_number,
+                    source,
+                })?;
+            let version = record.version();
+            if version != SESSION_SCHEMA_VERSION {
+                return Err(SessionError::UnsupportedVersion {
+                    path,
+                    line: line_number,
+                    version,
+                });
+            }
+            return match record {
+                DiskRecord::Header {
+                    id: header_id,
+                    created_at_ms,
+                    metadata,
+                    ..
+                } => {
+                    if header_id != id {
+                        return Err(SessionError::SessionIdMismatch {
+                            path,
+                            expected: id,
+                            actual: header_id,
+                        });
+                    }
+                    Ok((header_id, created_at_ms, metadata))
+                }
+                _ => Err(SessionError::InvalidRecordSequence {
+                    path,
+                    line: line_number,
+                    message: "first record must be a header".into(),
+                }),
+            };
+        }
+        Err(SessionError::InvalidRecordSequence {
+            path,
+            line: 1,
+            message: "session file is empty".into(),
         })
     }
 
-    /// Continue a parsed session with the lines appended since it was read.
-    ///
-    /// Returns `None` when the parsed prefix no longer starts the file or the
-    /// new lines do not continue it, so the caller reparses the whole file.
-    fn extend_parsed(
-        cached: ParsedSession,
-        file: &mut File,
-        path: &Path,
-        stamp: FileStamp,
-    ) -> Option<ParsedSession> {
-        let tail_len = cached.last_line_tail.len() as u64;
-        if !cached.stamp.same_file(stamp)
-            || cached.first_line.is_empty()
-            || stamp.len <= cached.complete_len
-            || cached.complete_len < tail_len
-        {
-            return None;
-        }
-        let mut first_line = vec![0; cached.first_line.len()];
-        file.seek(SeekFrom::Start(0)).ok()?;
-        file.read_exact(&mut first_line).ok()?;
-        let mut last_line_tail = vec![0; cached.last_line_tail.len()];
-        file.seek(SeekFrom::Start(cached.complete_len - tail_len))
-            .ok()?;
-        file.read_exact(&mut last_line_tail).ok()?;
-        if first_line != cached.first_line || last_line_tail != cached.last_line_tail {
-            return None;
-        }
+    /// Load or incrementally extend the compact byte-offset index for `id`.
+    pub(crate) fn load_index(
+        &self,
+        id: SessionId,
+    ) -> Result<Arc<index::IndexedSession>, SessionError> {
+        let _lock = self.lock(id, LockKind::Shared)?;
+        let path = self.session_path(id);
+        let mut file = self.open_session_file(id, &path)?;
+        self.load_index_locked(id, &path, &mut file)
+    }
 
-        let ParsedSession {
-            complete_len,
-            first_line,
-            mut last_line_tail,
-            mut validator,
-            snapshot,
-            ..
-        } = cached;
-        // A reader that still holds the previous snapshot keeps it; otherwise
-        // the cached copy is extended in place.
-        let mut snapshot =
-            Some(Arc::try_unwrap(snapshot).unwrap_or_else(|shared| (*shared).clone()));
-        let appended = Self::read_record_lines(
-            BufReader::new(Read::take(&mut *file, stamp.len - complete_len)),
-            path,
-            None,
-            &mut validator,
-            &mut snapshot,
-            |line| last_line_tail = line_tail(line),
-        )
-        .ok()?;
-        let snapshot = validator.finish(snapshot, path).ok()?;
-        Some(ParsedSession {
-            stamp,
-            complete_len: complete_len + appended,
-            first_line,
-            last_line_tail,
-            validator,
-            snapshot: Arc::new(snapshot),
+    /// Seek and deserialize specific indexed entries from `id`.
+    pub(crate) fn read_indexed_entries(
+        &self,
+        id: SessionId,
+        index: &index::IndexedSession,
+        indices: &[u32],
+    ) -> Result<Vec<SessionEntry>, SessionError> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _lock = self.lock(id, LockKind::Shared)?;
+        let path = self.session_path(id);
+        let mut file = self.open_session_file(id, &path)?;
+        index::read_entries_at_offsets(&mut file, &path, index, indices)
+    }
+
+    /// Load `id`'s byte-offset index and execute `read` with both the index and
+    /// the open, shared-locked file so callers can seek only needed entries in
+    /// one lock acquisition.
+    pub(crate) fn with_indexed_session<T>(
+        &self,
+        id: SessionId,
+        read: impl FnOnce(&index::IndexedSession, &mut File, &Path) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        let _lock = self.lock(id, LockKind::Shared)?;
+        let path = self.session_path(id);
+        let mut file = self.open_session_file(id, &path)?;
+        let index = self.load_index_locked(id, &path, &mut file)?;
+        read(&index, &mut file, &path)
+    }
+
+    /// Read a history page ending at the active leaf (`before == None`) or
+    /// strictly before `before` without materializing entries outside the page.
+    pub(crate) fn read_history_page_before(
+        &self,
+        id: SessionId,
+        before: Option<EntryId>,
+        limit: NonZeroUsize,
+        target_bytes: usize,
+    ) -> Result<
+        (
+            Arc<index::IndexedSession>,
+            crate::runtime::SessionHistoryPage,
+        ),
+        SessionError,
+    > {
+        let _lock = self.lock(id, LockKind::Shared)?;
+        let path = self.session_path(id);
+        let mut file = self.open_session_file(id, &path)?;
+        let index = self.load_index_locked(id, &path, &mut file)?;
+        let page =
+            index::read_history_page_before(&mut file, &path, &index, before, limit, target_bytes)?;
+        Ok((index, page))
+    }
+
+    fn open_session_file(&self, id: SessionId, path: &Path) -> Result<File, SessionError> {
+        file_replace::open(path, File::options().read(true)).map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                SessionError::SessionNotFound(id)
+            } else {
+                SessionError::io(path.to_path_buf(), source)
+            }
         })
+    }
+
+    fn load_index_locked(
+        &self,
+        id: SessionId,
+        path: &Path,
+        file: &mut File,
+    ) -> Result<Arc<index::IndexedSession>, SessionError> {
+        let metadata = file
+            .metadata()
+            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
+        let stamp = FileStamp::from_metadata(&metadata);
+        let cached = self
+            .indexed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(id);
+        let indexed = match cached {
+            Some(cached) if cached.is_current(stamp) => cached,
+            Some(cached) => match index::extend_indexed(cached, file, path, stamp) {
+                Some(extended) => extended,
+                None => index::index_whole(file, path, id, stamp)?,
+            },
+            None => index::index_whole(file, path, id, stamp)?,
+        };
+        self.remember_loaded_state(
+            id,
+            indexed.stamp,
+            indexed.complete_len,
+            indexed.index.entries.len(),
+            indexed.index.active_leaf,
+        );
+        let result = Arc::clone(&indexed.index);
+        let evicted = self
+            .indexed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, indexed);
+        drop(evicted);
+        Ok(result)
     }
 
     /// Record a cleanly loaded file as known, so the next append to it does not
     /// read the log again. A torn final record must be repaired by a rewrite
     /// first, so such a file is not recorded.
-    fn remember_loaded(&self, id: SessionId, parsed: &ParsedSession) {
-        if parsed.complete_len != parsed.stamp.len {
+    fn remember_loaded_state(
+        &self,
+        id: SessionId,
+        stamp: FileStamp,
+        complete_len: u64,
+        entry_count: usize,
+        active_leaf: Option<EntryId>,
+    ) {
+        if complete_len != stamp.len {
             return;
         }
         self.appended
@@ -1442,9 +1449,9 @@ impl SessionStore {
             .insert(
                 id,
                 AppendedFileState {
-                    stamp: parsed.stamp,
-                    entry_count: parsed.snapshot.entries.len(),
-                    active_leaf: parsed.snapshot.active_leaf,
+                    stamp,
+                    entry_count,
+                    active_leaf,
                 },
             );
     }
@@ -1649,7 +1656,7 @@ impl SessionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         let removed = self
-            .parsed
+            .indexed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take(id);
@@ -2003,6 +2010,16 @@ impl SessionStore {
         self.load(id)
     }
 
+    /// Continue the currently selected branch using the compact byte-offset
+    /// index without materializing the full JSON DOM.
+    pub(crate) fn continue_active_indexed(
+        &self,
+        id: SessionId,
+    ) -> Result<Arc<index::IndexedSession>, SessionError> {
+        self.take_over(id)?;
+        self.load_index(id)
+    }
+
     /// Move the active leaf and append entries in one atomic session update.
     ///
     /// This is the persistence primitive used by tree navigation. The target
@@ -2216,7 +2233,7 @@ impl SessionStore {
         sync_directory(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
         let evicted = self
-            .parsed
+            .indexed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take(snapshot.id);
