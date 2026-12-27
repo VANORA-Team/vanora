@@ -31,7 +31,7 @@ fn responses_model_picker_requires_an_explicit_fast_choice() {
     let models = vanora_core::runtime::model_catalog::parse_provider_catalog(
         "vanora",
         json!([
-            {"id":"gpt-new", "api":"openai-responses", "supportsFast":true}
+            {"id":"gpt-new", "api":"vanora-message", "supportsFast":true}
         ]),
     )
     .unwrap();

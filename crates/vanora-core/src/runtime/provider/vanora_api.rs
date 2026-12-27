@@ -352,6 +352,14 @@ fn read_catalogs(connection: &rusqlite::Connection) -> Result<VecDeque<CatalogEn
             log::warn!("vanora: ignoring a malformed account model catalog");
             continue;
         };
+        // Drop cached rows written before the Vanora provider switched
+        // exclusively to the unified `vanora-message` wire protocol.
+        if models.iter().any(|model| {
+            model.capabilities.output_modalities != ["image"] && model.api != "vanora-message"
+        }) {
+            log::debug!("vanora: discarding stale non-vanora-message catalog cache entry");
+            continue;
+        }
         entries.push_back(CatalogEntry::new(credential, models));
     }
     Ok(entries)
@@ -851,16 +859,39 @@ pub(crate) async fn refresh_catalog(credential: &str) -> Result<()> {
     Ok(())
 }
 
+static DEFAULT_MODEL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[allow(dead_code)]
+pub(crate) fn default_model() -> Option<String> {
+    DEFAULT_MODEL
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 fn parse_models(payload: Value) -> Result<Vec<ModelRecord>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct GatewayConfig {
         base_url: Option<String>,
+        default_model: Option<String>,
         models: Vec<Value>,
     }
 
     let config: GatewayConfig =
         serde_json::from_value(payload).context("decode Vanora API model config")?;
+    if let Some(default_id) = config
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        *DEFAULT_MODEL
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(default_id.to_owned());
+    }
     let base_url = config.base_url.unwrap_or_else(base_url);
     let endpoint = Url::parse(&base_url).context("invalid Vanora API config baseUrl")?;
     let origin = Url::parse(&origin()?).expect("a validated Vanora gateway origin is a URL");
@@ -874,7 +905,6 @@ fn parse_models(payload: Value) -> Result<Vec<ModelRecord>> {
         bail!("Vanora API config baseUrl must be a gateway URL");
     }
     let base_url = endpoint.as_str().trim_end_matches('/');
-    let google_url = origin.join("/v1beta")?;
     let chat_entries = config
         .models
         .into_iter()
@@ -883,14 +913,18 @@ fn parse_models(payload: Value) -> Result<Vec<ModelRecord>> {
             if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
                 return None;
             }
-            let api = entry.get("api")?.as_str()?;
-            let endpoint = match api {
-                "openai-completions" | "openai-responses" | "anthropic-messages" => base_url,
-                "google-generative-ai" => google_url.as_str(),
-                _ => return None,
-            };
-            entry.insert("baseUrl".to_owned(), Value::String(endpoint.to_owned()));
+            let model_type = entry.get("type").and_then(Value::as_str).unwrap_or("chat");
+            if model_type != "chat" {
+                return None;
+            }
+            // The Vanora provider speaks only the unified Vanora Message wire
+            // protocol; `/v1/config` supplies pure semantic model capabilities.
+            entry.insert("api".to_owned(), Value::String("vanora-message".to_owned()));
+            entry.insert("baseUrl".to_owned(), Value::String(base_url.to_owned()));
             entry.remove("headers");
+            entry.remove("compat");
+            entry.remove("providers");
+            entry.remove("supported_endpoint_types");
             if entry.get("cost").is_some_and(Value::is_null) {
                 entry.remove("cost");
             }
@@ -1048,6 +1082,7 @@ mod tests {
 
         let mut config = run_config(directory.path());
         config.provider = ID.parse()?;
+        config.api = None;
         config.model = "refresh-goal".into();
         config.base_url = Some("http://127.0.0.1:9/v1".into());
         let key = config.api_key.clone();
@@ -1056,7 +1091,7 @@ mod tests {
         session.apply_goal_action(&json!({"action":"set", "objective":"Verify release"}))?;
         remember_catalog(
             &key,
-            parse_models(json!({"models":[{"id":"refresh-goal", "api":"openai-responses"}]}))?,
+            parse_models(json!({"models":[{"id":"refresh-goal", "type":"chat"}]}))?,
         );
         let error = session
             .continue_goal(&CancellationToken::new(), &mut |event| {
@@ -1077,15 +1112,15 @@ mod tests {
     }
 
     #[test]
-    fn vanora_config_loads_enabled_chat_models_and_advertised_metadata() {
+    fn vanora_config_loads_enabled_chat_models_and_semantic_metadata() {
         let models = parse_models(json!({
             "baseUrl": "https://vanora.dev/gateway/v1/",
+            "currency": "USD",
+            "defaultModel": "gpt-new",
             "models": [
                 {
                     "id": "z-ai/glm-5.3-flash",
-                    "supportsFast": true,
                     "type": "chat",
-                    "api": "openai-completions",
                     "enabled": true,
                     "reasoning": true,
                     "thinkingLevelMap": { "off": null, "medium": null, "high": "high" },
@@ -1093,57 +1128,75 @@ mod tests {
                     "maxTokens": 131072
                 },
                 {
-                    "id": "gpt-new", "api": "openai-responses", "supportsFast": true,
-                    "compat": {"supportsNativeToolSearch":true, "supportsWebSocketContinuation":false, "promptCacheKeyMode":"enabled"},
-                    "reasoning": true, "thinkingLevelMap": { "persistent": "persistent" }
+                    "id": "gpt-new",
+                    "name": "GPT New",
+                    "type": "chat",
+                    "enabled": true,
+                    "supportsFast": true,
+                    "contextWindow": 272000,
+                    "maxTokens": 128000,
+                    "input": ["text", "image"],
+                    "output": ["text"],
+                    "compat": {"supportsNativeToolSearch": true},
+                    "headers": {"X-Ignored": "1"},
+                    "reasoning": true,
+                    "thinkingLevelMap": { "high": "high", "max": null, "persistent": "persistent" },
+                    "cost": { "input": 2.5, "output": 15.0, "cacheRead": 0.25, "cacheWrite": 0.0 }
                 },
                 {
-                    "id": "gpt-standard", "api": "openai-responses",
-                    "reasoning": true, "thinkingLevelMap": { "persistent": null }
+                    "id": "gpt-standard",
+                    "type": "chat",
+                    "reasoning": true,
+                    "thinkingLevelMap": { "persistent": null },
+                    "cost": null
                 },
-                { "id": "disabled", "type": "chat", "api": "openai-completions", "enabled": false },
-                { "id": "image", "type": "image", "api": "openai-completions" },
-                { "id": "gemini", "api": "google-generative-ai", "cost": null }
-            ],
-            "profiles": [{ "id": "profile-without-a-model" }]
+                { "id": "disabled", "type": "chat", "enabled": false },
+                { "id": "image", "type": "image" },
+                { "id": "embed-v1", "type": "embedding", "enabled": true }
+            ]
         }))
         .unwrap();
 
-        let [gemini, fast, standard, glm] = models.as_slice() else {
-            panic!("expected four chat models");
+        assert_eq!(default_model().as_deref(), Some("gpt-new"));
+        let [fast, standard, glm] = models.as_slice() else {
+            panic!("expected three enabled chat models");
         };
+        assert_eq!(fast.id, "gpt-new");
+        assert_eq!(fast.api, "vanora-message");
+        assert_eq!(
+            fast.base_url.as_deref(),
+            Some("https://vanora.dev/gateway/v1")
+        );
         assert!(fast.supports_fast());
         assert!(fast.supports_persistent());
-        assert!(!standard.supports_persistent());
-        assert!(!glm.supports_persistent());
-        let compat = fast.compat.as_ref().unwrap();
-        assert_eq!(compat["supportsNativeToolSearch"], true);
-        assert_eq!(compat["supportsWebSocketContinuation"], false);
-        assert_eq!(compat["promptCacheKeyMode"], "enabled");
-        assert!(standard.compat.is_none());
-        assert!(!standard.supports_fast());
+        assert!(fast.compat.is_none());
+        assert!(fast.headers.is_empty());
         assert_eq!(
             fast.thinking_level_map.as_ref().unwrap()["persistent"].as_deref(),
             Some("persistent")
         );
+        assert_eq!(fast.thinking_level_map.as_ref().unwrap()["max"], None);
+        assert_eq!(fast.cost.input, Some(2.5));
+
+        assert_eq!(standard.id, "gpt-standard");
+        assert_eq!(standard.api, "vanora-message");
+        assert!(!standard.supports_fast());
+        assert!(!standard.supports_persistent());
         assert_eq!(
             standard.thinking_level_map.as_ref().unwrap()["persistent"],
             None
         );
-        assert!(!glm.supports_fast());
-        assert_eq!(gemini.id, "gemini");
-        assert_eq!(gemini.api, "google-generative-ai");
-        assert_eq!(
-            gemini.base_url.as_deref(),
-            Some("https://vanora.dev/v1beta")
-        );
-        assert_eq!(gemini.cost, Default::default());
+        assert_eq!(standard.cost, Default::default());
+
         assert_eq!(glm.id, "z-ai/glm-5.3-flash");
+        assert_eq!(glm.api, "vanora-message");
         assert_eq!(
             glm.base_url.as_deref(),
             Some("https://vanora.dev/gateway/v1")
         );
         assert_eq!(glm.max_output_tokens, 131072);
+        assert!(!glm.supports_fast());
+        assert!(!glm.supports_persistent());
         assert_eq!(glm.cost, Default::default());
         assert!(glm.capabilities.reasoning);
         let levels = glm.thinking_level_map.as_ref().unwrap();
@@ -1152,11 +1205,13 @@ mod tests {
     }
 
     #[test]
-    fn vanora_config_uses_the_default_endpoint_for_legacy_payloads() {
-        parse_models(json!({
-            "models": [{ "id": "legacy", "api": "openai-responses" }]
+    fn vanora_config_uses_the_default_endpoint_when_base_url_is_omitted() {
+        let models = parse_models(json!({
+            "models": [{ "id": "semantic-default", "type": "chat" }]
         }))
-        .expect("legacy payload without a base URL is accepted");
+        .expect("payload without a base URL uses the default gateway endpoint");
+        assert_eq!(models[0].api, "vanora-message");
+        assert_eq!(models[0].base_url.as_deref(), Some(BASE_URL));
         assert!(
             parse_models(json!({
                 "baseUrl": "https://other.example/v1",
@@ -1172,8 +1227,8 @@ mod tests {
         let cache_file = cache::path(directory.path());
         let models = parse_models(json!({
             "models": [
-                { "id": "cached-vanora-model", "api": "openai-responses" },
-                { "id": "art", "type": "chat", "api": "openai-completions", "output": ["image"] }
+                { "id": "cached-vanora-model", "type": "chat" },
+                { "id": "art", "type": "chat", "output": ["image"] }
             ]
         }))
         .unwrap();
@@ -1221,6 +1276,7 @@ mod tests {
             .expect("rotated OAuth token with same session ID hits persisted cache");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "cached-vanora-model");
+        assert_eq!(loaded[0].api, "vanora-message");
         let images = reader.images(Some(&cache_file), Some(&oauth_v2));
         assert_eq!(images[0].id, "art");
         assert!(
@@ -1247,50 +1303,55 @@ mod tests {
     }
 
     #[test]
-    fn vanora_catalog_observes_updates_without_discarding_other_credentials() {
+    fn vanora_catalog_observes_updates_and_discards_stale_non_vanora_message_cache() {
         let directory = tempfile::tempdir().unwrap();
         let path = cache::path(directory.path());
         let credential = "fixture-key";
-        let models = |api| {
+        let models = |max_tokens: u64| {
             parse_models(json!({
-                "models": [{ "id": "current-model", "api": api }]
+                "models": [{ "id": "current-model", "type": "chat", "maxTokens": max_tokens }]
             }))
             .unwrap()
         };
         let mut reader = CatalogStore::new();
         let mut writer = CatalogStore::new();
-        writer.remember(Some(&path), credential, models("openai-completions"));
-        let cached_api = |reader: &mut CatalogStore| {
+        writer.remember(Some(&path), credential, models(16_384));
+        let cached_max_tokens = |reader: &mut CatalogStore| {
             reader
                 .catalog_for_credential(Some(&path), credential)
                 .unwrap()[0]
-                .api
-                .clone()
+                .max_output_tokens
         };
-        assert_eq!(cached_api(&mut reader), "openai-completions");
+        assert_eq!(cached_max_tokens(&mut reader), 16_384);
 
         let other_key = "other-key";
         let mut other_writer = CatalogStore::new();
-        other_writer.remember(Some(&path), other_key, models("openai-completions"));
-        writer.remember(Some(&path), credential, models("openai-responses"));
-        assert_eq!(cached_api(&mut reader), "openai-responses");
+        other_writer.remember(Some(&path), other_key, models(32_768));
+        writer.remember(Some(&path), credential, models(65_536));
+        assert_eq!(cached_max_tokens(&mut reader), 65_536);
         assert_eq!(
             reader
                 .catalog_for_credential(Some(&path), other_key)
                 .unwrap()[0]
-                .api,
-            "openai-completions"
+                .max_output_tokens,
+            32_768
         );
 
+        // Stale pre-migration cache entries pointing at legacy dialects are dropped.
+        let mut stale = models(32_768);
+        stale[0].api = "openai-responses".to_owned();
         cache::open(&path)
             .unwrap()
             .execute(
-                "UPDATE model_catalogs SET payload = 'invalid' WHERE credential_scope = ?1",
-                [encode_hex_32(&credential_fingerprint(other_key))],
+                "UPDATE model_catalogs SET payload = ?1 WHERE credential_scope = ?2",
+                rusqlite::params![
+                    serde_json::to_string(&stale).unwrap(),
+                    encode_hex_32(&credential_fingerprint(other_key)),
+                ],
             )
             .unwrap();
-        writer.remember(Some(&path), credential, models("openai-completions"));
-        assert_eq!(cached_api(&mut reader), "openai-completions");
+        writer.remember(Some(&path), credential, models(128_000));
+        assert_eq!(cached_max_tokens(&mut reader), 128_000);
         assert!(
             reader
                 .catalog_for_credential(Some(&path), other_key)

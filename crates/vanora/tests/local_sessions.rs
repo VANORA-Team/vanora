@@ -2839,7 +2839,7 @@ fn gateway_catalog(project: &TestProject, key: &str, ids: &[&str], reasoning: bo
                 output
             });
     let models = ids.iter().map(|id| json!({
-        "provider":"vanora", "id":id, "name":id, "api":"openai-completions", "contextWindow":128000, "maxTokens":4000,
+        "provider":"vanora", "id":id, "name":id, "api":"vanora-message", "contextWindow":128000, "maxTokens":4000,
         "capabilities":{"inputModalities":["text"], "outputModalities":["text"], "reasoning":reasoning}, "cost":{},
         "thinkingLevelMap":{"off":null, "minimal":null, "low":"low", "medium":"medium", "high":"high", "xhigh":"xhigh", "max":"max"}
     })).collect::<Vec<_>>();
@@ -2858,7 +2858,7 @@ async fn rpc_gateway_persistent_is_a_model_thinking_level_that_follows_the_model
     let project = TestProject::new();
     gateway_catalog(&project, "local-a", &["alias", "standard"], true, 1);
     let db = rusqlite::Connection::open(project.1.join(".vanora/cache/cache.sqlite")).unwrap();
-    db.execute("UPDATE model_catalogs SET payload = json_set(payload, '$[0].api', 'openai-responses', '$[0].thinkingLevelMap.persistent', 'persistent') WHERE provider='vanora'", []).unwrap();
+    db.execute("UPDATE model_catalogs SET payload = json_set(payload, '$[0].thinkingLevelMap.persistent', 'persistent') WHERE provider='vanora'", []).unwrap();
     let records = project
         .rpc_records_with_models(
             &[
@@ -3023,7 +3023,7 @@ async fn rpc_gateway_keeps_requested_thinking_when_capabilities_change() {
             .unwrap();
         let state = read_scoped_rpc_response(&mut output, "current").await;
         child.kill().await.unwrap();
-        assert_eq!(body["reasoning_effort"], "max");
+        assert_eq!(body["options"]["reasoning"], "max");
         assert_eq!(state["data"]["thinkingLevel"], "max");
         assert!(
             levels["data"]["levels"]

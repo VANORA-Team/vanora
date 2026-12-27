@@ -33,7 +33,7 @@
   "qwen-token-plan-individual-cn": ["openai-completions", "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"],
   "radius": ["pi-messages", null],
   "together": ["openai-completions", "https://api.together.ai/v1"],
-  "vanora": ["openai-completions", "https://vanora.dev/v1"],
+  "vanora": ["vanora-message", "https://vanora.dev/v1"],
   "vercel-ai-gateway": ["anthropic-messages", "https://ai-gateway.vercel.sh"],
   "xai": ["openai-responses", "https://api.x.ai/v1"],
   "xiaomi": ["openai-completions", "https://api.xiaomimimo.com/v1"],
