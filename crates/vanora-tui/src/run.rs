@@ -82,7 +82,11 @@ impl StartupDraft {
         let mut app = App::new("", None, "", prompt.to_owned(), None);
         app.keymap = keymap.clone();
         app.status = "Loading models…".to_owned();
-        let images = ImageProtocol::detect();
+        let images = if self.options.mode == vanora_tui_sdk::ScreenMode::Fullscreen {
+            ImageProtocol::detect()
+        } else {
+            ImageProtocol::Off
+        };
         let mut size = terminal::size().context("read terminal size")?;
         let result = loop {
             terminal.terminal.draw(
@@ -122,7 +126,11 @@ impl StartupDraft {
         app.status = status.to_owned();
         let io = terminal.session.terminal_io();
         let size = terminal::size().context("read terminal size")?;
-        let images = ImageProtocol::detect();
+        let images = if self.options.mode == vanora_tui_sdk::ScreenMode::Fullscreen {
+            ImageProtocol::detect()
+        } else {
+            ImageProtocol::Off
+        };
         terminal.terminal.draw(
             &io,
             size,
@@ -1017,9 +1025,14 @@ async fn run_with_args(
     let mut painted_scroll = conversation::PaintedScroll::capture(&tabs[active_tab].app);
     let mut seen_generation = terminal_io.generation();
     // The environment does not change while the TUI runs, so the protocol is detected once and
-    // the same value decides both how a frame is painted and which sequences follow it.
-    let image_protocol = ImageProtocol::detect();
-    let mut image_painter = ImagePainter::new(image_protocol);
+    // the same value decides both how a frame is painted and which sequences follow it. Only
+    // fullscreen mode executes `after_fullscreen`, so regular main-screen mode keeps images off.
+    let image_protocol = if tui_mode == preferences::TuiMode::Fullscreen {
+        ImageProtocol::detect()
+    } else {
+        ImageProtocol::Off
+    };
+    let image_painter = std::cell::RefCell::new(ImagePainter::new(image_protocol));
     // Input polling and the spinner share the old 50 ms ticker cadence.
     const TICK: Duration = Duration::from_millis(50);
     /// How long an idle loop sleeps when nothing is animating; terminal input wakes it sooner.
@@ -3551,7 +3564,7 @@ async fn run_with_args(
                 seen_generation = generation;
                 (width, height) = terminal::size().context("read terminal size")?;
                 terminal_io.set_clear_on_shrink(preferences::current().clear_on_shrink);
-                image_painter.forget();
+                image_painter.borrow_mut().forget();
             }
             let spinner_frame = tabs[active_tab].app.spinner_frame;
             tabs[active_tab]
@@ -3593,18 +3606,14 @@ async fn run_with_args(
                     if rows.feedback.is_some() {
                         paint_flash_in(frame, app, frame_viewport(app, frame.area()));
                     }
-                    if matches!(image_protocol, ImageProtocol::Iterm2 | ImageProtocol::Sixel) {
-                        image_protocol::repaint_raster_cells(
-                            frame,
-                            &last_rows.images,
-                            &rows.images,
-                        );
-                    }
+                    image_painter
+                        .borrow_mut()
+                        .prepare_frame(frame, &mut rows.images);
                     set_main_screen_caret(frame, terminal_options, &rows);
                     rows
                 },
                 |rows| {
-                    let mut bytes = image_painter.frame(&rows.images);
+                    let mut bytes = image_painter.borrow_mut().frame(&rows.images);
                     bytes.extend(park_cursor(rows.caret));
                     bytes
                 },

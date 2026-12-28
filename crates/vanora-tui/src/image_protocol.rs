@@ -16,7 +16,13 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ratatui::{Frame, buffer::CellDiffOption, layout::Rect};
+use ratatui::{
+    Frame,
+    backend::{Backend as _, CrosstermBackend},
+    buffer::{Buffer, Cell, CellDiffOption, CellWidth as _},
+    layout::Rect,
+    style::Color,
+};
 
 /// The environment variable that overrides detection: `kitty`, `iterm`/`iterm2`, `sixel`, or `off`.
 pub(crate) const OVERRIDE_ENV: &str = "VANORA_IMAGE_PROTOCOL";
@@ -280,34 +286,220 @@ impl ImagePlacement {
     }
 }
 
-/// iTerm2 and Sixel attach their images to the cells they were written over, and remove them
-/// when those cells are repainted. Force out any blank cells that the ordinary text diff would
-/// otherwise skip when a placement moves or disappears.
-pub(crate) fn repaint_raster_cells(
-    frame: &mut Frame<'_>,
-    previous: &[ImagePlacement],
-    next: &[ImagePlacement],
-) {
-    if previous.len() == next.len()
-        && previous
-            .iter()
-            .zip(next)
-            .all(|(old, new)| old.area == new.area && old.digest() == new.digest())
-    {
-        return;
+/// Whether `cell` is still a blank preview slot that no later overlay painted over.
+///
+/// Leading terminal escape sequences (such as OSC 133 prompt zone markers at column 0 when output
+/// padding is zero) carry no visible text and keep default styling, so they do not count as an
+/// obscuring overlay.
+fn is_unobscured_preview_cell(cell: &Cell) -> bool {
+    if cell.fg != Color::Reset || cell.bg != Color::Reset || !cell.modifier.is_empty() {
+        return false;
     }
-    let buffer = frame.buffer_mut();
-    for placement in previous {
-        let area = placement.area.intersection(buffer.area);
-        for y in area.top()..area.bottom() {
-            for x in area.left()..area.right() {
-                let cell = &mut buffer[(x, y)];
-                if cell.symbol() == " " {
-                    cell.set_diff_option(CellDiffOption::AlwaysUpdate);
-                }
+    let mut rest = cell.symbol();
+    while let Some(len) = vanora_tui_sdk::text::terminal_escape_sequence_len(rest) {
+        rest = &rest[len..];
+    }
+    rest == " "
+}
+
+fn is_unobscured_preview_area(buffer: &Buffer, area: Rect) -> bool {
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if !is_unobscured_preview_cell(&buffer[(x, y)]) {
+                return false;
             }
         }
     }
+    true
+}
+
+fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
+    x >= rect.left() && x < rect.right() && y >= rect.top() && y < rect.bottom()
+}
+
+/// Match each placement in `next` that stayed at the exact same rectangle and digest as a
+/// placement in `previous`.
+///
+/// For cell-attached protocols (iTerm2 and Sixel), clearing any moved or removed raster writes
+/// spaces over its old rectangle; any stationary raster intersecting that cleared rectangle loses
+/// pixels and is therefore unmatched so it is repainted and re-emitted.
+fn unchanged_mask(
+    previous: &[PlacedImage],
+    next: &[ImagePlacement],
+    cell_attached: bool,
+) -> (Vec<bool>, Vec<Option<usize>>) {
+    let mut matched_old = vec![false; previous.len()];
+    let mut unchanged_new = vec![None; next.len()];
+    for (new_idx, placement) in next.iter().enumerate() {
+        let digest = placement.digest();
+        if let Some((old_idx, _)) = previous.iter().enumerate().find(|(idx, old)| {
+            !matched_old[*idx] && old.area == placement.area && old.digest == digest
+        }) {
+            matched_old[old_idx] = true;
+            unchanged_new[new_idx] = Some(old_idx);
+        }
+    }
+    if cell_attached {
+        loop {
+            let mut changed = false;
+            for (new_idx, placement) in next.iter().enumerate() {
+                let Some(old_idx) = unchanged_new[new_idx] else {
+                    continue;
+                };
+                let overlapped = previous.iter().enumerate().any(|(other_idx, other)| {
+                    !matched_old[other_idx] && !placement.area.intersection(other.area).is_empty()
+                });
+                if overlapped {
+                    matched_old[old_idx] = false;
+                    unchanged_new[new_idx] = None;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    (matched_old, unchanged_new)
+}
+
+/// Collect eligible single-column anchor cells on `row`, walking by grapheme cell width so
+/// trailing columns of wide characters (such as CJK glyphs) are never selected.
+fn row_anchor_candidates(
+    buffer: &Buffer,
+    placements: &[ImagePlacement],
+    row: u16,
+    out: &mut Vec<(u16, u16)>,
+) {
+    let bounds = buffer.area;
+    if row < bounds.top() || row >= bounds.bottom() {
+        return;
+    }
+    let mut x = bounds.left();
+    while x < bounds.right() {
+        let cell = &buffer[(x, row)];
+        let width = cell.cell_width().max(1);
+        let interior_col =
+            bounds.width < 3 || (x > bounds.left() && x.saturating_add(1) < bounds.right());
+        if width == 1
+            && interior_col
+            && !matches!(
+                cell.diff_option,
+                CellDiffOption::Skip | CellDiffOption::ForcedWidth(_)
+            )
+            && !cell.symbol().contains('\x1b')
+            && !placements.iter().any(|p| rect_contains(p.area, x, row))
+        {
+            out.push((x, row));
+        }
+        x = x.saturating_add(width);
+    }
+}
+
+struct AnchorSelection {
+    first: Option<(u16, u16)>,
+    second: Option<(u16, u16)>,
+    strict: bool,
+}
+
+fn pick_anchor_pair(candidates: &[(u16, u16)], after_area: Rect) -> AnchorSelection {
+    let strict_first = candidates.iter().copied().find(|&(x, y)| {
+        y != after_area.y && y != after_area.y.saturating_add(1) && x.abs_diff(after_area.x) >= 2
+    });
+    let first = strict_first
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|&(x, y)| y != after_area.y && x != after_area.x)
+        })
+        .or_else(|| candidates.first().copied());
+    let Some(first) = first else {
+        return AnchorSelection {
+            first: None,
+            second: None,
+            strict: false,
+        };
+    };
+    let after_x1 = first.0.saturating_add(1);
+    let strict_second = candidates.iter().copied().find(|&(x, y)| {
+        (x, y) != first
+            && y != first.1
+            && y != first.1.saturating_add(1)
+            && y.abs_diff(first.1) >= 2
+            && x.abs_diff(after_x1) >= 2
+    });
+    let second = strict_second
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|&(x, y)| (x, y) != first && y != first.1 && x != after_x1)
+        })
+        .or_else(|| candidates.iter().copied().find(|&pos| pos != first));
+    AnchorSelection {
+        first: Some(first),
+        second,
+        strict: strict_first.is_some() && strict_second.is_some(),
+    }
+}
+
+/// Reprint up to two already-matching single-column cells outside all image placements so a PTY
+/// translator (such as Windows ConPTY after passing through Sixel DCS) is forced to emit an
+/// absolute 2D `CUP` sequence and resynchronize its tracked cursor with the terminal emulator.
+///
+/// Printing the first anchor deterministically places the PTY's tracked cursor at `(x1 + 1, y1)`
+/// regardless of prior cursor state. Printing the second anchor at a different non-adjacent row
+/// and a non-zero column other than `x1 + 1` leaves no 1D or relative cursor optimization
+/// available, forcing an absolute `CSI row ; col H`.
+fn cursor_resync_bytes(
+    buffer: &Buffer,
+    placements: &[ImagePlacement],
+    after_area: Rect,
+) -> Vec<u8> {
+    let bounds = buffer.area;
+    if bounds.width == 0 || bounds.height == 0 {
+        return Vec::new();
+    }
+    let fast_rows = [
+        bounds.top(),
+        bounds.bottom().saturating_sub(1),
+        bounds.top().saturating_add(2),
+        bounds.bottom().saturating_sub(3),
+        bounds.top().saturating_add(4),
+    ];
+    let mut probed = Vec::with_capacity(fast_rows.len());
+    let mut candidates = Vec::new();
+    for row in fast_rows {
+        if row >= bounds.top() && row < bounds.bottom() && !probed.contains(&row) {
+            probed.push(row);
+            row_anchor_candidates(buffer, placements, row, &mut candidates);
+        }
+    }
+    let mut selection = pick_anchor_pair(&candidates, after_area);
+    if !selection.strict {
+        for row in bounds.top()..bounds.bottom() {
+            if !probed.contains(&row) {
+                row_anchor_candidates(buffer, placements, row, &mut candidates);
+            }
+        }
+        selection = pick_anchor_pair(&candidates, after_area);
+    }
+    let mut chosen = Vec::with_capacity(2);
+    if let Some(pos) = selection.first {
+        chosen.push(pos);
+    }
+    if let Some(pos) = selection.second {
+        chosen.push(pos);
+    }
+    if chosen.is_empty() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(b"\x1b[0m");
+    let _ = CrosstermBackend::new(&mut bytes)
+        .draw(chosen.into_iter().map(|(x, y)| (x, y, &buffer[(x, y)])));
+    bytes
 }
 
 /// The image one frame placed, so the next frame can tell what it has to rewrite.
@@ -320,13 +512,16 @@ struct PlacedImage {
 /// Keeps the terminal's images in step with the placements each frame reports.
 ///
 /// A preview whose cells and rectangle did not change keeps the image the previous frame placed:
-/// the frame's diff repaints none of its cells, so the terminal still shows it. A preview that
-/// moved or disappeared is deleted explicitly under Kitty. A move within the viewport reuses
-/// Kitty's stored image data. iTerm2 and Sixel repaint their cells after the old image is
-/// cleared, so a changed placement is written again over the blank cells.
+/// `prepare_frame` marks unchanged cell-attached rectangles `Skip` so the frame diff repaints none
+/// of their cells, and clears vacated blank cells with `AlwaysUpdate` so old pixels disappear. A
+/// preview that moved or disappeared is deleted explicitly under Kitty, while a move within the
+/// viewport reuses Kitty's stored image data.
 pub(crate) struct ImagePainter {
     protocol: ImageProtocol,
     placed: Vec<PlacedImage>,
+    pending_deletes: Vec<u32>,
+    resync_anchors: Vec<(Rect, Vec<u8>)>,
+    viewport: Option<Rect>,
     next_image_id: u32,
 }
 
@@ -335,6 +530,9 @@ impl ImagePainter {
         Self {
             protocol,
             placed: Vec::new(),
+            pending_deletes: Vec::new(),
+            resync_anchors: Vec::new(),
+            viewport: None,
             next_image_id: 1,
         }
     }
@@ -343,51 +541,133 @@ impl ImagePainter {
     /// the alternate screen (suspend, external editor); the next frame places every image again.
     pub(crate) fn forget(&mut self) {
         self.placed.clear();
+        self.pending_deletes.clear();
+        self.resync_anchors.clear();
+        self.viewport = None;
+    }
+
+    /// Prepares the frame buffer before Ratatui diffs it against the previous frame.
+    ///
+    /// Drops placements that fall outside the buffer or were painted over by an overlay, resets
+    /// tracked placements across viewport resizes (after Ratatui's clear), protects unchanged
+    /// cell-attached rasters with `Skip`, forces vacated blank cells to repaint with
+    /// `AlwaysUpdate`, and captures cursor-resync anchor cells for protocols that can desync
+    /// ConPTY's cursor tracker.
+    pub(crate) fn prepare_frame(
+        &mut self,
+        frame: &mut Frame<'_>,
+        placements: &mut Vec<ImagePlacement>,
+    ) {
+        if !self.protocol.is_enabled() {
+            placements.clear();
+            self.forget();
+            return;
+        }
+        let area = frame.area();
+        if self.viewport.is_some_and(|previous| previous != area) {
+            if self.protocol == ImageProtocol::Kitty {
+                self.pending_deletes
+                    .extend(self.placed.drain(..).map(|image| image.image_id));
+            } else {
+                self.placed.clear();
+            }
+        }
+        self.viewport = Some(area);
+        self.resync_anchors.clear();
+
+        let buffer = frame.buffer_mut();
+        let bounds = buffer.area;
+        placements.retain(|placement| {
+            placement.area.width > 0
+                && placement.area.height > 0
+                && placement.area.left() >= bounds.left()
+                && placement.area.top() >= bounds.top()
+                && placement.area.right() <= bounds.right()
+                && placement.area.bottom() <= bounds.bottom()
+                && is_unobscured_preview_area(buffer, placement.area)
+        });
+
+        let cell_attached = matches!(self.protocol, ImageProtocol::Iterm2 | ImageProtocol::Sixel);
+        let (matched_old, unchanged_new) = unchanged_mask(&self.placed, placements, cell_attached);
+
+        if cell_attached {
+            for (new_idx, placement) in placements.iter().enumerate() {
+                if unchanged_new[new_idx].is_none() {
+                    continue;
+                }
+                let area = placement.area.intersection(bounds);
+                for y in area.top()..area.bottom() {
+                    for x in area.left()..area.right() {
+                        buffer[(x, y)].set_diff_option(CellDiffOption::Skip);
+                    }
+                }
+            }
+            for (old_idx, old) in self.placed.iter().enumerate() {
+                if matched_old[old_idx] {
+                    continue;
+                }
+                let area = old.area.intersection(bounds);
+                for y in area.top()..area.bottom() {
+                    for x in area.left()..area.right() {
+                        let cell = &mut buffer[(x, y)];
+                        if !matches!(
+                            cell.diff_option,
+                            CellDiffOption::Skip | CellDiffOption::ForcedWidth(_)
+                        ) && cell.symbol() == " "
+                        {
+                            cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.protocol == ImageProtocol::Sixel || cfg!(windows) {
+            for (new_idx, placement) in placements.iter().enumerate() {
+                if unchanged_new[new_idx].is_some() {
+                    continue;
+                }
+                let resync = cursor_resync_bytes(buffer, placements, placement.area);
+                if !resync.is_empty() {
+                    self.resync_anchors.push((placement.area, resync));
+                }
+            }
+        }
     }
 
     /// The bytes that put `placements` over the frame that was just drawn.
     pub(crate) fn frame(&mut self, placements: &[ImagePlacement]) -> Vec<u8> {
+        let mut resync_anchors = std::mem::take(&mut self.resync_anchors);
+        let pending_deletes = std::mem::take(&mut self.pending_deletes);
         if !self.protocol.is_enabled() {
             self.placed.clear();
             return Vec::new();
         }
         let previous = std::mem::take(&mut self.placed);
-        let cells_redrawn = matches!(self.protocol, ImageProtocol::Iterm2 | ImageProtocol::Sixel)
-            && (previous.len() != placements.len()
-                || previous
-                    .iter()
-                    .zip(placements)
-                    .any(|(old, new)| old.area != new.area || old.digest != new.digest()));
-        let redraw_iterm2 = self.protocol == ImageProtocol::Iterm2 && cells_redrawn;
-        let mut kept = vec![false; previous.len()];
+        let cell_attached = matches!(self.protocol, ImageProtocol::Iterm2 | ImageProtocol::Sixel);
+        let (mut kept, unchanged_new) = unchanged_mask(&previous, placements, cell_attached);
         let mut placed = Vec::with_capacity(placements.len());
         let mut bytes = Vec::new();
-        for placement in placements {
-            let digest = placement.digest();
-            let mut unchanged_id = None;
-            let mut moved = None;
-            for (index, image) in previous.iter().enumerate() {
-                if kept[index] || image.digest != digest {
-                    continue;
-                }
-                if image.area == placement.area {
-                    kept[index] = true;
-                    unchanged_id = Some(image.image_id);
-                    break;
-                }
-                moved = moved.or(Some(index));
+        for image_id in pending_deletes {
+            if let Some(sequence) = delete_sequence(self.protocol, image_id) {
+                bytes.extend(sequence);
             }
-            if let Some(image_id) = unchanged_id {
-                if redraw_iterm2 {
-                    bytes.extend(iterm2_sequence(placement.area, &placement.raster.png));
-                }
+        }
+        for (new_idx, placement) in placements.iter().enumerate() {
+            let digest = placement.digest();
+            if let Some(old_idx) = unchanged_new[new_idx] {
                 placed.push(PlacedImage {
                     digest,
                     area: placement.area,
-                    image_id,
+                    image_id: previous[old_idx].image_id,
                 });
                 continue;
             }
+            let moved = previous
+                .iter()
+                .enumerate()
+                .find(|(index, image)| !kept[*index] && image.digest == digest)
+                .map(|(index, _)| index);
             let image_id = match moved {
                 Some(index) => {
                     kept[index] = true;
@@ -395,10 +675,20 @@ impl ImagePainter {
                 }
                 None => self.next_image_id(),
             };
-            if moved.is_some() && self.protocol == ImageProtocol::Kitty {
-                bytes.extend(kitty_move_sequence(image_id, placement.area));
+            let sequence = if moved.is_some() && self.protocol == ImageProtocol::Kitty {
+                kitty_move_sequence(image_id, placement.area)
             } else {
-                bytes.extend(place_sequence(self.protocol, image_id, placement));
+                place_sequence(self.protocol, image_id, placement)
+            };
+            let emitted = !sequence.is_empty();
+            bytes.extend(sequence);
+            if emitted
+                && let Some(pos) = resync_anchors
+                    .iter()
+                    .position(|(area, _)| *area == placement.area)
+            {
+                let (_, anchor_bytes) = resync_anchors.remove(pos);
+                bytes.extend(anchor_bytes);
             }
             placed.push(PlacedImage {
                 digest,
@@ -776,24 +1066,117 @@ mod tests {
         );
     }
 
+    fn cup_coordinates(text: &str) -> Vec<(u16, u16)> {
+        let mut coords = Vec::new();
+        for part in text.split("\x1b[").skip(1) {
+            let Some(end) = part.find('H') else {
+                continue;
+            };
+            let params = &part[..end];
+            let Some((row, col)) = params.split_once(';') else {
+                continue;
+            };
+            if let (Ok(row), Ok(col)) = (row.parse::<u16>(), col.parse::<u16>())
+                && row > 0
+                && col > 0
+            {
+                coords.push((col - 1, row - 1));
+            }
+        }
+        coords
+    }
+
     #[test]
     fn a_scrolled_sixel_preview_is_written_again_without_encoding_twice() {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 10))
+            .expect("test terminal");
         let mut painter = ImagePainter::new(ImageProtocol::Sixel);
         let image = thumbnail(1);
-        let first = painter.frame(std::slice::from_ref(&image));
+
+        let draw_with = |terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+                         painter: &mut ImagePainter,
+                         mut placements: Vec<ImagePlacement>| {
+            terminal
+                .draw(|frame| {
+                    // Place a wide CJK glyph on row 0 (`x = 1..=2`) so column 2 is its trailing
+                    // blank cell; cursor resync must skip it instead of splitting the glyph.
+                    frame
+                        .buffer_mut()
+                        .set_string(1, 0, "立", ratatui::style::Style::default());
+                    painter.prepare_frame(frame, &mut placements);
+                })
+                .expect("draw frame");
+            painter.frame(&placements)
+        };
+
+        let first = draw_with(&mut terminal, &mut painter, vec![image.clone()]);
         assert!(!first.is_empty(), "the first frame places the image");
-        assert!(painter.frame(std::slice::from_ref(&image)).is_empty());
+        assert!(
+            draw_with(&mut terminal, &mut painter, vec![image.clone()]).is_empty(),
+            "a steady frame emits no graphics or resync bytes"
+        );
 
         let mut moved = image.clone();
         moved.area.y = 3;
-        let second = painter.frame(std::slice::from_ref(&moved));
+        let second = draw_with(&mut terminal, &mut painter, vec![moved.clone()]);
+        let second_text = String::from_utf8(second).expect("sixel and resync are UTF-8");
         assert!(
-            second.windows(4).any(|window| window == b"\x1bP0;"),
-            "the moved preview is drawn again"
+            second_text.contains("\x1bP0;"),
+            "the moved preview is drawn again: {second_text:?}"
         );
         assert!(
-            second.windows(6).any(|window| window == b"\x1b[4;3H"),
-            "at its new rectangle"
+            second_text.contains("\x1b[4;3H"),
+            "at its new rectangle: {second_text:?}"
+        );
+
+        // After the Sixel DCS terminates (`ESC \ ESC 8`), ConPTY resync writes two interior
+        // single-column cells outside the image and wide trailing cells so the second CUP cannot
+        // be elided or turned into a relative move.
+        let (_, tail) = second_text
+            .split_once("\x1b\\\x1b8")
+            .expect("sixel sequence ends with ST + DECRC");
+        let anchors = cup_coordinates(tail);
+        assert_eq!(
+            anchors.len(),
+            2,
+            "two anchor CUP sequences resync ConPTY cursor: {tail:?}"
+        );
+        let [(x1, y1), (x2, y2)] = [anchors[0], anchors[1]];
+        for (x, y) in anchors {
+            assert!(
+                !rect_contains(moved.area, x, y),
+                "anchor ({x}, {y}) must lie outside image area {:?}",
+                moved.area
+            );
+            assert!(
+                x > 0 && x < 15,
+                "anchor ({x}, {y}) must avoid column 0 and rightmost pending-wrap column"
+            );
+            assert_ne!(
+                (x, y),
+                (2, 0),
+                "anchor must not overwrite the trailing cell of wide glyph '立'"
+            );
+        }
+        assert_ne!(y2, y1, "second anchor must be on a distinct row");
+        assert_ne!(
+            y2,
+            y1 + 1,
+            "second anchor must avoid 1-row relative LF optimization"
+        );
+        assert_ne!(
+            x2,
+            x1 + 1,
+            "second anchor must avoid same-column relative CUU/CUD optimization"
+        );
+
+        // A terminal resize clears the screen; a preview staying at the same rectangle must be
+        // re-emitted on the resized frame.
+        terminal.backend_mut().resize(18, 10);
+        let after_resize = draw_with(&mut terminal, &mut painter, vec![moved]);
+        assert!(
+            after_resize.windows(4).any(|window| window == b"\x1bP0;"),
+            "a resize clears cell-attached rasters so the preview must redraw"
         );
     }
 
@@ -819,15 +1202,141 @@ mod tests {
 
     #[test]
     fn iterm2_repaints_blank_cells_when_an_image_leaves() {
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(10, 8))
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 12))
             .expect("test terminal");
-        let mut frame = terminal.get_frame();
-        let previous = frame.buffer_mut().clone();
-        repaint_raster_cells(&mut frame, &[thumbnail(1)], &[]);
-        let changed = previous.diff(frame.buffer_mut());
-        assert_eq!(changed.len(), 2);
-        assert_eq!((changed[0].0, changed[0].1), (2, 4));
-        assert_eq!((changed[1].0, changed[1].1), (3, 4));
+        let mut painter = ImagePainter::new(ImageProtocol::Sixel);
+        let mut prev_buffer = Buffer::empty(Rect::new(0, 0, 16, 12));
+
+        let mut draw_step = |painter: &mut ImagePainter,
+                             mut placements: Vec<ImagePlacement>,
+                             paint: &dyn Fn(&mut Frame<'_>)|
+         -> (Vec<(u16, u16)>, Vec<ImagePlacement>, Vec<u8>) {
+            let mut diff_coords = Vec::new();
+            let completed = terminal
+                .draw(|frame| {
+                    paint(frame);
+                    painter.prepare_frame(frame, &mut placements);
+                    diff_coords = prev_buffer
+                        .diff(frame.buffer_mut())
+                        .into_iter()
+                        .map(|(x, y, _)| (x, y))
+                        .collect();
+                })
+                .expect("draw frame");
+            prev_buffer = completed.buffer.clone();
+            let bytes = painter.frame(&placements);
+            (diff_coords, placements, bytes)
+        };
+
+        let make_image = |variant: u8, area: Rect| ImagePlacement {
+            area,
+            raster: ImageRaster::new({
+                let mut png = PREVIEW_PNG.to_vec();
+                png.push(variant);
+                png
+            }),
+            pixel_size: (u32::from(area.width) * 10, u32::from(area.height) * 20),
+        };
+
+        // Frame 1: place a 3×4 raster at (2, 2).
+        let img_a = make_image(1, Rect::new(2, 2, 3, 4));
+        let (_, _, bytes) = draw_step(&mut painter, vec![img_a], &|_| {});
+        assert!(!bytes.is_empty());
+
+        // Frame 2: scroll up by 1 row into an overlapping rectangle (2, 1, 3, 4).
+        // Vacated row y=5 must repaint to clear the old bottom band, and Sixel redraws at (2, 1).
+        let img_b = make_image(1, Rect::new(2, 1, 3, 4));
+        let (diff, _, bytes) = draw_step(&mut painter, vec![img_b.clone()], &|_| {});
+        for x in 2..5 {
+            assert!(
+                diff.contains(&(x, 5)),
+                "vacated cell ({x}, 5) must repaint to erase old raster: {diff:?}"
+            );
+        }
+        assert!(
+            bytes.windows(6).any(|window| window == b"\x1b[2;3H"),
+            "scrolled image redraws at new top-left (2, 1)"
+        );
+
+        // Frame 3: steady frame after an overlapping scroll while an unrelated spinner cell ticks.
+        // `Skip` protects `img_b` from the `AlwaysUpdate` left in `prev_buffer` on Frame 2.
+        let (diff, _, bytes) = draw_step(&mut painter, vec![img_b.clone()], &|frame| {
+            frame.buffer_mut()[(0, 0)].set_symbol("*");
+        });
+        assert!(
+            diff.contains(&(0, 0)),
+            "unrelated spinner cell still updates"
+        );
+        for &(x, y) in &diff {
+            assert!(
+                !rect_contains(img_b.area, x, y),
+                "steady frame must not overwrite active raster cell ({x}, {y}): {diff:?}"
+            );
+        }
+        assert!(bytes.is_empty(), "steady frame emits no graphics bytes");
+
+        // Frame 4: an overlay paints over one cell inside `img_b`. The obscured placement is
+        // dropped and the remaining blank cells of `img_b` repaint so no raster leaks behind it.
+        let (diff, kept, bytes) = draw_step(&mut painter, vec![img_b.clone()], &|frame| {
+            frame.buffer_mut()[(3, 2)].set_symbol("X");
+        });
+        assert!(kept.is_empty(), "obscured placement must be suppressed");
+        assert!(bytes.is_empty());
+        for y in img_b.area.top()..img_b.area.bottom() {
+            for x in img_b.area.left()..img_b.area.right() {
+                assert!(
+                    diff.contains(&(x, y)),
+                    "cell ({x}, {y}) under obscured raster must repaint: {diff:?}"
+                );
+            }
+        }
+
+        // Frames 5-6: two non-overlapping Sixel images; moving P2 must not wipe stationary P1.
+        let p1 = make_image(2, Rect::new(2, 1, 2, 2));
+        let p2 = make_image(3, Rect::new(8, 2, 2, 2));
+        let (_, _, bytes) = draw_step(&mut painter, vec![p1.clone(), p2], &|_| {});
+        assert!(!bytes.is_empty());
+
+        let p2_moved = make_image(3, Rect::new(8, 3, 2, 2));
+        let (diff, _, bytes) = draw_step(&mut painter, vec![p1.clone(), p2_moved.clone()], &|_| {});
+        for &(x, y) in &diff {
+            assert!(
+                !rect_contains(p1.area, x, y),
+                "stationary non-overlapping P1 cell ({x}, {y}) must not be wiped: {diff:?}"
+            );
+        }
+        assert!(diff.contains(&(8, 2)) && diff.contains(&(9, 2)));
+        let text = String::from_utf8(bytes).expect("sixel is UTF-8");
+        assert!(
+            !text.contains("\x1b[2;3H"),
+            "stationary P1 is not re-emitted"
+        );
+        assert!(text.contains("\x1b[4;9H"), "moved P2 is emitted at (8, 3)");
+
+        // Frames 7-8: when a moved placement's vacated clear intersects stationary P1, P1 must be
+        // re-emitted alongside the moved placement.
+        let p2_overlapping = make_image(3, Rect::new(3, 2, 2, 2));
+        let _ = draw_step(&mut painter, vec![p1.clone(), p2_overlapping], &|_| {});
+        let (_, _, bytes) = draw_step(&mut painter, vec![p1.clone(), p2_moved.clone()], &|_| {});
+        let text = String::from_utf8(bytes).expect("sixel is UTF-8");
+        assert!(
+            text.contains("\x1b[2;3H") && text.contains("\x1b[4;9H"),
+            "overlapping clear must re-emit both stationary P1 and moved P2: {text:?}"
+        );
+
+        // Frame 9: both images leave; every blank cell under them repaints.
+        let (diff, _, bytes) = draw_step(&mut painter, Vec::new(), &|_| {});
+        assert!(bytes.is_empty());
+        for area in [p1.area, p2_moved.area] {
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    assert!(
+                        diff.contains(&(x, y)),
+                        "vacated cell ({x}, {y}) must repaint when image leaves: {diff:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
