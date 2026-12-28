@@ -774,6 +774,7 @@ pub(crate) fn place_remote_tab(
             managed_task_id,
             new_conversation,
             imported,
+            resumes_fresh_tab,
         }) => {
             let mut tab = Tab::new_remote(
                 id,
@@ -814,19 +815,7 @@ pub(crate) fn place_remote_tab(
                         });
                 }
             }
-            let requester_is_active = tabs[*active_tab].id == requester;
-            finish_resume_loading(tabs, requester);
-            tabs.push(tab);
-            let position = tabs.len() - 1;
-            open_search_pick(tabs, requester, position, true);
-            if requester_is_active {
-                if *active_tab != position
-                    && let Some(previous) = tabs.get_mut(*active_tab)
-                {
-                    evict_inactive_tab_caches(previous);
-                }
-                *active_tab = position;
-            }
+            place_opened_tab(tabs, active_tab, requester, tab, resumes_fresh_tab);
         }
         Err(error) => {
             if let Some(requesting_tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
@@ -838,6 +827,77 @@ pub(crate) fn place_remote_tab(
             }
         }
     }
+}
+
+/// Places a tab opened for the requester: a resume picked from a fresh new tab replaces that tab
+/// in place, so the reader stays where they already are; every other request opens a new tab.
+pub(crate) fn place_opened_tab(
+    tabs: &mut Vec<Tab>,
+    active_tab: &mut usize,
+    requester: usize,
+    tab: Tab,
+    resumes_fresh_tab: bool,
+) {
+    let requester_is_active = tabs
+        .get(*active_tab)
+        .is_some_and(|active| active.id == requester);
+    if resumes_fresh_tab
+        && let Some(position) = tabs
+            .iter()
+            .position(|candidate| candidate.id == requester && is_fresh_new_tab(candidate))
+    {
+        let previous = std::mem::replace(&mut tabs[position], tab);
+        detach_replaced_tab(previous);
+        return;
+    }
+    finish_resume_loading(tabs, requester);
+    tabs.push(tab);
+    let position = tabs.len() - 1;
+    open_search_pick(tabs, requester, position, true);
+    if requester_is_active {
+        if *active_tab != position
+            && let Some(previous) = tabs.get_mut(*active_tab)
+        {
+            evict_inactive_tab_caches(previous);
+        }
+        *active_tab = position;
+    }
+}
+
+/// A tab that still shows the fresh conversation it was opened with: nothing was typed, sent, or
+/// run in it yet. A resume picked from such a tab replaces it instead of opening another tab.
+fn is_fresh_new_tab(tab: &Tab) -> bool {
+    !tab.history_search_tab
+        && tab.remote_session_id.is_some()
+        && tab.app.state == RunState::Editing
+        && tab.app.transcript.text.is_empty()
+        && tab.app.prompt.is_empty()
+        && tab.app.pending_images.is_empty()
+        && tab.app.pending_queue_inputs.is_empty()
+        && tab.app.agent_tabs.is_empty()
+        && tab.app.agent_view.is_none()
+        && !tab.app.bash_running
+        && tab.app.session_name.is_none()
+        && tab.app.history_search.is_none()
+        && tab.app.return_to_search.is_none()
+        && tab.app.search.is_none()
+        && tab.app.host_picker.is_none()
+        && tab.app.session_picker.is_none()
+        && tab.app.current_interaction().is_none()
+        && !tab.app.has_pending_session_operation()
+}
+
+/// Closes the fresh tab a resume replaced in place, without waiting for its workers.
+fn detach_replaced_tab(tab: Tab) {
+    let (_, worker, interaction_worker) = begin_tab_shutdown(tab);
+    tokio::spawn(async move {
+        if let Some(worker) = worker {
+            let _ = time::timeout(SHUTDOWN_WORKER_GRACE, worker).await;
+        }
+        if let Some(interaction_worker) = interaction_worker {
+            let _ = time::timeout(SHUTDOWN_WORKER_GRACE, interaction_worker).await;
+        }
+    });
 }
 
 fn finish_branch_loading(tabs: &mut [Tab], requester: usize) {

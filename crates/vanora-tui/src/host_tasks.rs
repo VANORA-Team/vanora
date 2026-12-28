@@ -1458,6 +1458,7 @@ fn open_task_session(
                     managed_task_id: Some(managed_task_id),
                     new_conversation: false,
                     imported: false,
+                    resumes_fresh_tab: false,
                 },
             ))
         }

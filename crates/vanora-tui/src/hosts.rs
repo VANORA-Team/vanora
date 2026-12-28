@@ -1764,6 +1764,7 @@ pub(crate) fn request_host_tab(
                 managed_task_id: None,
                 new_conversation: false,
                 imported: false,
+                resumes_fresh_tab: false,
             })
         }
         .await

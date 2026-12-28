@@ -1517,6 +1517,60 @@ fn resume_on_this_machines_core_offers_the_folder_scope() {
     }
 }
 
+#[tokio::test]
+async fn a_resume_picked_from_a_fresh_new_tab_replaces_it_in_place() {
+    let mut tabs = vec![test_tab(1), test_tab(2)];
+    tabs[1].remote_session_id = Some(SessionId::new().to_string());
+    tabs[1].app.state = RunState::Editing;
+    let mut active_tab = 1;
+    let mut replacement = test_tab(3);
+    let resumed = SessionId::new().to_string();
+    replacement.remote_session_id = Some(resumed.clone());
+    place_opened_tab(&mut tabs, &mut active_tab, 2, replacement, true);
+    assert_eq!(tabs.len(), 2, "the fresh new tab takes the resumed session");
+    assert_eq!(active_tab, 1);
+    assert_eq!(tabs[1].id, 3);
+    assert_eq!(tabs[1].remote_session_id.as_deref(), Some(resumed.as_str()));
+    assert_eq!(tabs[0].id, 1);
+}
+
+#[tokio::test]
+async fn a_resume_picked_from_a_used_tab_opens_another_tab() {
+    let mut tabs = vec![test_tab(1)];
+    tabs[0].remote_session_id = Some(SessionId::new().to_string());
+    tabs[0].app.transcript.push_str("existing conversation\n");
+    let mut active_tab = 0;
+    let mut replacement = test_tab(2);
+    replacement.remote_session_id = Some(SessionId::new().to_string());
+    place_opened_tab(&mut tabs, &mut active_tab, 1, replacement, true);
+    assert_eq!(
+        tabs.len(),
+        2,
+        "a used tab keeps its conversation beside the resumed one"
+    );
+    assert_eq!(active_tab, 1);
+    assert_eq!(tabs[0].id, 1);
+    assert_eq!(tabs[1].id, 2);
+}
+
+#[tokio::test]
+async fn a_new_tab_requested_from_a_fresh_tab_still_opens_another_tab() {
+    let mut tabs = vec![test_tab(1)];
+    tabs[0].remote_session_id = Some(SessionId::new().to_string());
+    let mut active_tab = 0;
+    let mut replacement = test_tab(2);
+    replacement.remote_session_id = Some(SessionId::new().to_string());
+    place_opened_tab(&mut tabs, &mut active_tab, 1, replacement, false);
+    assert_eq!(
+        tabs.len(),
+        2,
+        "opening a new tab adds a tab, never replaces one"
+    );
+    assert_eq!(active_tab, 1);
+    assert_eq!(tabs[0].id, 1);
+    assert_eq!(tabs[1].id, 2);
+}
+
 #[test]
 fn a_failed_remote_resume_flashes_without_opening_a_tab() {
     let mut tabs = vec![test_tab(7)];

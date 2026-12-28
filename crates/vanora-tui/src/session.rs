@@ -182,6 +182,7 @@ impl RemoteSessionMode {
                 let mut history_anchor = None;
                 let importing = matches!(&target, RemoteTabTarget::Import(_));
                 let new_conversation = matches!(&target, RemoteTabTarget::New);
+                let resume = matches!(&target, RemoteTabTarget::Resume { .. });
                 let session_id = match target {
                     RemoteTabTarget::New => remote.new_session_id(workspace.as_deref()).await?,
                     // This machine's Core reads the file itself, without the
@@ -249,6 +250,7 @@ impl RemoteSessionMode {
                     history_anchor,
                     importing,
                     new_conversation,
+                    resume,
                 })
             }
             .await;
@@ -276,6 +278,9 @@ pub(crate) struct PendingRemoteTab {
     importing: bool,
     /// A conversation this tab creates, which takes the launch options.
     new_conversation: bool,
+    /// A saved conversation being reopened; when the request comes from a fresh new tab, that
+    /// tab takes the resumed conversation instead of opening another tab beside it.
+    resume: bool,
 }
 
 impl PendingRemoteTab {
@@ -307,6 +312,7 @@ impl PendingRemoteTab {
             history_anchor: None,
             importing: false,
             new_conversation: false,
+            resume: false,
         }
     }
 
@@ -361,6 +367,7 @@ impl PendingRemoteTab {
             managed_task_id: None,
             new_conversation: self.new_conversation,
             imported: self.importing,
+            resumes_fresh_tab: self.resume,
         })
     }
 }
@@ -391,6 +398,8 @@ pub(crate) struct ConnectedRemoteTab {
     pub(crate) new_conversation: bool,
     /// An imported conversation, which only takes the permissions from them.
     pub(crate) imported: bool,
+    /// A saved conversation reopening, which may replace a fresh new tab in place.
+    pub(crate) resumes_fresh_tab: bool,
 }
 
 pub(crate) struct BranchPrefill {
