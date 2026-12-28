@@ -114,7 +114,7 @@ wit-bindgen = "=0.63.0"
 wit-component = "=0.263.0"
 wit-parser = "=0.263.0"
 yaml-rust2 = { version = "=0.13.0", default-features = false }
-zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
+zbus = { version = "=5.19.1", default-features = false, features = ["tokio"] }
 
 [profile.release]
 strip = true
