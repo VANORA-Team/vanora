@@ -2,11 +2,11 @@
 
 use super::{
     ToolOutputEventEmitter, ToolResult,
-    bash::{read_until_steered, truncate_bash_tail},
-    string_arg, truncation_details,
+    bash::{attach_note, expected_wait, read_until_steered, truncate_bash_tail},
+    report_process_check_in, string_arg, truncation_details,
 };
 use crate::runtime::{
-    AgentEvent, CancellationToken,
+    AgentEvent, AgentQueueHandle, CancellationToken,
     queue::SteeringSignal,
     tool_command::{ToolCommandExecutor, ToolCommandSessionSnapshot, ToolCommandSessionStatus},
 };
@@ -21,6 +21,7 @@ const WRITE_STDIN_MAX_YIELD_MS: u64 = 30_000;
 pub(super) async fn run_write_stdin(
     input: &Value,
     executor: &dyn ToolCommandExecutor,
+    queue: Option<&AgentQueueHandle>,
     cancellation: &CancellationToken,
     steering: &SteeringSignal,
     call_id: &str,
@@ -53,14 +54,44 @@ pub(super) async fn run_write_stdin(
                 .context("write_stdin yieldMs must be an integer from 0 to 300000")
         })
         .transpose()?;
+    let exit_wait = input
+        .get("waitMs")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|ms| *ms <= WRITE_STDIN_MAX_YIELD_MS)
+                .map(Duration::from_millis)
+                .context("write_stdin waitMs must be an integer from 0 to 30000")
+        })
+        .transpose()?;
+    let next_check = expected_wait(input)?;
     let snapshot = if terminate {
-        if !chars.is_empty() || explicit_yield.is_some_and(|ms| ms != 0) {
-            bail!("write_stdin termination cannot send input or wait for output");
+        if !chars.is_empty()
+            || explicit_yield.is_some_and(|ms| ms != 0)
+            || exit_wait.is_some()
+            || next_check.is_some()
+        {
+            bail!("write_stdin termination cannot send input, wait, or schedule a check-in");
         }
         executor.terminate_session(session).await?
+    } else if let Some(wait) = exit_wait {
+        if !chars.is_empty() || explicit_yield.is_some() {
+            bail!("write_stdin waitMs cannot be combined with non-empty chars or yieldMs");
+        }
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            () = steering.wait() => executor.read_session(session, Duration::ZERO).await?,
+            result = executor.wait_session(session, wait) => result?,
+        }
     } else {
         let default_ms = if chars.is_empty() {
-            WRITE_STDIN_POLL_DEFAULT_MS
+            if next_check.is_some() {
+                0
+            } else {
+                WRITE_STDIN_POLL_DEFAULT_MS
+            }
         } else {
             WRITE_STDIN_WRITE_DEFAULT_MS
         };
@@ -87,7 +118,27 @@ pub(super) async fn run_write_stdin(
         && !snapshot.timed_out
         && matches!(snapshot.status, ToolCommandSessionStatus::Running)
         && executor.has_completion_watcher(&snapshot.id);
-    process_snapshot_result(snapshot, terminate, completion_watched, call_id, emit_event)
+    let status = snapshot.status;
+    let mut result =
+        process_snapshot_result(snapshot, terminate, completion_watched, call_id, emit_event)?;
+    let target = queue.and_then(AgentQueueHandle::background_sender);
+    let checking = exit_wait.is_some() || next_check.is_some();
+    if checking && matches!(status, ToolCommandSessionStatus::Exited { .. }) {
+        if let Some(note) = target.and_then(|target| target.consume_process_completion(session)) {
+            attach_note(&mut result, note);
+        }
+    } else if let Some(wait) = next_check {
+        if completion_watched
+            && target.is_some_and(|target| target.rearm_process_check(session, wait))
+        {
+            report_process_check_in(&mut result, wait);
+        } else if status == ToolCommandSessionStatus::Running {
+            result
+                .content
+                .push_str("\nA check-in could not be scheduled for this process.");
+        }
+    }
+    Ok(result)
 }
 
 async fn write_and_read(

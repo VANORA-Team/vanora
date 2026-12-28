@@ -1436,7 +1436,7 @@ async fn bash_rejects_explicit_wait_commands_but_allows_literal_data() -> Result
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
@@ -1463,7 +1463,7 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         &executor,
         Some(&queue),
         Default::default(),
-        None,
+        Some(Duration::from_secs(2)),
     )
     .await;
     assert!(start.content.contains(BACKGROUND_COMPLETION_GUIDANCE));
@@ -1475,11 +1475,16 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
     assert_eq!(snapshots[0].session_id, id);
     assert!(snapshots[0].is_running());
 
-    // An empty write_stdin read on a still-running watched session retains
-    // completion delivery metadata and guidance after the initial bash handoff.
+    let check = || crate::runtime::BackgroundInput::ProcessCheckIn {
+        session_id: id.to_owned(),
+    };
+    assert_eq!(queue.next_background_input().await, check());
+
+    // A check can wait for exit and schedule the next wake-up if still running.
     let poll = run_write_stdin(
-        &json!({"sessionId": id, "yieldMs": 0}),
+        &json!({"sessionId": id, "waitMs": 100, "expectedMs": 5_000}),
         &executor,
+        Some(&queue),
         &cancellation,
         &SteeringSignal::default(),
         "process-poll-running",
@@ -1493,22 +1498,58 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         "{}",
         poll.content
     );
+    let details = poll.details.context("running check details")?;
+    assert_eq!(details["completionNotification"], true);
+    assert_eq!(details["nextCheckInMs"], 5_000);
+
+    let rearm = run_write_stdin(
+        &json!({"sessionId": id, "expectedMs": 10_000}),
+        &executor,
+        Some(&queue),
+        &cancellation,
+        &SteeringSignal::default(),
+        "process-rearm",
+        &mut emit,
+    )
+    .await?;
+    assert_eq!(
+        rearm.details.context("rearm details")?["nextCheckInMs"],
+        10_000
+    );
     assert!(
-        poll.content.contains(BACKGROUND_COMPLETION_GUIDANCE),
-        "{}",
-        poll.content
+        tokio::time::timeout(Duration::from_secs(9), queue.next_background_input())
+            .await
+            .is_err(),
+        "the second estimate must replace the first"
     );
     assert_eq!(
-        poll.details.as_ref().unwrap()["completionNotification"],
-        json!(true)
+        tokio::time::timeout(Duration::from_secs(2), queue.next_background_input()).await?,
+        check()
+    );
+
+    let rearm = run_write_stdin(
+        &json!({"sessionId": id, "expectedMs": 600_000}),
+        &executor,
+        Some(&queue),
+        &cancellation,
+        &SteeringSignal::default(),
+        "process-rearm-before-exit",
+        &mut emit,
+    )
+    .await?;
+    assert_eq!(
+        rearm.details.context("rearm details")?["nextCheckInMs"],
+        600_000
     );
 
     // Release the process with the input it waits for. The write does not wait
     // for output, so the exit and its buffered output are left for the read
     // below.
+    tokio::time::resume();
     run_write_stdin(
         &json!({"sessionId": id, "chars": "go\n", "yieldMs": 0}),
         &executor,
+        Some(&queue),
         &cancellation,
         &SteeringSignal::default(),
         "process-write",
@@ -1546,6 +1587,7 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
     let read = run_write_stdin(
         &json!({"sessionId": id}),
         &executor,
+        Some(&queue),
         &cancellation,
         &SteeringSignal::default(),
         "process-read",
@@ -1560,6 +1602,75 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
     assert_ne!(
         read.details.as_ref().unwrap()["completionNotification"],
         json!(true)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::wait_for_exit(Some(30_000))]
+#[case::rearm_after_exit(None)]
+#[tokio::test]
+async fn an_explicit_process_check_reports_exit_once(#[case] wait_ms: Option<u64>) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let queue = AgentQueueHandle::new_detached();
+    queue.enable_background_input();
+    let executor = LocalToolCommandExecutor::default();
+    let cancellation = CancellationToken::new();
+    let mut emit = |_| Ok(());
+    let mut start = run_shell(
+        &json!({"command": "IFS= read -r line; exit 7", "yieldMs": 250}),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "wait-start",
+        &mut emit,
+    )
+    .await?;
+    register_process_completion(
+        &mut start,
+        &executor,
+        Some(&queue),
+        Default::default(),
+        None,
+    )
+    .await;
+    let details = start.details.context("running process details")?;
+    let id = details["sessionId"].as_str().context("process ID")?;
+    let input = match wait_ms {
+        Some(ms) => json!({"sessionId": id, "waitMs": ms}),
+        None => json!({"sessionId": id, "expectedMs": 2_000}),
+    };
+    let steering = SteeringSignal::default();
+    let wait = run_write_stdin(
+        &input,
+        &executor,
+        Some(&queue),
+        &cancellation,
+        &steering,
+        "wait-for-exit",
+        &mut emit,
+    );
+    tokio::pin!(wait);
+    if wait_ms.is_some() {
+        assert!(futures_util::poll!(&mut wait).is_pending());
+    }
+    executor.write_session(id, b"go\n".to_vec()).await?;
+    if wait_ms.is_none() {
+        executor.session_ended(id).await?;
+    }
+    let result = wait.await?;
+    assert!(result.is_error);
+    assert_eq!(result.details.context("exit details")?["exitCode"], 7);
+
+    tokio::time::pause();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(601), queue.next_background_input())
+            .await
+            .is_err(),
+        "the runtime must not enqueue a duplicate after a check reports exit"
     );
     Ok(())
 }
@@ -1837,6 +1948,7 @@ async fn process_results_carry_the_session_state_as_fields() -> Result<()> {
     let received = run_write_stdin(
         &json!({"sessionId": session_id, "chars": "fixture input\n", "yieldMs": 5000}),
         &executor,
+        None,
         &cancellation,
         &SteeringSignal::default(),
         "write-test-input",
@@ -1853,6 +1965,7 @@ async fn process_results_carry_the_session_state_as_fields() -> Result<()> {
     let ended = run_write_stdin(
         &json!({"terminate": true, "sessionId": session_id}),
         &executor,
+        None,
         &cancellation,
         &SteeringSignal::default(),
         "call-process-fields-end",
@@ -1935,6 +2048,7 @@ async fn command_start_and_output_poll_use_bounded_waits() -> Result<()> {
     let read = run_write_stdin(
         &json!({"sessionId": session_id, "yieldMs": 250}),
         &executor,
+        None,
         &cancellation,
         &SteeringSignal::default(),
         "call-process-short-read",

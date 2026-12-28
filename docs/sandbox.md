@@ -68,8 +68,12 @@ for a command that needs a login profile.
 
 The model's `bash` tool rejects explicit delay commands such as `sleep` and
 standalone `wait`. For a running command, use `write_stdin` to inspect available
-output or send input. Sessions with completion delivery enabled receive the
-exit status and retained output automatically.
+output or send input. `write_stdin` can also wait for exit with `waitMs` (up to
+30 seconds). Sessions with completion delivery enabled receive the exit status
+and retained output automatically. If a command is still running after the
+background estimate (`bash.expectedMs`, 10 minutes by default), the session
+receives one check-in. Use `write_stdin` with a fresh `expectedMs` to schedule
+the next check.
 
 When a sandboxed `bash` command fails, its result gives the agent a short note
 with the network state and writable locations that applied. The note is

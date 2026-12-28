@@ -83,7 +83,9 @@ use crate::runtime::{
     },
     subagent_workspace::{CheckoutRetention, IsolatedSubagentWorkspace, WorktreeDelivery},
     subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
-    tool_command::{FailureNote, ToolCommandCompletion, ToolCommandExecutor},
+    tool_command::{
+        DEFAULT_BACKGROUND_CHECK_IN_WAIT, FailureNote, ToolCommandCompletion, ToolCommandExecutor,
+    },
     tool_fs::{ToolWorkspace, task_path_within_checkout, workspace_relative_absolute_path},
 };
 use anyhow::{Context, Result, bail};
@@ -1393,7 +1395,19 @@ async fn register_process_completion(
         details["completionNotification"] = json!(true);
         result.content.push('\n');
         result.content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
+        report_process_check_in(
+            result,
+            expected_wait.unwrap_or(DEFAULT_BACKGROUND_CHECK_IN_WAIT),
+        );
     }
+}
+
+fn report_process_check_in(result: &mut ToolResult, wait: Duration) {
+    let ms = wait.as_millis();
+    result.details.get_or_insert_with(|| json!({}))["nextCheckInMs"] = json!(ms);
+    result.content.push_str(&format!(
+        "\nIf the process is still running in {ms} ms, you will receive one check-in. Use write_stdin with a fresh expectedMs to schedule another."
+    ));
 }
 
 /// Execute the tools that do not borrow mutable agent-session state.
@@ -1608,6 +1622,7 @@ async fn dispatch_stateless(
                 match run_write_stdin(
                     &call.input,
                     command_executor.as_ref(),
+                    queue,
                     cancellation,
                     &authorized.output_steering,
                     &call.id,
@@ -1907,7 +1922,7 @@ impl AuthorizedCall {
         let failure_note = self.sandbox_note(executor);
         bash::explain_exit(&mut result, &failure_note);
         self.record_bash_session(&result, &failure_note);
-        let expected_wait = bash::bash_expected_wait(&self.call.input).ok().flatten();
+        let expected_wait = bash::expected_wait(&self.call.input).ok().flatten();
         register_process_completion(&mut result, executor, queue, failure_note, expected_wait)
             .await;
         finalize_tool_result(result)

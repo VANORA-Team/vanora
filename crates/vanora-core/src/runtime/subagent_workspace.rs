@@ -860,6 +860,14 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
         self.inner.read_session(id, wait)
     }
 
+    fn wait_session<'a>(
+        &'a self,
+        id: &'a str,
+        wait: Duration,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        self.inner.wait_session(id, wait)
+    }
+
     fn write_session<'a>(
         &'a self,
         id: &'a str,

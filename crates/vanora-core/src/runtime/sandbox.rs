@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -42,7 +42,7 @@ use crate::runtime::{
         MAX_CAPTURED_OUTPUT_BYTES, MAX_PROTECTED_EXITED_SESSIONS, ToolCommandCompletion,
         ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback,
         ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
-        ToolCommandSessionStatus, append_capped,
+        ToolCommandSessionStatus, append_capped, next_session_sequence, read_after_session_exit,
     },
     tool_fs::ToolPath,
     tool_shell::ToolShell,
@@ -490,7 +490,6 @@ pub struct SandboxCommandExecutor {
     mode: Arc<StdMutex<SandboxMode>>,
     sessions: Arc<StdMutex<HashMap<String, Arc<SandboxSession>>>>,
     tracker: crate::runtime::tool_command::BackgroundProcessTracker,
-    next_session_id: AtomicU64,
     /// Used only for calls that passed the approval gate and requested
     /// escalation. A sandbox that cannot be built never selects this executor
     /// in the first place.
@@ -528,7 +527,6 @@ impl SandboxCommandExecutor {
             config,
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             tracker: crate::runtime::tool_command::BackgroundProcessTracker::default(),
-            next_session_id: AtomicU64::new(0),
             local: Arc::new(LocalToolCommandExecutor::with_shell(
                 ToolShell::for_confinement(CommandConfinement::Sandbox(mode)),
             )),
@@ -788,7 +786,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             // Refuse before anything runs. Commands that start at the same
             // time are counted again below.
             admit_session(&mut self.sessions.lock().unwrap_or_else(PoisonError::into_inner))?;
-            let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            let sequence = next_session_sequence();
             let id = format!("sbx-{}-{sequence}", std::process::id());
             let config = Arc::clone(&self.config);
             let pool = Arc::clone(&self.pool);
@@ -920,6 +918,14 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let session = self.session(id)?;
             Ok(session.shared.snapshot_after(id, wait).await)
         })
+    }
+
+    fn wait_session<'a>(
+        &'a self,
+        id: &'a str,
+        wait: Duration,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        Box::pin(read_after_session_exit(self, id, wait))
     }
 
     fn write_session<'a>(
@@ -1951,25 +1957,24 @@ impl SandboxSessionShared {
     }
 
     fn finish(&self, exit_code: Option<i32>, timed_out: bool) {
-        let timed_out = {
+        {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.finish(exit_code, timed_out);
-            state.timed_out
-        };
-        self.tracker.record_exit(&self.id, exit_code, timed_out);
+            self.tracker
+                .record_exit(&self.id, exit_code, state.timed_out);
+        }
         self.notify.notify_waiters();
     }
 
     fn fail(&self, message: &str, timed_out: bool) {
         let error_bytes = format!("vanora-sandbox: {message}\n").into_bytes();
         self.tracker.append_output(&self.id, &error_bytes);
-        let timed_out = {
+        {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.append(SandboxStream::Stderr, error_bytes);
             state.finish(None, timed_out);
-            state.timed_out
-        };
-        self.tracker.record_exit(&self.id, None, timed_out);
+            self.tracker.record_exit(&self.id, None, state.timed_out);
+        }
         self.notify.notify_waiters();
     }
 
@@ -2554,7 +2559,6 @@ mod tests {
                     .collect(),
             )),
             tracker: Default::default(),
-            next_session_id: AtomicU64::new(0),
             local: Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default()),
             pool: SandboxPool::new(),
             strip_sensitive_env: AtomicBool::new(false),
@@ -2623,6 +2627,18 @@ mod tests {
             tokio::join!(tokio::time::timeout(Duration::from_secs(1), read), print);
         let snapshot = snapshot.context("the read waited for its whole time")??;
         assert_eq!(snapshot.stdout, b"ready\n");
+
+        // An exit wait keeps waiting while the same process produces output.
+        let mut exit = executor.wait_session("sbx-0", Duration::from_secs(30));
+        shared.push(SandboxStream::Stdout, b"next line\n".to_vec());
+        assert!(futures_util::poll!(&mut exit).is_pending());
+        shared.finish(Some(0), false);
+        let snapshot = exit.await?;
+        assert_eq!(
+            snapshot.status,
+            ToolCommandSessionStatus::Exited { exit_code: Some(0) }
+        );
+        assert_eq!(snapshot.stdout, b"next line\n");
         Ok(())
     }
 

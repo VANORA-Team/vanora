@@ -71,9 +71,8 @@ const PROCESS_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const CURSOR_POSITION_QUERY: &[u8] = b"\x1b[6n";
 /// The answer Vanora gives as the terminal: the top left corner.
 const CURSOR_POSITION_REPLY: &[u8] = b"\x1b[1;1R";
-/// How long a watched background command may stay silent before the session is
-/// woken to check on it again.
-pub(crate) const BACKGROUND_CHECK_IN_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Initial check delay when the caller supplied no estimate.
+pub(crate) const DEFAULT_BACKGROUND_CHECK_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How long a Windows pseudoconsole stays open after its command exits, so
 /// it can pass on the command's last output before it closes.
 #[cfg(windows)]
@@ -252,18 +251,8 @@ impl FailureNote {
 pub struct ToolCommandCompletion {
     pub(crate) target: BackgroundInputSender,
     pub(crate) failure_note: FailureNote,
-    /// When the caller expects the command to finish, used for the first
-    /// background check-in. Later check-ins are always ten minutes apart.
+    /// Delay from the handoff to the initial background check.
     pub(crate) expected_wait: Option<Duration>,
-}
-
-fn check_in_duration(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    if seconds >= 60 && seconds.is_multiple_of(60) {
-        format!("{} minutes", seconds / 60)
-    } else {
-        format!("{seconds} seconds")
-    }
 }
 
 impl ToolCommandCompletion {
@@ -279,50 +268,30 @@ impl ToolCommandCompletion {
             failure_note,
             expected_wait,
         } = self;
-        let watched_id = id.clone();
         let watched_tracker = tracker.clone();
-        let watchdog = target.clone();
-        let watched = target.watch(async move {
-            let (exit_code, timed_out) = exit.await;
-            let (output, output_truncated) = tracker.retained_output(&id);
-            Some(crate::runtime::BackgroundInput::ProcessCompleted {
-                session_id: id,
-                exit_code,
-                timed_out,
-                output,
-                output_truncated,
-                sandbox_note: failure_note.take_for_exit(exit_code, timed_out),
-            })
-        });
-        if watched {
-            watched_tracker.mark_completion_watched(&watched_id);
-            let first_delay = expected_wait
-                .unwrap_or(BACKGROUND_CHECK_IN_INTERVAL)
-                .min(BACKGROUND_CHECK_IN_INTERVAL);
-            let sender = watchdog.clone();
-            watchdog.spawn(async move {
-                let mut elapsed = Duration::ZERO;
-                let mut delay = first_delay;
-                loop {
-                    tokio::time::sleep(delay).await;
-                    elapsed += delay;
-                    if !watched_tracker.is_completion_watched(&watched_id) {
-                        break;
-                    }
-                    let message = format!(
-                        "Background bash session {watched_id} is still running after {}. Use write_stdin to read its output, send input, or terminate it; it will be checked again in {} if it is still running.",
-                        check_in_duration(elapsed),
-                        check_in_duration(BACKGROUND_CHECK_IN_INTERVAL),
-                    );
-                    if sender
-                        .send(BackgroundInput::Notification(message))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    delay = BACKGROUND_CHECK_IN_INTERVAL;
+        let watched_id = id.clone();
+        let notification_id = id.clone();
+        let notification_tracker = tracker.clone();
+        let watched = target.watch_process(
+            id.clone(),
+            expected_wait.unwrap_or(DEFAULT_BACKGROUND_CHECK_IN_WAIT),
+            move || watched_tracker.is_running(&watched_id),
+            async move {
+                let (exit_code, timed_out) = exit.await;
+                let (output, output_truncated) =
+                    notification_tracker.retained_output(&notification_id);
+                move || BackgroundInput::ProcessCompleted {
+                    session_id: notification_id,
+                    exit_code,
+                    timed_out,
+                    output,
+                    output_truncated,
+                    sandbox_note: failure_note.take_for_exit(exit_code, timed_out),
                 }
-            });
+            },
+        );
+        if watched {
+            tracker.mark_completion_watched(&id);
         }
         watched
     }
@@ -525,6 +494,16 @@ pub trait ToolCommandExecutor: Send + Sync {
         Box::pin(async { bail!("persistent command sessions are not supported by this executor") })
     }
 
+    /// Read a session after it exits or the wait budget expires. Output never
+    /// ends this wait early and stays buffered until the result is read.
+    fn wait_session<'a>(
+        &'a self,
+        _id: &'a str,
+        _wait: Duration,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        Box::pin(async { bail!("this command executor does not support waiting for session exit") })
+    }
+
     /// Register a completion notification. Returns false if this backend
     /// cannot monitor the session without reading from it.
     fn watch_session_completion<'a>(
@@ -605,6 +584,13 @@ pub trait ToolCommandExecutor: Send + Sync {
 const MAX_PROCESS_PREVIEW_BYTES: usize = 32 * 1024;
 const MAX_RETAINED_BACKGROUND_PROCESSES: usize = 32;
 const MAX_UNBACKGROUNDED_EXITED_PROCESSES: usize = 64;
+
+/// A retired executor can still deliver an exit to its conversation. A new
+/// executor must use a different ID for any new command it starts there.
+pub(crate) fn next_session_sequence() -> u64 {
+    static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -758,6 +744,14 @@ impl BackgroundProcessTracker {
             .is_some_and(|entry| entry.completion_watched && entry.exit_code.is_none())
     }
 
+    fn is_running(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .entries
+            .get(id)
+            .is_some_and(|entry| entry.exit_code.is_none())
+    }
+
     pub(crate) fn remove(&self, id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.entries.remove(id);
@@ -864,7 +858,6 @@ pub struct LocalToolCommandExecutor {
     shell: &'static ToolShell,
     sessions: Arc<StdMutex<HashMap<String, Arc<LocalCommandSession>>>>,
     tracker: BackgroundProcessTracker,
-    next_session_id: AtomicU64,
     strip_sensitive_env: AtomicBool,
     /// Whether the commands work in a repository that Vanora made for a
     /// subagent. Variables that Vanora inherited must not send their Git to
@@ -1099,7 +1092,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     );
                 }
 
-                let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+                let sequence = next_session_sequence();
                 let id = format!("cmd-{}-{sequence}", std::process::id());
                 let mut command = shell_command(self.shell, &request.command, self.own_repository);
                 if self.strip_sensitive_env.load(Ordering::Acquire) {
@@ -1201,6 +1194,14 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
             wait_for_session_output(&session, wait).await;
             Ok(snapshot(id, &session).await)
         })
+    }
+
+    fn wait_session<'a>(
+        &'a self,
+        id: &'a str,
+        wait: Duration,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        Box::pin(read_after_session_exit(self, id, wait))
     }
 
     fn write_session<'a>(
@@ -1324,13 +1325,25 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     }
 }
 
+pub(crate) async fn read_after_session_exit(
+    executor: &dyn ToolCommandExecutor,
+    id: &str,
+    wait: Duration,
+) -> Result<ToolCommandSessionSnapshot> {
+    if !wait.is_zero()
+        && let Ok(ended) = timeout(wait, executor.session_ended(id)).await
+    {
+        ended?;
+    }
+    executor.read_session(id, Duration::ZERO).await
+}
+
 impl LocalToolCommandExecutor {
     pub(crate) fn with_shell(shell: &'static ToolShell) -> Self {
         Self {
             shell,
             sessions: Arc::default(),
             tracker: BackgroundProcessTracker::default(),
-            next_session_id: AtomicU64::new(0),
             strip_sensitive_env: AtomicBool::new(false),
             own_repository: false,
         }
@@ -1353,7 +1366,7 @@ impl LocalToolCommandExecutor {
                 );
             }
 
-            let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            let sequence = next_session_sequence();
             let id = format!("cmd-{}-{sequence}", std::process::id());
             let pair = native_pty_system()
                 .openpty(PtySize::default())
@@ -1817,9 +1830,9 @@ impl LocalCommandSession {
         if state.exit_code.is_none() {
             state.exit_code = Some(exit_code);
             state.exit_observed_at = Some(Instant::now());
-            let timed_out = state.timed_out;
+            self.tracker
+                .record_exit(&self.id, exit_code, state.timed_out);
             drop(state);
-            self.tracker.record_exit(&self.id, exit_code, timed_out);
             self.notify.notify_waiters();
         }
     }
@@ -2898,6 +2911,14 @@ pub(crate) mod test_support {
             self.local.read_session(id, wait)
         }
 
+        fn wait_session<'a>(
+            &'a self,
+            id: &'a str,
+            wait: Duration,
+        ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+            self.local.wait_session(id, wait)
+        }
+
         fn write_session<'a>(
             &'a self,
             id: &'a str,
@@ -2933,7 +2954,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn watched_process_check_ins_follow_expected_time_then_ten_minutes() -> Result<()> {
+    async fn watched_process_checks_once_without_a_fresh_estimate() -> Result<()> {
         let queue = crate::runtime::queue::AgentQueueHandle::new_detached();
         queue.enable_background_input();
         let target = queue.background_sender().context("background input")?;
@@ -2958,30 +2979,67 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         let first = queue.next_background_input().await;
         assert!(
-            matches!(first, BackgroundInput::Notification(ref text)
-                if text.contains("cmd-test-0") && text.contains("after 2 minutes")),
-            "{first:?}"
+            first
+                .into_model_input(None, |_| None)
+                .is_some_and(|input| input.text.contains("cmd-test-0")),
+            "the estimate should wake the model with the process session ID"
         );
-        tokio::time::advance(Duration::from_secs(599)).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(1), queue.next_background_input())
+            tokio::time::timeout(Duration::from_secs(601), queue.next_background_input())
                 .await
-                .is_err()
+                .is_err(),
+            "the runtime must not check again until the model supplies a new estimate"
         );
-        tokio::time::advance(Duration::from_secs(1)).await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replacement_executor_can_watch_its_first_command_before_the_previous_exit()
+    -> Result<()> {
+        let queue = crate::runtime::queue::AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        let directory = tempfile::tempdir()?;
+        let watch_command = async |executor: &LocalToolCommandExecutor| -> Result<String> {
+            let started = executor
+                .start_session(ToolCommandSessionStart {
+                    command: "IFS= read -r line; printf '%s' \"$line\"".to_owned(),
+                    working_directory: executor.working_directory(directory.path()).await?,
+                    initial_wait: Duration::ZERO,
+                    timeout: None,
+                    tty: false,
+                    sandbox_permissions: SandboxPermissions::UseDefault,
+                })
+                .await?;
+            let completion = ToolCommandCompletion {
+                target: queue.background_sender().context("background input")?,
+                failure_note: FailureNote::default(),
+                expected_wait: None,
+            };
+            assert!(
+                executor
+                    .watch_session_completion(&started.id, completion)
+                    .await?
+            );
+            Ok(started.id)
+        };
+
+        let old_executor = LocalToolCommandExecutor::default();
+        let old_id = watch_command(&old_executor).await?;
+        let replacement = LocalToolCommandExecutor::default();
+        let new_id = watch_command(&replacement).await?;
+        assert_ne!(new_id, old_id);
+        old_executor.reset_sessions();
+        replacement
+            .write_session(&new_id, b"new output\n".to_vec())
+            .await?;
+        let first = queue.next_background_input().await;
         let second = queue.next_background_input().await;
-        assert!(
-            matches!(second, BackgroundInput::Notification(ref text)
-                if text.contains("after 12 minutes")),
-            "{second:?}"
-        );
-        tracker.record_exit("cmd-test-0", Some(0), false);
-        tokio::time::advance(Duration::from_secs(600)).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(1), queue.next_background_input())
-                .await
-                .is_err()
-        );
+        assert!([first, second].into_iter().any(|input| matches!(
+            input,
+            BackgroundInput::ProcessCompleted { session_id, output, .. }
+                if session_id == new_id && output == "new output"
+        )));
         Ok(())
     }
 

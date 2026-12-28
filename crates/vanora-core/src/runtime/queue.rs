@@ -1,10 +1,12 @@
 //! In-memory steering and follow-up queues for an agent session.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::Duration;
 use tokio::sync::{Notify, watch};
+use tokio::time::{Instant, sleep_until};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -26,6 +28,7 @@ struct PendingQueue {
     background_input: VecDeque<BackgroundInput>,
     background_generation: Option<u64>,
     background_tasks: usize,
+    process_checks: HashMap<String, watch::Sender<Option<Instant>>>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     cancellation: Option<CancellationToken>,
@@ -34,6 +37,12 @@ struct PendingQueue {
 }
 
 impl PendingQueue {
+    fn discard_process_check(&mut self, id: &str) {
+        self.background_input.retain(|input| {
+            !matches!(input, BackgroundInput::ProcessCheckIn { session_id } if session_id == id)
+        });
+    }
+
     // An addressed completion requires its own run, even if an unrelated
     // prompt is already consuming ordinary steering and follow-ups.
     fn has_steerable_background(&self) -> bool {
@@ -178,6 +187,9 @@ pub enum BackgroundInput {
         text: String,
         submission_ref: String,
     },
+    ProcessCheckIn {
+        session_id: String,
+    },
     ProcessCompleted {
         session_id: String,
         exit_code: Option<i32>,
@@ -217,6 +229,9 @@ impl BackgroundInput {
                 });
             }
             Self::Notification(text) | Self::SubagentCompleted { text, .. } => redact(text),
+            Self::ProcessCheckIn { session_id } => format!(
+                "Background bash session {session_id} is still running at its estimated check time. Check it with write_stdin. Set waitMs to 0 for an immediate check or give it a short exit wait. If it is still running, pass a fresh expectedMs to schedule the next check. Continue independent work or end the turn if blocked. Exit will be reported automatically."
+            ),
             Self::ProcessCompleted {
                 session_id,
                 exit_code,
@@ -326,9 +341,133 @@ impl BackgroundInputSender {
         true
     }
 
-    /// Spawn a task tied to the session's runtime without counting as background work.
-    pub(crate) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        drop(self.runtime.spawn(future));
+    /// Watch for exit and for one check at a time. Changing the estimate wakes
+    /// this same task and replaces its previous deadline.
+    pub(crate) fn watch_process<F>(
+        self,
+        id: String,
+        first_wait: Duration,
+        is_running: impl Fn() -> bool + Send + 'static,
+        completion: impl Future<Output = F> + Send + 'static,
+    ) -> bool
+    where
+        F: FnOnce() -> BackgroundInput + Send,
+    {
+        let Some(mut checks) = self
+            .with_current_state(|state, _| {
+                let Entry::Vacant(entry) = state.process_checks.entry(id.clone()) else {
+                    return None;
+                };
+                let (sender, receiver) = watch::channel(Some(Instant::now() + first_wait));
+                entry.insert(sender);
+                Some(receiver)
+            })
+            .flatten()
+        else {
+            return false;
+        };
+
+        let sender = self.clone();
+        self.watch(async move {
+            let mut completion = std::pin::pin!(completion);
+            loop {
+                let next_check = *checks.borrow_and_update();
+                let check = async {
+                    match next_check {
+                        Some(deadline) => {
+                            sleep_until(deadline).await;
+                            deadline
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    completed = &mut completion => {
+                        sender.with_current_state(|state, ready| {
+                            // An explicit check may already have reported this exit.
+                            if state.process_checks.remove(&id).is_some() {
+                                state.discard_process_check(&id);
+                                state.background_input.push_back(completed());
+                                ready.notify_one();
+                            }
+                        });
+                        return None;
+                    }
+                    changed = checks.changed() => {
+                        if changed.is_err() {
+                            return None;
+                        }
+                    }
+                    deadline = check => {
+                        sender.with_current_state(|state, ready| {
+                            if let Some(checks) = state.process_checks.get(&id)
+                                && checks.send_if_modified(|next| {
+                                    if *next != Some(deadline) {
+                                        return false;
+                                    }
+                                    *next = None;
+                                    true
+                                })
+                                && is_running()
+                            {
+                                state.background_input.push_back(BackgroundInput::ProcessCheckIn {
+                                    session_id: id.clone(),
+                                });
+                                ready.notify_one();
+                            }
+                        });
+                    }
+                }
+            }
+        })
+    }
+
+    pub(crate) fn rearm_process_check(&self, id: &str, wait: Duration) -> bool {
+        self.with_current_state(|state, _| {
+            let Some(checks) = state.process_checks.get(id) else {
+                return false;
+            };
+            checks.send_replace(Some(Instant::now() + wait));
+            state.discard_process_check(id);
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Retire the watch when an explicit check returns the exit result.
+    /// If exit was enqueued first, recover the sandbox note for the tool result.
+    pub(crate) fn consume_process_completion(&self, id: &str) -> Option<String> {
+        self.with_current_state(|state, _| {
+            state.process_checks.remove(id);
+            state.discard_process_check(id);
+            let mut note = None;
+            state.background_input.retain_mut(|input| {
+                if let BackgroundInput::ProcessCompleted {
+                    session_id,
+                    sandbox_note,
+                    ..
+                } = input
+                    && session_id == id
+                {
+                    note = sandbox_note.take();
+                    return false;
+                }
+                true
+            });
+            note
+        })
+        .flatten()
+    }
+
+    fn with_current_state<T>(
+        &self,
+        update: impl FnOnce(&mut PendingQueue, &Notify) -> T,
+    ) -> Option<T> {
+        let queue = self.queue.upgrade()?;
+        let mut state = queue_lock(&queue.state);
+        (state.background_generation == Some(self.generation))
+            .then(|| update(&mut state, &queue.background_ready))
     }
 }
 
@@ -560,6 +699,7 @@ impl AgentQueueHandle {
     pub(crate) fn reset_background_input(&self) {
         let mut state = queue_lock(&self.0.state);
         state.background_input.clear();
+        state.process_checks.clear();
         state.background_tasks = 0;
         if let Some(generation) = &mut state.background_generation {
             *generation += 1;
