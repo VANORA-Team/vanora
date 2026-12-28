@@ -20,6 +20,15 @@ use crate::runtime::{
     },
 };
 
+/// Which reasoning delta stream opened a Responses `reasoning` output item,
+/// so endpoints emitting both raw `reasoning_text` and `reasoning_summary_text`
+/// deltas for the same item do not interleave or duplicate the thinking block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReasoningDeltaKind {
+    Summary,
+    Text,
+}
+
 pub(super) fn request_service_tier(options: &ProviderRequestOptions) -> Option<&str> {
     match options.model_speed {
         Some(ModelSpeed::Standard) => Some("default"),

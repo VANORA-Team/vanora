@@ -1743,13 +1743,18 @@ pub(super) fn response_text_signature(item: &Value) -> Option<String> {
 pub(super) fn response_thinking_content(
     item: &Value,
     fallback: &str,
+    streamed_kind: Option<super::responses_common::ReasoningDeltaKind>,
 ) -> Result<PiAssistantContent> {
     let summary = response_item_text_list(item, "summary");
     let content = response_item_text_list(item, "content");
-    let thinking = if !summary.is_empty() {
-        summary
-    } else if !content.is_empty() {
-        content
+    let (primary, secondary) = match streamed_kind {
+        Some(super::responses_common::ReasoningDeltaKind::Text) => (content, summary),
+        Some(super::responses_common::ReasoningDeltaKind::Summary) | None => (summary, content),
+    };
+    let thinking = if !primary.is_empty() {
+        primary
+    } else if !secondary.is_empty() {
+        secondary
     } else {
         fallback.to_owned()
     };

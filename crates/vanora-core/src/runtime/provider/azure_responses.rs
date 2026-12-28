@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 use super::callbacks::{StreamEventCallback, TextCallback};
 use super::http_client::await_streaming_response;
 use super::responses_common::{
-    PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
-    is_client_tool_call, merge_partial_tool_call, prepare_responses_messages, response_tool_call,
-    set_final_text,
+    PartialToolCall, ReasoningDeltaKind, emit_tool_call_start, event_index,
+    finish_partial_response_tool_calls, is_client_tool_call, merge_partial_tool_call,
+    prepare_responses_messages, response_tool_call, set_final_text,
 };
 use super::retry;
 use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
@@ -292,6 +292,7 @@ impl AzureOpenAiResponsesProvider {
         let mut text_delta_indexes = BTreeSet::<usize>::new();
         let mut finalized_text_indexes = BTreeSet::<usize>::new();
         let mut content_by_index = BTreeMap::<usize, PiAssistantContent>::new();
+        let mut reasoning_delta_kinds = BTreeMap::<usize, ReasoningDeltaKind>::new();
         let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_calls = BTreeMap::<usize, PartialToolCall>::new();
         let mut started_tool_indexes = BTreeSet::<usize>::new();
@@ -371,15 +372,26 @@ impl AzureOpenAiResponsesProvider {
                             }
                         }
                     }
-                    Some("response.reasoning_summary_text.delta")
-                    | Some("response.reasoning_text.delta") => {
+                    Some(
+                        event_type @ ("response.reasoning_summary_text.delta"
+                        | "response.reasoning_text.delta"),
+                    ) => {
                         let index = event_index(&payload, RESPONSES_LABEL)?;
+                        let kind = if event_type == "response.reasoning_summary_text.delta" {
+                            ReasoningDeltaKind::Summary
+                        } else {
+                            ReasoningDeltaKind::Text
+                        };
                         if let (Some(delta), Some(PiAssistantContent::Thinking(block))) = (
-                            payload.get("delta").and_then(Value::as_str),
+                            payload
+                                .get("delta")
+                                .and_then(Value::as_str)
+                                .filter(|delta| !delta.is_empty()),
                             content_by_index.get_mut(&index),
                         ) {
-                            block.thinking.push_str(delta);
-                            if !delta.is_empty() {
+                            let active_kind = *reasoning_delta_kinds.entry(index).or_insert(kind);
+                            if active_kind == kind {
+                                block.thinking.push_str(delta);
                                 on_stream_event(AssistantStreamEvent::ThinkingDelta {
                                     content_index: index,
                                     delta: delta.to_owned(),
@@ -389,8 +401,9 @@ impl AzureOpenAiResponsesProvider {
                     }
                     Some("response.reasoning_summary_part.done") => {
                         let index = event_index(&payload, RESPONSES_LABEL)?;
-                        if let Some(PiAssistantContent::Thinking(block)) =
-                            content_by_index.get_mut(&index)
+                        if reasoning_delta_kinds.get(&index) != Some(&ReasoningDeltaKind::Text)
+                            && let Some(PiAssistantContent::Thinking(block)) =
+                                content_by_index.get_mut(&index)
                         {
                             block.thinking.push_str("\n\n");
                             on_stream_event(AssistantStreamEvent::ThinkingDelta {
@@ -595,7 +608,11 @@ impl AzureOpenAiResponsesProvider {
                                     };
                                     content_by_index.insert(
                                         index,
-                                        super::openai::response_thinking_content(item, fallback)?,
+                                        super::openai::response_thinking_content(
+                                            item,
+                                            fallback,
+                                            reasoning_delta_kinds.get(&index).copied(),
+                                        )?,
                                     );
                                     if let Some(PiAssistantContent::Thinking(block)) =
                                         content_by_index.get(&index)

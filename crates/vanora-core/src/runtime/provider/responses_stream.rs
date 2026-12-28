@@ -10,8 +10,9 @@ use super::{
         response_tool_content, responses_input_transformation_diagnostics,
     },
     responses_common::{
-        PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
-        is_client_tool_call, merge_partial_tool_call, response_tool_call, set_final_text,
+        PartialToolCall, ReasoningDeltaKind, emit_tool_call_start, event_index,
+        finish_partial_response_tool_calls, is_client_tool_call, merge_partial_tool_call,
+        response_tool_call, set_final_text,
     },
 };
 use crate::runtime::{
@@ -37,6 +38,7 @@ pub(super) struct StreamResult {
 pub(super) struct ResponseStream {
     text_by_index: BTreeMap<usize, String>,
     content_by_index: BTreeMap<usize, PiAssistantContent>,
+    reasoning_delta_kinds: BTreeMap<usize, ReasoningDeltaKind>,
     active_text_indexes: BTreeSet<usize>,
     text_delta_indexes: BTreeSet<usize>,
     finalized_text_indexes: BTreeSet<usize>,
@@ -114,6 +116,8 @@ impl ResponseStream {
                 self.text_by_index
                     .retain(|index, _| self.completed_indexes.contains(index));
                 self.content_by_index
+                    .retain(|index, _| self.completed_indexes.contains(index));
+                self.reasoning_delta_kinds
                     .retain(|index, _| self.completed_indexes.contains(index));
             }
             Some("response.created" | "response.failed" | "response.cancelled" | "error") => {
@@ -193,17 +197,26 @@ impl ResponseStream {
                     });
                 }
             }
-            Some("response.reasoning_summary_text.delta")
-            | Some("response.reasoning_text.delta") => {
+            Some(
+                event_type @ ("response.reasoning_summary_text.delta"
+                | "response.reasoning_text.delta"),
+            ) => {
                 let index = event_index(&payload, label)?;
+                let kind = if event_type == "response.reasoning_summary_text.delta" {
+                    ReasoningDeltaKind::Summary
+                } else {
+                    ReasoningDeltaKind::Text
+                };
                 if let (Some(delta), Some(PiAssistantContent::Thinking(block))) = (
-                    payload.get("delta").and_then(Value::as_str),
+                    payload
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|delta| !delta.is_empty()),
                     self.content_by_index.get_mut(&index),
                 ) {
-                    block.thinking.push_str(delta);
-                    if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                        && !delta.is_empty()
-                    {
+                    let active_kind = *self.reasoning_delta_kinds.entry(index).or_insert(kind);
+                    if active_kind == kind {
+                        block.thinking.push_str(delta);
                         on_stream_event(AssistantStreamEvent::ThinkingDelta {
                             content_index: index,
                             delta: delta.to_owned(),
@@ -213,8 +226,9 @@ impl ResponseStream {
             }
             Some("response.reasoning_summary_part.done") => {
                 let index = event_index(&payload, label)?;
-                if let Some(PiAssistantContent::Thinking(block)) =
-                    self.content_by_index.get_mut(&index)
+                if self.reasoning_delta_kinds.get(&index) != Some(&ReasoningDeltaKind::Text)
+                    && let Some(PiAssistantContent::Thinking(block)) =
+                        self.content_by_index.get_mut(&index)
                 {
                     block.thinking.push_str("\n\n");
                     on_stream_event(AssistantStreamEvent::ThinkingDelta {
@@ -428,8 +442,14 @@ impl ResponseStream {
                                 }
                                 _ => "",
                             };
-                            self.content_by_index
-                                .insert(index, response_thinking_content(item, fallback)?);
+                            self.content_by_index.insert(
+                                index,
+                                response_thinking_content(
+                                    item,
+                                    fallback,
+                                    self.reasoning_delta_kinds.get(&index).copied(),
+                                )?,
+                            );
                             if let Some(PiAssistantContent::Thinking(block)) =
                                 self.content_by_index.get(&index)
                             {
@@ -804,5 +824,116 @@ mod tests {
         assert_eq!(end.0, "call_search");
         assert_eq!(end.1, "tool_search");
         assert_eq!(end.2, &json!({"query": "browser navigate", "limit": 3}));
+    }
+
+    #[rstest::rstest]
+    #[case::summary_first(true)]
+    #[case::raw_text_first(false)]
+    fn responses_stream_locks_reasoning_to_first_delta_kind(
+        #[case] summary_first: bool,
+    ) -> Result<()> {
+        let context = ProviderCallContext {
+            provider: "openai".into(),
+            api: "openai-responses".into(),
+            model: "gpt-5".into(),
+        };
+        let mut stream = ResponseStream::new(&BTreeMap::new(), &context, None);
+        let mut events = Vec::new();
+        let (
+            first_empty,
+            first_part,
+            second_part,
+            third_part,
+            fourth_part,
+            expected_stream,
+            expected_final,
+        ) = if summary_first {
+            (
+                json!({"type": "response.reasoning_text.delta", "output_index": 0, "delta": ""}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "**Plan**"}),
+                json!({"type": "response.reasoning_text.delta", "output_index": 0, "delta": "Raw step 1"}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "Check tests"}),
+                json!({"type": "response.reasoning_text.delta", "output_index": 0, "delta": "Raw step 2"}),
+                "**Plan**\n\nCheck tests",
+                "**Plan**\n\nCheck tests",
+            )
+        } else {
+            (
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": ""}),
+                json!({"type": "response.reasoning_text.delta", "output_index": 0, "delta": "Raw step 1\n"}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "**Plan**"}),
+                json!({"type": "response.reasoning_text.delta", "output_index": 0, "delta": "Raw step 2"}),
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "Check tests"}),
+                "Raw step 1\nRaw step 2",
+                "Raw step 1\nRaw step 2",
+            )
+        };
+
+        for event in [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_1", "summary": [], "content": []}
+            }),
+            first_empty,
+            first_part,
+            second_part,
+            json!({"type": "response.reasoning_summary_part.done", "output_index": 0}),
+            third_part,
+            fourth_part,
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [
+                        {"type": "summary_text", "text": "**Plan**"},
+                        {"type": "summary_text", "text": "Check tests"}
+                    ],
+                    "content": [
+                        {"type": "reasoning_text", "text": "Raw step 1\nRaw step 2"}
+                    ]
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {"id": "resp_1", "status": "completed", "output": [{}]}
+            }),
+        ] {
+            stream.consume(event, &mut |_| Ok(()), &mut |event| {
+                events.push(event);
+                Ok(())
+            })?;
+        }
+
+        let streamed = events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantStreamEvent::ThinkingDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        let ended = events
+            .iter()
+            .find_map(|event| match event {
+                AssistantStreamEvent::ThinkingEnd { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("thinking end event");
+        let completion = stream.finish().completion;
+        let persisted = completion
+            .content
+            .iter()
+            .find_map(|block| match block {
+                PiAssistantContent::Thinking(thinking) => Some(thinking.thinking.as_str()),
+                _ => None,
+            })
+            .expect("persisted thinking block");
+
+        assert_eq!(streamed, expected_stream);
+        assert_eq!(ended, expected_final);
+        assert_eq!(persisted, expected_final);
+        Ok(())
     }
 }

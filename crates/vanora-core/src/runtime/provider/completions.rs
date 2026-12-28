@@ -819,6 +819,7 @@ impl OpenAiCompletionsProvider {
         let mut content_order = Vec::<CompletionBlockOrder>::new();
         let mut rich_text: Option<String> = None;
         let mut rich_thinking: Option<String> = None;
+        let mut active_reasoning_field: Option<&'static str> = None;
         let mut thinking_signature = None;
         let mut reasoning_opaque: Option<String> = None;
         let mut reasoning_details = Vec::<Value>::new();
@@ -898,9 +899,17 @@ impl OpenAiCompletionsProvider {
                 };
 
                 // Pi processes reasoning before text, so a combined delta produces
-                // the same ordered assistant blocks as its OpenAI adapter.
-                let reasoning_fields = ["reasoning_content", "reasoning", "reasoning_text"];
-                for field in reasoning_fields {
+                // the same ordered assistant blocks as its OpenAI adapter. Lock onto
+                // the first non-empty reasoning field so gateways that emit alias
+                // compatibility frames (`reasoning` alongside `reasoning_content`)
+                // do not double the streamed thinking chain.
+                const REASONING_FIELDS: [&str; 3] =
+                    ["reasoning_content", "reasoning", "reasoning_text"];
+                let candidate_fields: &[&'static str] = match active_reasoning_field {
+                    Some(ref field) => std::slice::from_ref(field),
+                    None => &REASONING_FIELDS,
+                };
+                for &field in candidate_fields {
                     let Some(fragment) = delta
                         .get(field)
                         .and_then(Value::as_str)
@@ -908,15 +917,18 @@ impl OpenAiCompletionsProvider {
                     else {
                         continue;
                     };
-                    if rich_thinking.is_none() {
-                        rich_thinking = Some(String::new());
-                        content_order.push(CompletionBlockOrder::Thinking);
+                    if active_reasoning_field.is_none() {
+                        active_reasoning_field = Some(field);
                         thinking_signature =
                             Some(if self.provider == "opencode-go" && field == "reasoning" {
                                 "reasoning_content".to_owned()
                             } else {
                                 field.to_owned()
                             });
+                    }
+                    if rich_thinking.is_none() {
+                        rich_thinking = Some(String::new());
+                        content_order.push(CompletionBlockOrder::Thinking);
                         on_stream_event(AssistantStreamEvent::ThinkingStart {
                             content_index: block_content_index(
                                 &content_order,
@@ -3633,7 +3645,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reasoning_locks_to_initial_alias_field_across_sse_chunks() {
+        let first_chunk = "Inspect:\n```rust\nfn demo() {}\n```\n";
+        let second_chunk = "After fence.";
+        let expected = format!("{first_chunk}{second_chunk}");
+        let sse_turn_1 = [
+            json!({"id":"chatcmpl-1","choices":[{"delta":{"reasoning_content":""}}]}),
+            json!({"id":"chatcmpl-1","choices":[{"delta":{"reasoning_content":first_chunk}}]}),
+            json!({"id":"chatcmpl-1","choices":[{"delta":{"reasoning":first_chunk}}]}),
+            json!({"id":"chatcmpl-1","choices":[{"delta":{"reasoning_text":first_chunk}}]}),
+            json!({"id":"chatcmpl-1","choices":[{"delta":{"reasoning_content":second_chunk}}]}),
+            json!({"id":"chatcmpl-1","choices":[{"delta":{"reasoning":second_chunk}}]}),
+            json!({"id":"chatcmpl-1","choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+        ]
+        .into_iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>()
+            + "data: [DONE]\n\n";
+
+        let (text, signature, assistant, events) = replay_reasoning_with_events(sse_turn_1).await;
+        let streamed_deltas = events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantStreamEvent::ThinkingDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        let ended_thinking = events
+            .iter()
+            .find_map(|event| match event {
+                AssistantStreamEvent::ThinkingEnd { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("thinking end event");
+
+        assert_eq!(streamed_deltas, expected);
+        assert_eq!(ended_thinking, expected);
+        assert_eq!(text, expected);
+        assert_eq!(signature.as_deref(), Some("reasoning_content"));
+        assert_eq!(assistant["reasoning_content"], expected);
+    }
+
     async fn replay_reasoning(sse_turn_1: String) -> (String, Option<String>, Value) {
+        let (text, signature, assistant, _) = replay_reasoning_with_events(sse_turn_1).await;
+        (text, signature, assistant)
+    }
+
+    async fn replay_reasoning_with_events(
+        sse_turn_1: String,
+    ) -> (String, Option<String>, Value, Vec<AssistantStreamEvent>) {
         use std::collections::VecDeque;
         use std::sync::Mutex;
 
@@ -3693,6 +3754,7 @@ mod tests {
             http_transport: Some(transport.clone()),
             ..Default::default()
         };
+        let mut events = Vec::new();
         let first = provider
             .complete_with_stream_events(
                 &[Message::User("hi".to_owned())],
@@ -3700,7 +3762,10 @@ mod tests {
                 &[],
                 &options,
                 &mut |_| Ok(()),
-                &mut |_| Ok(()),
+                &mut |event| {
+                    events.push(event);
+                    Ok(())
+                },
             )
             .await
             .expect("first turn");
@@ -3760,7 +3825,7 @@ mod tests {
             .await
             .expect("second turn");
         let bodies = transport.bodies.lock().unwrap();
-        (text, signature, bodies[1]["messages"][1].clone())
+        (text, signature, bodies[1]["messages"][1].clone(), events)
     }
 
     #[test]
