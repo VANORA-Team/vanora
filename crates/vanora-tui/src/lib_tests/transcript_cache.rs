@@ -245,25 +245,29 @@ fn unclosed_tagged_thinking_ends_before_tool_execution_and_the_next_reply() {
 }
 
 #[test]
-fn native_thinking_strips_redundant_wrappers_in_stream_and_replay() {
+fn native_thinking_preserves_literal_tags_in_stream_and_replay() {
     init_test_theme();
     let mut app = test_app();
     let stream =
         |app: &mut App, event| app.handle_agent_event(AgentEvent::AssistantStream { event });
-    for delta in ["<thin", "king>**Draft summary**</think"] {
-        stream(
-            &mut app,
-            AssistantStreamEvent::ThinkingDelta {
-                content_index: 0,
-                delta: delta.to_owned(),
-            },
-        );
-        assert!(!painted_thinking_text(&app.transcript, false).contains('<'));
-    }
-    assert!(painted_thinking_text(&app.transcript, false).contains("Draft summary"));
-    app.handle_agent_event(AgentEvent::TextDelta {
-        text: "Visible reply".to_owned(),
-    });
+    stream(
+        &mut app,
+        AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "<thin".to_owned(),
+        },
+    );
+    assert!(painted_thinking_text(&app.transcript, false).contains("<thin"));
+    stream(
+        &mut app,
+        AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "king>**Draft summary**</think".to_owned(),
+        },
+    );
+    assert!(
+        painted_thinking_text(&app.transcript, false).contains("<thinking>Draft summary</think")
+    );
     stream(
         &mut app,
         AssistantStreamEvent::ThinkingDelta {
@@ -271,6 +275,13 @@ fn native_thinking_strips_redundant_wrappers_in_stream_and_replay() {
             delta: "ing>".to_owned(),
         },
     );
+    assert!(
+        painted_thinking_text(&app.transcript, false)
+            .contains("<thinking>Draft summary</thinking>")
+    );
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "Visible reply".to_owned(),
+    });
     let final_summary = "<thinking>**Updated summary**</thinking>";
     stream(
         &mut app,
@@ -287,11 +298,16 @@ fn native_thinking_strips_redundant_wrappers_in_stream_and_replay() {
         },
     );
     let shown = painted_thinking_text(&app.transcript, false);
-    assert_eq!(shown.trim(), "Updated summary\n\nVisible reply");
+    assert_eq!(
+        shown.trim(),
+        "<thinking>Updated summary</thinking>\n\nVisible reply"
+    );
     let folded = painted_thinking_text(&app.transcript, true);
     assert_eq!(folded.matches("Thinking…").count(), 1, "{folded}");
     assert!(
-        !folded.contains("summary") && folded.contains("Visible reply"),
+        !folded.contains("<thinking>")
+            && !folded.contains("summary")
+            && folded.contains("Visible reply"),
         "{folded}"
     );
 
@@ -511,7 +527,7 @@ fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
         &mut app,
         AssistantStreamEvent::ThinkingStart { content_index: 0 },
     );
-    for delta in ["**Inspect ", "the layout**", "**Check"] {
+    for delta in ["**Inspect ", "the layout**\n\n", "**Check"] {
         stream(
             &mut app,
             AssistantStreamEvent::ThinkingDelta {
@@ -522,7 +538,7 @@ fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
     }
     assert_eq!(
         painted_thinking_text(&app.transcript, false).trim(),
-        "Inspect the layout\n\nCheck"
+        "Inspect the layout\n\n**Check"
     );
     stream(
         &mut app,
@@ -613,7 +629,7 @@ fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
     let mut history = Transcript::default();
     crate::session_transcript::append_thinking_block(
         &mut history,
-        "**Inspect the layout****Check offsets**\n\n**Reading `A****B`**\n\n```\n**literal****stars**\n```",
+        "**Inspect the layout**\n\n**Check offsets**\n\n**Reading `A****B`**\n\n```\n**literal****stars**\n```",
     );
     let (rows, _) = thinking_rows(&history, false, &HashSet::new());
     let replayed = row_text(&rows);

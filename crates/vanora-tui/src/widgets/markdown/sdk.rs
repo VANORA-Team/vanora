@@ -11,7 +11,7 @@ use ratatui::{
 };
 use vanora_tui_sdk::markdown::{
     FenceRenderer, MarkdownExtensions, MarkdownOptions, MarkdownRenderer, MarkdownStyle,
-    MarkdownText, ParagraphSegment, RowMapping, StatefulRows, TableStyle,
+    MarkdownText, RowMapping, StatefulRows, TableStyle,
 };
 
 use super::{
@@ -35,12 +35,11 @@ struct Presentation {
     syntax: vanora_tui_sdk::markdown::code::CodeStyle,
     mermaid: bool,
     hyperlinks: bool,
-    thinking: bool,
     workspace_root: Option<PathBuf>,
 }
 
 impl Presentation {
-    fn new(thinking: bool) -> Self {
+    fn new() -> Self {
         Self {
             palette: MarkdownStyle {
                 text: theme::fg("text"),
@@ -62,7 +61,6 @@ impl Presentation {
             syntax: code::code_style(),
             mermaid: preferences::markdown_mermaid() != preferences::MarkdownMermaidMode::Off,
             hyperlinks: crate::terminal_supports_hyperlinks(),
-            thinking,
             workspace_root: None,
         }
     }
@@ -149,25 +147,6 @@ impl MarkdownExtensions for Presentation {
 
     fn math(&self, source: &str, display: bool) -> Option<String> {
         latex::render_latex(source, display)
-    }
-
-    fn paragraph_segments<'a>(
-        &self,
-        line: &'a str,
-        complete: bool,
-    ) -> Option<Vec<ParagraphSegment<'a>>> {
-        if !self.thinking {
-            return None;
-        }
-        Some(
-            joined_thinking_titles(line, !complete)?
-                .into_iter()
-                .map(|text| ParagraphSegment {
-                    text,
-                    modifiers: Modifier::BOLD,
-                })
-                .collect(),
-        )
     }
 
     fn resolve_link(&self, href: &str) -> Option<String> {
@@ -280,10 +259,10 @@ pub(crate) struct MarkdownSource<'a> {
 // A source borrows its resolved settings for one parse. The caller creates
 // these settings once before preparing its cuts, preserving the initial state.
 impl<'a> MarkdownSource<'a> {
-    pub(crate) fn new(text: &'a MarkdownText<'a>, thinking: bool) -> Self {
+    pub(crate) fn new(text: &'a MarkdownText<'a>) -> Self {
         Self {
             text,
-            presentation: Presentation::new(thinking),
+            presentation: Presentation::new(),
             locate_images: false,
         }
     }
@@ -381,7 +360,7 @@ impl Prepared<'_> {
 }
 
 pub(crate) fn markdown_lines(text: &str, state: &mut MarkdownLayout, width: usize) -> StatefulRows {
-    let presentation = Presentation::new(false);
+    let presentation = Presentation::new();
     let rows = presentation
         .renderer()
         .render_rows(text, width, state, false);
@@ -397,45 +376,10 @@ pub(crate) fn close_layout(
     state: &MarkdownLayout,
     ends_with_newline: bool,
 ) {
-    if let Some(row) = state.close_open_fence(&Presentation::new(false)) {
+    if let Some(row) = state.close_open_fence(&Presentation::new()) {
         if !ends_with_newline {
             lines.push(Line::default());
         }
         lines.push(row);
     }
-}
-
-/// Some GPT summaries join standalone bold titles without a paragraph break. Recognize a
-/// whole line of such titles so ordinary emphasis, literal stars and code keep their meaning.
-fn joined_thinking_titles(mut line: &str, open_line: bool) -> Option<Vec<&str>> {
-    if !line.starts_with("**") || !line.contains("****") {
-        return None;
-    }
-    let mut titles = Vec::new();
-    while let Some(close) = vanora_tui_sdk::markdown::find_markdown_closing_delimiter(line, 0, "**")
-    {
-        let title = &line[2..close];
-        // The inline parser closes on the last pair of a four-star run. The first pair
-        // closes this title and the last pair opens the next one.
-        let Some(title) = title.strip_suffix("**") else {
-            titles.push(title);
-            return (titles.len() > 1 && close + 2 == line.len()).then_some(titles);
-        };
-        if title.is_empty()
-            || title.ends_with('*')
-            || title.ends_with(char::is_whitespace)
-            || vanora_tui_sdk::markdown::is_escaped_markdown_position(line, close - 2)
-        {
-            return None;
-        }
-        titles.push(title);
-        line = &line[close..];
-    }
-    // While deltas arrive, the second title's opener can precede its text and closer.
-    let partial = &line[2..];
-    if open_line && !titles.is_empty() && !partial.starts_with(char::is_whitespace) {
-        titles.push(partial);
-        return Some(titles);
-    }
-    None
 }

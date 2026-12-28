@@ -14,7 +14,7 @@ fn init_test_theme() {
 fn rendered_ansi(text: &str, width: usize) -> String {
     let mut layout = sdk::MarkdownLayout::default();
     let normalized = vanora_tui_sdk::markdown::MarkdownText::new(text);
-    let rendered = sdk::MarkdownSource::new(&normalized, false)
+    let rendered = sdk::MarkdownSource::new(&normalized)
         .prepare(&mut layout)
         .render(0, &mut layout, width, false);
     let mut ansi = to_ansi(&rendered.lines);
@@ -39,7 +39,7 @@ fn a_source_rendered_cut_by_cut_renders_like_one_render() {
     init_test_theme();
     let text = "See [the docs][docs] and $x$ inline.\n\n$$\na^2 + b^2\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nlet\tx = 1; /* opens\n   closes */ let y = 2;\n\nfn main() {}\n```\n\n- item\n\n[docs]: https://example.com/docs\n";
     let normalized = vanora_tui_sdk::markdown::MarkdownText::new(text);
-    let presentation = sdk::MarkdownSource::new(&normalized, false);
+    let presentation = sdk::MarkdownSource::new(&normalized);
     for width in [30_usize, 80] {
         let mut whole_layout = sdk::MarkdownLayout::default();
         let whole =
@@ -564,7 +564,7 @@ fn migrated_markdown_matches_the_existing_rows() {
     ]);
     for doc in documents {
         let normalized = vanora_tui_sdk::markdown::MarkdownText::new(doc);
-        let presentation = sdk::MarkdownSource::new(&normalized, false);
+        let presentation = sdk::MarkdownSource::new(&normalized);
         for width in [30_usize, 80] {
             let old = markdown_lines(doc, &mut MarkdownLayout::default(), width);
             let mut layout = sdk::MarkdownLayout::default();

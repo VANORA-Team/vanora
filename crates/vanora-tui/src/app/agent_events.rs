@@ -25,7 +25,6 @@ pub(crate) struct ClosedStreamingText {
 pub(crate) struct StreamingThinkingContent {
     runs: Vec<StreamingThinkingRun>,
     open: bool,
-    tags: ThinkingTags,
     streamed: String,
 }
 
@@ -1302,15 +1301,11 @@ impl App {
     }
 
     fn append_streaming_thinking(&mut self, content_index: usize, delta: &str) {
-        let mut delta = sanitize_terminal_text(delta);
+        let delta = sanitize_terminal_text(delta);
         if delta.is_empty() {
             return;
         }
-        self.streaming_thinking
-            .entry(content_index)
-            .or_default()
-            .tags
-            .strip_from_thinking(&mut delta);
+        self.streaming_thinking.entry(content_index).or_default();
         self.append_visible_thinking(content_index, &delta);
     }
 
@@ -1357,19 +1352,15 @@ impl App {
     }
 
     fn end_streaming_thinking(&mut self, content_index: usize, content: &str) {
-        let mut content = sanitize_terminal_text(content);
+        let content = sanitize_terminal_text(content);
         if !content.trim().is_empty() {
             let block = self.streaming_thinking.entry(content_index).or_default();
-            block.tags.read_completed_thinking(&mut content);
             if block.runs.is_empty() {
                 block.streamed.clear();
                 self.append_visible_thinking(content_index, content.trim());
             } else {
                 self.reconcile_streaming_thinking(content_index, content.trim());
             }
-        } else if let Some(block) = self.streaming_thinking.get_mut(&content_index) {
-            let pending = block.tags.take_pending();
-            self.append_visible_thinking(content_index, &pending);
         }
         if self
             .streaming_thinking

@@ -14,7 +14,7 @@ mod render_cache;
 mod source_map;
 mod tool_render;
 
-pub(crate) use assistant_text::{AssistantText, ThinkingTags};
+pub(crate) use assistant_text::AssistantText;
 pub(crate) use block_parse::*;
 pub(crate) use cache_layout::*;
 pub(crate) use image_preview::*;

@@ -412,7 +412,7 @@ pub(super) fn find_markdown_closing_delimiter(
     None
 }
 
-pub(super) fn is_escaped_markdown_position(text: &str, position: usize) -> bool {
+fn is_escaped_markdown_position(text: &str, position: usize) -> bool {
     text[..position]
         .chars()
         .rev()

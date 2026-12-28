@@ -178,11 +178,8 @@ impl Transcript {
                     .in_markdown
                     .then(|| vanora_tui_sdk::markdown::MarkdownText::new(markdown_text));
                 let presentation = normalized.as_ref().map(|text| {
-                    let source = widgets::markdown::sdk::MarkdownSource::new(
-                        text,
-                        state.thinking.current.is_some(),
-                    )
-                    .with_workspace_root(key.workspace_root.as_deref());
+                    let source = widgets::markdown::sdk::MarkdownSource::new(text)
+                        .with_workspace_root(key.workspace_root.as_deref());
                     if images.is_some() {
                         source.locate_images()
                     } else {
@@ -992,7 +989,7 @@ fn append_transcript_piece(
     let piece = &text[start..limit];
     if markdown_enabled {
         let normalized = vanora_tui_sdk::markdown::MarkdownText::new(piece);
-        let presentation = widgets::markdown::sdk::MarkdownSource::new(&normalized, thinking);
+        let presentation = widgets::markdown::sdk::MarkdownSource::new(&normalized);
         let source = presentation.prepare(layout);
         return append_markdown_chunk(
             atom,

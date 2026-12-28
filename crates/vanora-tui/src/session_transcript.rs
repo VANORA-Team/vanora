@@ -533,8 +533,7 @@ fn append_assistant_text(transcript: &mut Transcript, text: &str, needs_spacer: 
 }
 
 pub(crate) fn append_thinking_block(transcript: &mut Transcript, thinking: &str) {
-    let mut thinking = sanitize_terminal_text(thinking);
-    ThinkingTags::default().read_completed_thinking(&mut thinking);
+    let thinking = sanitize_terminal_text(thinking);
     transcript.begin_theme_style("thinkingText", None);
     transcript.begin_thinking();
     transcript.push_str(thinking.trim());

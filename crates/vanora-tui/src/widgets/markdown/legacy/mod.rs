@@ -99,7 +99,6 @@ pub(crate) fn normalize(text: &str) -> Cow<'_, str> {
 pub(crate) struct MarkdownSource<'a> {
     /// The segment after [`normalize`].
     text: &'a str,
-    thinking: bool,
     lines: Vec<&'a str>,
     /// Where each line starts in `text`.
     line_starts: Vec<usize>,
@@ -114,7 +113,7 @@ pub(crate) struct MarkdownSource<'a> {
 impl<'a> MarkdownSource<'a> {
     /// Prepares `text`, which [`normalize`] returned, and adds the reference definitions it holds
     /// to `layout`.
-    pub(crate) fn new(text: &'a str, layout: &mut MarkdownLayout, thinking: bool) -> Self {
+    pub(crate) fn new(text: &'a str, layout: &mut MarkdownLayout) -> Self {
         let mut lines = Vec::new();
         let mut line_starts = Vec::new();
         let mut start = 0;
@@ -126,7 +125,6 @@ impl<'a> MarkdownSource<'a> {
         let definitions = links::collect_markdown_references(&lines, layout);
         Self {
             text,
-            thinking,
             lines,
             line_starts,
             definitions,
@@ -152,7 +150,7 @@ pub(crate) fn markdown_lines(
     width: usize,
 ) -> MarkdownRows {
     let normalized = normalize(text);
-    let source = MarkdownSource::new(&normalized, layout, false);
+    let source = MarkdownSource::new(&normalized, layout);
     markdown_source_rows(&source, 0, layout, width, false)
 }
 
