@@ -36,6 +36,7 @@ type StateCallback = extern "C" fn(c_int, c_int, *mut c_void);
 type ChannelCallback = extern "C" fn(c_int, *mut c_void);
 
 unsafe extern "C" {
+    fn vanora_rtc_register_atexit(join_deletes: extern "C" fn());
     fn vanora_rtc_create(
         stun_url: *const c_char,
         bind_address: *const c_char,
@@ -96,6 +97,45 @@ struct Registry<T>(Mutex<BTreeMap<c_int, T>>);
 
 static PEERS: Registry<mpsc::UnboundedSender<Event>> = Registry::new();
 static CHANNELS: Registry<Arc<Wake>> = Registry::new();
+static DELETES: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Stores a live deletion thread and reaps any already-finished handles so
+/// long-lived processes do not accumulate completed threads.
+fn record_delete(handle: thread::JoinHandle<()>) {
+    let mut finished = Vec::new();
+    {
+        let mut deletes = DELETES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut index = 0;
+        while index < deletes.len() {
+            if deletes[index].is_finished() {
+                finished.push(deletes.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        deletes.push(handle);
+    }
+    for done in finished {
+        let _ = done.join();
+    }
+}
+
+/// Joins all in-flight `rtc delete` threads before C++ static destructors tear
+/// down libdatachannel's C-API maps during process exit.
+extern "C" fn join_deletes() {
+    loop {
+        let batch = {
+            let mut deletes = DELETES.lock().unwrap_or_else(PoisonError::into_inner);
+            if deletes.is_empty() {
+                break;
+            }
+            std::mem::take(&mut *deletes)
+        };
+        for handle in batch {
+            let _ = handle.join();
+        }
+    }
+}
 
 impl<T: Clone> Registry<T> {
     const fn new() -> Self {
@@ -215,6 +255,13 @@ impl PeerConnection {
 impl Drop for PeerConnection {
     fn drop(&mut self) {
         let id = self.id;
+        // SAFETY: registering at drop time places our exit hook after
+        // libdatachannel's static maps and SDP tables have initialized, so
+        // LIFO termination runs `join_deletes` and `rtcCleanup` before C++
+        // static destructors destroy them.
+        unsafe {
+            vanora_rtc_register_atexit(join_deletes);
+        }
         let delete = move || {
             // SAFETY: `id` is live until here, and nothing else uses it now.
             unsafe {
@@ -228,11 +275,12 @@ impl Drop for PeerConnection {
         // Deleting waits for the thread that delivers the messages of this
         // path. That one may wait for room in a channel which is dropped later,
         // perhaps by this very thread.
-        let spawned = thread::Builder::new()
+        match thread::Builder::new()
             .name("rtc delete".to_owned())
-            .spawn(delete);
-        if spawned.is_err() {
-            delete();
+            .spawn(delete)
+        {
+            Ok(handle) => record_delete(handle),
+            Err(_) => delete(),
         }
     }
 }
@@ -564,6 +612,39 @@ mod tests {
         drop(callee.peer);
         drop(incoming);
         until(&mut caller.events, |event| matches!(event, Event::Ended)).await;
+        Ok(())
+    }
+
+    // Dropping active connections right before process exit must join `rtc delete`
+    // threads and tear down libdatachannel before C++ static destructors run.
+    #[tokio::test]
+    async fn dropping_connections_at_process_exit_does_not_abort() -> Result<()> {
+        const CHILD_ENV: &str = "VANORA_RTC_EXIT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let (caller, callee) = connected("exit").await?;
+            caller.channel.send(b"ping").await?;
+            assert_eq!(callee.channel.recv().await?, Some(b"ping".to_vec()));
+            drop((caller, callee));
+            return Ok(());
+        }
+        let exe = std::env::current_exe().expect("test executable path");
+        for attempt in 0..5 {
+            let output = std::process::Command::new(&exe)
+                .env(CHILD_ENV, "1")
+                .args([
+                    "--exact",
+                    "tests::dropping_connections_at_process_exit_does_not_abort",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("spawn exit-teardown child");
+            assert!(
+                output.status.success(),
+                "attempt {attempt} failed with status {:?}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         Ok(())
     }
 }
