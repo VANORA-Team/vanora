@@ -510,6 +510,7 @@ fn install_tls_crypto_provider() {
 
 /// Runs the `vanora` binary and returns the process exit code.
 pub fn main() -> ExitCode {
+    daemon::scrub_foreground_environment_if_needed();
     agent_sandbox::init();
     diagnostics::install();
     install_tls_crypto_provider();

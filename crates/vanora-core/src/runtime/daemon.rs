@@ -573,6 +573,54 @@ pub fn terminate_process(pid: u32) -> Result<()> {
     anyhow::bail!("stopping the Vanora daemon is not supported on this platform (pid {pid})")
 }
 
+/// Returns the current effective user ID on Unix, used to target user-session
+/// service managers such as `launchd`'s `gui/<uid>` domain.
+pub fn current_effective_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is always safe to call and has no failure modes.
+        Some(unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Redirects this process's standard output and standard error to `file`.
+///
+/// Used by `vanora daemon run --log-file` so user services write to a `0600`
+/// log file created by Vanora rather than relying on supervisor-created logs.
+pub fn redirect_standard_output(file: &std::fs::File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        let fd = file.as_raw_fd();
+        for target in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+            if fd == target {
+                continue;
+            }
+            // SAFETY: `fd` is owned by the open `file` and `target` is a valid
+            // standard stream descriptor.
+            if unsafe { libc::dup2(fd, target) } < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("redirect daemon standard output");
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        windows::redirect_standard_output(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
 /// Completes when `vanora daemon stop` asks this process to shut down
 /// ([`terminate_process`]). The server waits on it next to Ctrl+C.
 #[cfg(windows)]
@@ -596,7 +644,9 @@ mod windows {
             WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         System::{
-            Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+            Console::{
+                GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+            },
             Threading::{
                 CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenProcess,
                 PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -604,6 +654,18 @@ mod windows {
             },
         },
     };
+
+    pub(super) fn redirect_standard_output(file: &std::fs::File) -> Result<()> {
+        let handle = file.as_raw_handle();
+        for target in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: `handle` is owned by the open `file` and `target` is a
+            // valid standard stream identifier.
+            if unsafe { SetStdHandle(target, handle) } == 0 {
+                return Err(io::Error::last_os_error()).context("redirect daemon standard output");
+            }
+        }
+        Ok(())
+    }
 
     /// Stop child processes from inheriting this process's own standard
     /// handles by accident. `Command` passes on duplicates of the ones a child

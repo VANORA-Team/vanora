@@ -4,6 +4,7 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
+    io::Write as _,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     time::{Duration, Instant},
@@ -15,15 +16,18 @@ use clap::{Parser, Subcommand};
 use crate::runtime::daemon::{DaemonDiscovery, DaemonEndpoint, LocalEndpoint};
 use crate::runtime::environment_limit_from;
 
+mod service;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "vanora daemon",
     version,
     about = "Run and control the user-level Vanora server that outlives the TUI",
     after_help = "The server publishes its URL, owner token, and PID to $VANORA_DAEMON_FILE, \
-                  or ~/.vanora/run/daemon.json when that is unset. `vanora --daemon` starts it on \
-                  demand and attaches to a new session, so goal continuation keeps running \
-                  after the TUI exits."
+                  or ~/.vanora/run/daemon.json when that is unset. Use `vanora daemon enable` \
+                  and `vanora daemon disable` to manage the user-level login service. \
+                  `vanora --daemon` starts the shared server on demand and attaches to a new \
+                  session, so goal continuation keeps running after the TUI exits."
 )]
 struct DaemonArgs {
     #[command(subcommand)]
@@ -32,15 +36,40 @@ struct DaemonArgs {
 
 #[derive(Debug, Subcommand)]
 enum DaemonCommand {
-    /// Start a detached server and wait for it to publish its endpoint.
+    /// Start the background server and wait for it to publish its endpoint.
     Start,
     /// Ask the running server to shut down.
     Stop,
-    /// Report the running server's URL and PID.
+    /// Restart the background server and wait for it to publish its endpoint.
+    Restart,
+    /// Run the shared server in the foreground (for OS service supervisors).
+    Run {
+        /// Redirect stdout and stderr to FILE (mode 0600 on Unix).
+        #[arg(long, value_name = "FILE", hide = true)]
+        log_file: Option<PathBuf>,
+    },
+    /// Install and start the user-level background service so it starts on login.
+    Enable,
+    /// Stop and remove the user-level background service.
+    Disable,
+    /// Report the running server's URL, PID, and service state.
     Status {
         /// Print machine-readable JSON without credentials.
         #[arg(long)]
         json: bool,
+    },
+    /// Internal crash-restarting supervisor for the Windows login service.
+    #[command(hide = true)]
+    Supervise {
+        /// Re-spawn detached with no console window and exit immediately.
+        #[arg(long)]
+        detach: bool,
+        /// Override the daemon discovery file managed by this supervisor.
+        #[arg(long, value_name = "FILE")]
+        daemon_file: Option<PathBuf>,
+        /// Override the Vanora data directory managed by this supervisor.
+        #[arg(long, value_name = "DIR")]
+        agent_dir: Option<PathBuf>,
     },
 }
 
@@ -100,27 +129,396 @@ fn describe_timeout(timeout: Duration) -> String {
     }
 }
 
+/// Clears Git-hook and per-terminal environment variables before any threads
+/// are spawned when starting the foreground shared Core or its supervisor.
+pub(super) fn scrub_foreground_environment_if_needed() {
+    let args: Vec<OsString> = env::args_os().collect();
+    let is_foreground_daemon = args.get(1).is_some_and(|arg| arg == "daemon")
+        && args
+            .get(2)
+            .is_some_and(|arg| arg == "run" || arg == "supervise");
+    if !is_foreground_daemon {
+        return;
+    }
+    if args
+        .iter()
+        .skip(3)
+        .any(|arg| arg == "-h" || arg == "--help" || arg == "-V" || arg == "--version")
+    {
+        return;
+    }
+    for name in crate::runtime::REDIRECTING_GIT_VARIABLES
+        .iter()
+        .copied()
+        .chain([
+            crate::runtime::OSC7577_TOKEN_ENV,
+            "VANORA_RELAY_ACCESS_TOKEN",
+        ])
+    {
+        // SAFETY: `cli::main` calls this at process entry before spawning any
+        // background threads or starting the Tokio runtime.
+        unsafe { env::remove_var(name) };
+    }
+}
+
 pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let path = crate::runtime::daemon::daemon_file_path()?;
     match DaemonArgs::parse_from(argv).command {
-        DaemonCommand::Start => {
-            crate::runtime::storage::migration::migrate_if_needed(
-                &crate::runtime::resolve_agent_dir()?,
-            )?;
-            // The same Core as every other start, so Remote can turn on later
-            // without a restart.
-            super::remote_control::start_shared_core(&path, None, None).await?;
-            Ok(ExitCode::SUCCESS)
-        }
-        DaemonCommand::Stop => stop_daemon(&path).await,
+        DaemonCommand::Start => start_daemon_command(&path).await,
+        DaemonCommand::Stop => stop_daemon_command(&path).await,
+        DaemonCommand::Restart => restart_daemon_command(&path).await,
+        DaemonCommand::Run { log_file } => run_foreground(&path, log_file.as_deref()).await,
+        DaemonCommand::Enable => enable_daemon_service(&path).await,
+        DaemonCommand::Disable => disable_daemon_service(&path).await,
         DaemonCommand::Status { json } => {
             if json {
                 daemon_status_json(&path)
             } else {
+                let status = service::service_status_default(&path, &daemon_log_path(&path));
+                if status.enabled {
+                    println!("service: enabled ({})", status.manager.unwrap_or("unknown"));
+                } else {
+                    println!("service: disabled");
+                }
                 daemon_status(&path)
             }
         }
+        DaemonCommand::Supervise {
+            detach,
+            daemon_file,
+            agent_dir,
+        } => supervise_daemon(daemon_file.unwrap_or(path), agent_dir, detach).await,
     }
+}
+
+pub(crate) fn is_service_enabled(path: &Path) -> Result<bool> {
+    let log_path = daemon_log_path(path);
+    service::is_enabled_for_default(path, &log_path)
+}
+
+/// Starts the OS user service when it is enabled for `path`, returning `true`
+/// if the managed service handled startup and `false` when no service is enabled.
+pub(crate) async fn start_managed_if_enabled(path: &Path) -> Result<bool> {
+    let log_path = daemon_log_path(path);
+    if !service::is_enabled_for_default(path, &log_path)? {
+        return Ok(false);
+    }
+    if live_daemon_endpoint(path)?.is_some() {
+        return Ok(true);
+    }
+    prepare_daemon_log_file(&log_path)?;
+    service::start_managed(path, &log_path)?;
+    wait_for_published_endpoint(path, &log_path, None).await?;
+    Ok(true)
+}
+
+/// Replaces `previous` through the OS user service when it is enabled for
+/// `path`, returning `true` if the managed service handled the replacement.
+pub(crate) async fn replace_with_managed_if_enabled(
+    path: &Path,
+    previous: &DaemonEndpoint,
+) -> Result<bool> {
+    let log_path = daemon_log_path(path);
+    if !service::is_enabled_for_default(path, &log_path)? {
+        return Ok(false);
+    }
+    let running = live_daemon_endpoint(path)?;
+    anyhow::ensure!(
+        running.as_ref() == Some(previous) && previous.pid != std::process::id(),
+        "The local Core changed. Review Remote settings and try again."
+    );
+    prepare_daemon_log_file(&log_path)?;
+    let needs_manual_stop = service::requires_manual_stop_before_restart()
+        || !service::is_active_default(path, &log_path)?;
+    if needs_manual_stop {
+        stop_daemon_quiet(path).await?;
+    }
+    service::restart_managed(path, &log_path)?;
+    wait_for_published_endpoint(path, &log_path, Some(previous.pid)).await?;
+    Ok(true)
+}
+
+async fn start_daemon_command(path: &Path) -> Result<ExitCode> {
+    crate::runtime::storage::migration::migrate_if_needed(&crate::runtime::resolve_agent_dir()?)?;
+    if start_managed_if_enabled(path).await? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    // The same Core as every other start, so Remote can turn on later
+    // without a restart.
+    super::remote_control::start_shared_core(path, None, None).await?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn stop_daemon_command(path: &Path) -> Result<ExitCode> {
+    let log_path = daemon_log_path(path);
+    if service::is_enabled_for_default(path, &log_path)? {
+        let before = live_daemon_endpoint(path)?;
+        service::stop_managed(path, &log_path)?;
+        if live_daemon_endpoint(path)?.is_some() {
+            return stop_daemon(path).await;
+        }
+        crate::runtime::daemon::remove_daemon_endpoint(path)?;
+        cleanup_stale_local_endpoint(path).await;
+        if let Some(previous) = before {
+            eprintln!("Stopped the Vanora daemon (pid {})", previous.pid);
+        } else {
+            eprintln!("Vanora daemon is not running");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    stop_daemon(path).await
+}
+
+async fn restart_daemon_command(path: &Path) -> Result<ExitCode> {
+    crate::runtime::storage::migration::migrate_if_needed(&crate::runtime::resolve_agent_dir()?)?;
+    let log_path = daemon_log_path(path);
+    if service::is_enabled_for_default(path, &log_path)? {
+        prepare_daemon_log_file(&log_path)?;
+        let previous = live_daemon_endpoint(path)?;
+        let needs_manual_stop = previous.is_some()
+            && (service::requires_manual_stop_before_restart()
+                || !service::is_active_default(path, &log_path)?);
+        if needs_manual_stop {
+            stop_daemon_quiet(path).await?;
+        }
+        service::restart_managed(path, &log_path)?;
+        let endpoint =
+            wait_for_published_endpoint(path, &log_path, previous.as_ref().map(|e| e.pid)).await?;
+        eprintln!("Restarted the Vanora daemon (pid {})", endpoint.pid);
+        return Ok(ExitCode::SUCCESS);
+    }
+    stop_daemon_quiet(path).await?;
+    super::remote_control::start_shared_core(path, None, None).await?;
+    if let Some(endpoint) = live_daemon_endpoint(path)? {
+        eprintln!("Restarted the Vanora daemon (pid {})", endpoint.pid);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn enable_daemon_service(path: &Path) -> Result<ExitCode> {
+    crate::runtime::storage::migration::migrate_if_needed(&crate::runtime::resolve_agent_dir()?)?;
+    let log_path = daemon_log_path(path);
+    prepare_daemon_log_file(&log_path)?;
+
+    if let Some(old_path) = service::installed_daemon_file_default(path, &log_path)?
+        && !service::same_daemon_file(service::ServicePlatform::current(), &old_path, path)
+    {
+        let old_log = daemon_log_path(&old_path);
+        let _ = service::stop_managed(&old_path, &old_log);
+        let _ = stop_daemon_quiet(&old_path).await;
+    }
+
+    let was_enabled = service::is_enabled_for_default(path, &log_path)?;
+    let previous = live_daemon_endpoint(path)?;
+    if previous.is_some() {
+        let stop_before_enable = if !was_enabled {
+            true
+        } else if service::requires_manual_stop_before_restart() {
+            !service::config_matches_current_default(path, &log_path)?
+                || (service::ServicePlatform::current() == service::ServicePlatform::Launchd
+                    && !service::is_active_default(path, &log_path)?)
+        } else {
+            !service::is_active_default(path, &log_path)?
+        };
+        if stop_before_enable {
+            stop_daemon_quiet(path).await?;
+        }
+    }
+
+    let still_running = live_daemon_endpoint(path)?;
+    let restarted = service::enable_managed(path, &log_path, still_running.is_some())?;
+    let previous_pid = if restarted {
+        still_running.map(|endpoint| endpoint.pid)
+    } else {
+        None
+    };
+    let endpoint = wait_for_published_endpoint(path, &log_path, previous_pid).await?;
+    eprintln!("Enabled the Vanora daemon service (pid {})", endpoint.pid);
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn disable_daemon_service(path: &Path) -> Result<ExitCode> {
+    let log_path = daemon_log_path(path);
+    if let Some(managed_file) = service::installed_daemon_file_default(path, &log_path)?
+        && !service::same_daemon_file(service::ServicePlatform::current(), &managed_file, path)
+    {
+        bail!(
+            "Vanora daemon service is enabled for another discovery file ({}); unset VANORA_DAEMON_FILE or disable that instance first",
+            managed_file.display()
+        );
+    }
+
+    let mut stopped = false;
+    if service::requires_manual_stop_before_restart() {
+        stopped = stop_daemon_quiet(path).await?.is_some();
+    }
+    let removed = service::disable_managed(path, &log_path)?;
+    if stop_daemon_quiet(path).await?.is_some() {
+        stopped = true;
+    }
+
+    if removed {
+        eprintln!("Disabled the Vanora daemon service");
+    } else if stopped {
+        eprintln!("Vanora daemon service was not enabled; stopped the running daemon");
+    } else {
+        eprintln!("Vanora daemon service is not enabled");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run_foreground(path: &Path, log_file: Option<&Path>) -> Result<ExitCode> {
+    crate::runtime::storage::migration::migrate_if_needed(&crate::runtime::resolve_agent_dir()?)?;
+    if let Some(log_path) = log_file {
+        let log = prepare_daemon_log_file(log_path)?;
+        crate::runtime::daemon::redirect_standard_output(&log)?;
+    }
+    {
+        let _lifecycle = lock_daemon_lifecycle(path).await?;
+        if let Some(endpoint) = live_daemon_endpoint(path)? {
+            bail!(
+                "Vanora daemon is already running at {} (pid {})",
+                endpoint.url,
+                endpoint.pid
+            );
+        }
+        crate::runtime::daemon::remove_daemon_endpoint(path)?;
+        cleanup_stale_local_endpoint(path).await;
+    }
+
+    let mut serve_argv = vec![OsString::from("vanora")];
+    if let Some(agent_dir) = crate::runtime::explicit_agent_dir() {
+        serve_argv.push(OsString::from("--agent-dir"));
+        serve_argv.push(agent_dir.into_os_string());
+    }
+    serve_argv.extend(super::remote_control::shared_core_arguments(path, None)?);
+    serve_argv.push(OsString::from("--daemon-file"));
+    serve_argv.push(path.as_os_str().to_os_string());
+    super::serve::run(serve_argv).await?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn supervise_daemon(
+    path: PathBuf,
+    agent_dir: Option<PathBuf>,
+    detach: bool,
+) -> Result<ExitCode> {
+    if let Some(dir) = &agent_dir {
+        crate::runtime::set_agent_dir_override(Some(dir.clone()));
+    }
+    if detach {
+        let effective_agent_dir = agent_dir.or_else(crate::runtime::explicit_agent_dir);
+        service::spawn_windows_supervisor_default(&path, effective_agent_dir.as_deref())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let log_path = daemon_log_path(&path);
+    let executable = env::current_exe().context("locate the vanora executable")?;
+    let mut backoff = service::SupervisorBackoff::new();
+    loop {
+        if live_daemon_endpoint(&path)?.is_some() {
+            return Ok(ExitCode::SUCCESS);
+        }
+        let log = prepare_daemon_log_file(&log_path)?;
+        let mut command = Command::new(&executable);
+        if let Some(dir) = crate::runtime::explicit_agent_dir() {
+            command.env("VANORA_AGENT_DIR", dir);
+        }
+        for name in crate::runtime::REDIRECTING_GIT_VARIABLES {
+            command.env_remove(name);
+        }
+        command
+            .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
+            .env_remove("VANORA_RELAY_ACCESS_TOKEN")
+            .env(crate::runtime::daemon::DAEMON_FILE_ENV, &path)
+            .args(["daemon", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().with_context(|| {
+                format!("duplicate the Vanora daemon log {}", log_path.display())
+            })?))
+            .stderr(Stdio::from(log));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let started = Instant::now();
+        let mut child = command.spawn().with_context(|| {
+            format!(
+                "spawn supervised Vanora daemon; its log is {}",
+                log_path.display()
+            )
+        })?;
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await?
+            .context("wait for the supervised Vanora daemon")?;
+
+        match backoff.record_exit(status.success(), started.elapsed()) {
+            service::SupervisorAction::StopClean => return Ok(ExitCode::SUCCESS),
+            service::SupervisorAction::RestartAfter(delay) => {
+                append_supervisor_note(
+                    &log_path,
+                    &format!(
+                        "vanora: supervised daemon exited with {status}; restarting in {}s\n",
+                        delay.as_secs()
+                    ),
+                );
+                tokio::time::sleep(delay).await;
+            }
+            service::SupervisorAction::GiveUp => {
+                append_supervisor_note(
+                    &log_path,
+                    &format!(
+                        "vanora: supervised daemon exited with {status} {} times in quick succession; stopping supervisor\n",
+                        service::SUPERVISOR_MAX_RAPID_FAILURES
+                    ),
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    }
+}
+
+fn append_supervisor_note(log_path: &Path, message: &str) {
+    if let Ok(mut log) = prepare_daemon_log_file(log_path) {
+        let _ = log.write_all(message.as_bytes());
+    }
+}
+
+async fn wait_for_published_endpoint(
+    path: &Path,
+    log_path: &Path,
+    previous_pid: Option<u32>,
+) -> Result<DaemonEndpoint> {
+    let timings = DaemonTimings::configured();
+    let deadline = Instant::now() + timings.start;
+    loop {
+        if let Some(endpoint) = live_daemon_endpoint(path)?
+            && previous_pid != Some(endpoint.pid)
+        {
+            return Ok(endpoint);
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the Vanora daemon service did not publish {} within {}; see {}",
+                path.display(),
+                describe_timeout(timings.start),
+                log_path.display()
+            );
+        }
+        tokio::time::sleep(timings.poll).await;
+    }
+}
+
+fn prepare_daemon_log_file(log_path: &Path) -> Result<File> {
+    let parent = log_path
+        .parent()
+        .context("the Vanora daemon log has no parent directory")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create the Vanora daemon directory {}", parent.display()))?;
+    daemon_log_file(log_path)
 }
 
 /// Starts a detached server unless the endpoint already names a live process.
@@ -232,17 +630,23 @@ pub(crate) async fn start_daemon(
 
 /// Asks the running daemon to shut down and waits for it to exit.
 pub(crate) async fn stop_daemon(path: &Path) -> Result<ExitCode> {
+    match stop_daemon_quiet(path).await? {
+        Some(pid) => eprintln!("Stopped the Vanora daemon (pid {pid})"),
+        None => eprintln!("Vanora daemon is not running"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn stop_daemon_quiet(path: &Path) -> Result<Option<u32>> {
     let _lifecycle = lock_daemon_lifecycle(path).await?;
     let Some(endpoint) = live_daemon_endpoint(path)? else {
         crate::runtime::daemon::remove_daemon_endpoint(path)?;
-        eprintln!("Vanora daemon is not running");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(None);
     };
     stop_running_daemon(path, &endpoint).await?;
     crate::runtime::daemon::remove_daemon_endpoint(path)?;
     cleanup_stale_local_endpoint(path).await;
-    eprintln!("Stopped the Vanora daemon (pid {})", endpoint.pid);
-    Ok(ExitCode::SUCCESS)
+    Ok(Some(endpoint.pid))
 }
 
 async fn stop_running_daemon(path: &Path, endpoint: &DaemonEndpoint) -> Result<()> {
@@ -337,11 +741,18 @@ pub(crate) fn daemon_status_json(path: &Path) -> Result<ExitCode> {
 fn daemon_status_value(path: &Path) -> Result<serde_json::Value> {
     let current_identity = crate::runtime::daemon::core_identity();
     let discovery = live_daemon_discovery(path)?;
+    let service_status = service::service_status_default(path, &daemon_log_path(path));
+    let service_json = serde_json::json!({
+        "enabled": service_status.enabled,
+        "manager": service_status.manager,
+        "configPath": service_status.config_path,
+    });
     Ok(match discovery {
         Some(discovery) => {
             let endpoint = discovery.endpoint;
             serde_json::json!({
                 "running": true,
+                "service": service_json,
                 "url": endpoint.url,
                 "localSocket": endpoint.local_socket,
                 "localEndpoints": discovery.local_endpoints,
@@ -353,6 +764,7 @@ fn daemon_status_value(path: &Path) -> Result<serde_json::Value> {
         }
         None => serde_json::json!({
             "running": false,
+            "service": service_json,
             "url": serde_json::Value::Null,
             "localSocket": serde_json::Value::Null,
             "localEndpoints": [],

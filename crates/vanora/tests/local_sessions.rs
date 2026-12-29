@@ -239,6 +239,116 @@ fn a_core_can_be_stopped_as_soon_as_it_is_published() {
     }
 }
 
+/// `daemon run` exposes the same shared Core in the foreground for OS service managers,
+/// `daemon status --json` reports service state without leaking credentials, and
+/// `daemon restart` replaces the foreground Core cleanly before `daemon stop` shuts it down.
+#[test]
+fn daemon_run_foreground_and_restart_publish_and_clean_up_discovery() {
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let project = TestProject::new();
+    let core = Core(&project);
+    let discovery = project.0.join("daemon.json");
+    let log_path = project.0.join("daemon.log");
+
+    let mut foreground = ChildGuard(
+        core.command()
+            .args(["daemon", "run", "--log-file"])
+            .arg(&log_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn foreground daemon"),
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let first_status: Value = loop {
+        if let Some(exit) = foreground.0.try_wait().expect("poll foreground daemon") {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("foreground daemon exited early with {exit}: {log}");
+        }
+        let output = core
+            .command()
+            .args(["daemon", "status", "--json"])
+            .output()
+            .expect("run daemon status --json");
+        assert!(output.status.success());
+        let parsed: Value = serde_json::from_slice(&output.stdout).expect("parse status JSON");
+        if parsed["running"] == json!(true) {
+            break parsed;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "foreground daemon did not publish discovery file in time; log: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        std::thread::yield_now();
+    };
+
+    let first_pid = first_status["pid"].as_u64().expect("foreground PID") as u32;
+    assert_eq!(first_pid, foreground.0.id());
+    assert_eq!(first_status["service"]["enabled"], json!(false));
+    let first_endpoint = vanora_core::runtime::daemon::read_daemon_endpoint(&discovery)
+        .expect("read foreground endpoint")
+        .expect("published foreground endpoint");
+    let log = fs::read_to_string(&log_path).expect("read daemon log");
+    assert!(
+        !log.contains(&first_endpoint.token),
+        "the foreground daemon log must not contain its owner token"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&log_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let restart = core
+        .command()
+        .args(["daemon", "restart"])
+        .output()
+        .expect("run daemon restart");
+    assert!(
+        restart.status.success(),
+        "daemon restart failed: {}",
+        String::from_utf8_lossy(&restart.stderr)
+    );
+    let foreground_exit = foreground
+        .0
+        .wait()
+        .expect("wait for replaced foreground daemon");
+    assert!(
+        foreground_exit.success(),
+        "replaced foreground daemon should exit cleanly with 0, got {foreground_exit}"
+    );
+
+    let restarted = vanora_core::runtime::daemon::read_daemon_endpoint(&discovery)
+        .expect("read restarted endpoint")
+        .expect("published restarted endpoint");
+    assert_ne!(restarted.pid, first_pid);
+
+    let stop = core
+        .command()
+        .args(["daemon", "stop"])
+        .output()
+        .expect("run daemon stop");
+    assert!(
+        stop.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(!discovery.exists());
+}
+
 // Unlike the foreground bridge tests this drives the detached Core across process restarts.
 #[tokio::test]
 async fn daemon_restores_only_enabled_managed_accounts_and_reloads_one_at_a_time()

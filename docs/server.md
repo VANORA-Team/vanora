@@ -404,9 +404,13 @@ async fn read_remote_session(
 ## User-level daemon
 
 ```sh
-vanora daemon start    # detached server on 127.0.0.1:0
-vanora daemon status   # print URL and PID; exit 1 if stopped
-vanora daemon stop     # graceful shutdown (10 s wait)
+vanora daemon start    # background server on 127.0.0.1:0
+vanora daemon status   # print service state, URL, and PID; exit 1 if stopped
+vanora daemon stop     # graceful shutdown (65 s wait)
+vanora daemon restart  # stop and start the background server
+vanora daemon enable   # install and start a user login service
+vanora daemon disable  # stop and remove the user login service
+vanora daemon run      # run the shared Core in the foreground for a supervisor
 vanora                 # attach TUI, starting daemon if needed
 vanora --daemon        # same, but fail instead of running a private Core
 vanora --no-daemon     # run a private Core inside this TUI process
@@ -417,13 +421,30 @@ every terminal and paired device sees the same conversations live. See
 [architecture.md](architecture.md) for the options that need a private Core and
 for how terminals reconnect after the daemon restarts.
 
+`vanora daemon enable` registers a user-level login service running
+`vanora daemon run` so the shared Core starts automatically when you sign in and
+restarts on crashes:
+
+- Linux: `systemd --user` unit at `~/.config/systemd/user/vanora.service`
+  (honoring `$XDG_CONFIG_HOME`).
+- macOS: `launchd` LaunchAgent at
+  `~/Library/LaunchAgents/com.vanora.daemon.plist`.
+- Windows: current-user startup entry `VanoraDaemon` under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with a windowless
+  crash-restarting supervisor.
+
+While the service is enabled for the active discovery file, `vanora daemon start`,
+`stop`, and `restart` coordinate with the OS service manager so `stop` shuts down
+the running server cleanly without disabling login autostart, and `disable` stops
+the server and removes the service registration.
+
 `vanora daemon start` writes `url`, `token`, and `pid` atomically to
 `$VANORA_DAEMON_FILE` (default `~/.vanora/run/daemon.json`, mode `0600` on Unix)
 and writes the default log to `~/.vanora/logs/daemon.log` (waits up to 15 s for
 startup). A custom discovery file keeps its log beside it. On Unix it stops
 via `SIGTERM`; on Windows via a named shutdown event (with executable validation
-against PID reuse). Pass `--daemon-file <path>` to `vanora serve` to publish the
-same file under an external supervisor.
+against PID reuse). Pass `--daemon-file <path>` to `vanora serve`, or run
+`vanora daemon run`, to publish the same file under an external supervisor.
 
 The file also names the daemon's local endpoints, which serve this same API to
 the user who started it, without a port or TLS and still with the owner token:

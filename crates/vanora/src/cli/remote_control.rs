@@ -468,9 +468,16 @@ async fn configure_remote(
     );
     drop(client);
     args.lan = true;
-    start(path, args, Some(&endpoint))
-        .await
-        .context("restart the local Core")?;
+    let explicit = args.listen.is_some() || args.url.is_some() || args.tls_cert.is_some();
+    if explicit
+        || !super::daemon::replace_with_managed_if_enabled(path, &endpoint)
+            .await
+            .context("restart the local Core")?
+    {
+        start(path, args, Some(&endpoint))
+            .await
+            .context("restart the local Core")?;
+    }
     // The replacement has a new owner credential. Only retry this update once.
     let (_, _, client) = pairing_admin(path)?;
     change(&client)
@@ -511,6 +518,10 @@ async fn ensure_managed_core(path: &Path, args: &StartArgs, options: &RemoteOpti
         return restart_outdated_core(path, args.clone()).await;
     }
     if explicit {
+        ensure!(
+            !super::daemon::is_service_enabled(path)?,
+            "The Vanora daemon service is enabled. Change the listen address in /remote, or run `vanora daemon disable` before starting a custom listener."
+        );
         let mut args = args.clone();
         args.lan = true;
         return start(path, args, None).await;
@@ -548,6 +559,14 @@ async fn restart_outdated_core(path: &Path, mut args: StartArgs) -> Result<()> {
         args.tool_dir = Some(workspace.path.into());
     }
     drop(client);
+    let explicit = args.listen.is_some() || args.url.is_some() || args.tls_cert.is_some();
+    if !explicit
+        && super::daemon::replace_with_managed_if_enabled(path, &endpoint)
+            .await
+            .context("restart outdated Core")?
+    {
+        return Ok(());
+    }
     args.lan = true;
     start(path, args, Some(&endpoint))
         .await
@@ -644,6 +663,22 @@ async fn start(path: &Path, args: StartArgs, replace: Option<&DaemonEndpoint>) -
     start_with(path, args, replace, replace).await
 }
 
+/// Builds the `vanora serve` arguments for the shared loopback Core that can
+/// enable Remote and managed IM without a restart.
+pub(super) fn shared_core_arguments(
+    path: &Path,
+    tool_dir: Option<PathBuf>,
+) -> Result<Vec<OsString>> {
+    let args = StartArgs {
+        lan: true,
+        listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        tool_dir,
+        ..StartArgs::default()
+    };
+    let (forwarded, _) = core_arguments(path, args, None)?;
+    Ok(forwarded)
+}
+
 /// Starts the shared Core unless one is running: on loopback, and able to take
 /// Remote, which then opens its LAN listeners and Relay without a restart.
 /// Every way of starting the shared Core starts this one, so Vanora runs the
@@ -654,13 +689,14 @@ pub(super) async fn start_shared_core(
     tool_dir: Option<PathBuf>,
     replace: Option<&DaemonEndpoint>,
 ) -> Result<()> {
-    let args = StartArgs {
-        lan: true,
-        listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-        tool_dir,
-        ..StartArgs::default()
+    let managed = match replace {
+        Some(previous) => super::daemon::replace_with_managed_if_enabled(path, previous).await?,
+        None => super::daemon::start_managed_if_enabled(path).await?,
     };
-    let (forwarded, _) = core_arguments(path, args, None)?;
+    if managed {
+        return Ok(());
+    }
+    let forwarded = shared_core_arguments(path, tool_dir)?;
     start_daemon(path, &forwarded, None, replace).await
 }
 
@@ -1026,11 +1062,13 @@ async fn im_control(
         {
             return Ok(Default::default());
         }
-        let mut args = vec![OsString::from("--listen"), "127.0.0.1:0".into()];
-        if let Some(dir) = tool_dir {
-            args.extend([OsString::from("--tool-dir"), dir.into_os_string()]);
+        if !super::daemon::start_managed_if_enabled(&path).await? {
+            let mut args = vec![OsString::from("--listen"), "127.0.0.1:0".into()];
+            if let Some(dir) = tool_dir {
+                args.extend([OsString::from("--tool-dir"), dir.into_os_string()]);
+            }
+            start_daemon(&path, &args, None, None).await?;
         }
-        start_daemon(&path, &args, None, None).await?;
     }
     local_owner_client()?.im_accounts(apply).await
 }
