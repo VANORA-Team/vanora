@@ -119,7 +119,12 @@ pub(crate) struct RetryStatus {
 }
 
 /// A response that streams for less than this is too short to time: its speed would be noise.
-const MIN_TIMED_STREAM: Duration = Duration::from_millis(200);
+const MIN_TIMED_STREAM: Duration =
+    Duration::from_millis(vanora_core::runtime::MIN_TIMED_RESPONSE_MS);
+
+/// A response that writes fewer tokens than this after its initial arrival burst is too short
+/// to separate generation speed from packet jitter.
+const MIN_TIMED_TOKENS: u64 = vanora_core::runtime::MIN_TIMED_TOKENS;
 
 /// How fast the model writes and responds: time to first token from the start of a request to its
 /// first streamed token, and output tokens per second from that first token to the end of the
@@ -196,7 +201,7 @@ impl TokenSpeed {
     }
 
     /// The stream ended at `now` with `output_tokens` written: the response is timed when it
-    /// streamed long enough to time.
+    /// streamed long enough and wrote enough tokens to time.
     pub(crate) fn finish(&mut self, output_tokens: u64, now: Instant) {
         self.request_started_at = None;
         if let Some(ms) = self.pending_first_token_ms.take() {
@@ -206,10 +211,43 @@ impl TokenSpeed {
             return;
         };
         let elapsed = now.saturating_duration_since(first);
-        if output_tokens == 0 || elapsed < MIN_TIMED_STREAM {
+        if output_tokens < MIN_TIMED_TOKENS || elapsed < MIN_TIMED_STREAM {
             return;
         }
         self.last = Some(output_tokens as f64 / elapsed.as_secs_f64());
+    }
+
+    /// Commits a completed response's TTFT and speed from the Core's authoritative timing when
+    /// present, falling back to the local stream clock only for callers that report no writing
+    /// window.
+    pub(crate) fn commit_response(
+        &mut self,
+        reported_first_token_ms: Option<u64>,
+        reported_writing: Option<(u64, u64)>,
+        fallback_output_tokens: Option<u64>,
+        has_usage: bool,
+        now: Instant,
+    ) {
+        if reported_first_token_ms.is_some() || has_usage {
+            self.commit_first_token_ms(reported_first_token_ms);
+        } else {
+            self.request_started_at = None;
+            self.pending_first_token_ms = None;
+        }
+        if let Some((writing_tokens, writing_ms)) = reported_writing {
+            self.first_token_at = None;
+            if writing_tokens >= MIN_TIMED_TOKENS
+                && Duration::from_millis(writing_ms) >= MIN_TIMED_STREAM
+            {
+                self.last = Some(writing_tokens as f64 / (writing_ms as f64 / 1_000.0));
+            }
+            return;
+        }
+        if let Some(output_tokens) = fallback_output_tokens {
+            self.finish(output_tokens, now);
+        } else {
+            self.first_token_at = None;
+        }
     }
 
     /// The TTFT the status band should show: the live response's TTFT as soon as its first token
@@ -583,19 +621,41 @@ impl App {
                             self.reasoning_deadline_ms = Some(deadline);
                         }
                         // A finished response is timed now, before the tools it
-                        // calls run; a failed or interrupted one is not.
-                        if matches!(message["stopReason"].as_str(), Some("error" | "aborted")) {
+                        // calls run; a failed, interrupted, or steered one is not.
+                        if matches!(
+                            message["stopReason"].as_str(),
+                            Some("error" | "aborted" | "steered")
+                        ) {
                             self.token_speed.abort();
                         } else {
-                            self.token_speed.commit_first_token_ms(
-                                message.get("firstTokenMs").and_then(Value::as_u64),
-                            );
-                            if let Some(usage) = message
+                            let reported_first_token_ms =
+                                message.get("firstTokenMs").and_then(Value::as_u64);
+                            let usage = message
                                 .get("usage")
-                                .and_then(crate::remote_events::pi_usage)
-                            {
-                                self.token_speed.finish(usage.output_tokens, Instant::now());
-                            }
+                                .and_then(crate::remote_events::pi_usage);
+                            let reported_writing =
+                                message.get("writingMs").and_then(Value::as_u64).map(|ms| {
+                                    let tokens = message
+                                        .get("writingTokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or_else(|| {
+                                            usage.as_ref().map_or(0, |usage| usage.output_tokens)
+                                        });
+                                    (tokens, ms)
+                                });
+                            let has_usage = usage.as_ref().is_some_and(|usage| {
+                                usage.input_tokens > 0
+                                    || usage.output_tokens > 0
+                                    || usage.cache_read_tokens > 0
+                                    || usage.cache_write_tokens > 0
+                            });
+                            self.token_speed.commit_response(
+                                reported_first_token_ms,
+                                reported_writing,
+                                usage.map(|usage| usage.output_tokens),
+                                has_usage,
+                                Instant::now(),
+                            );
                         }
                         let text = message
                             .get("content")
@@ -691,7 +751,9 @@ impl App {
                 self.status.clear();
             }
             AgentEvent::TextDelta { text } => {
-                self.token_speed.first_token(Instant::now());
+                if !text.is_empty() {
+                    self.token_speed.first_token(Instant::now());
+                }
                 self.finish_streaming_thinking();
                 self.append_streaming_text(&text);
                 self.follow_stream_output();
@@ -1079,10 +1141,40 @@ impl App {
             }
             AssistantStreamEvent::Done { usage, .. } => {
                 if let Some(usage) = usage {
-                    self.token_speed.finish(usage.output_tokens, now);
+                    let reasoning_tokens = usage.reasoning_tokens.unwrap_or(0);
+                    let tokens = if self.streaming_thinking.is_empty() && reasoning_tokens > 0 {
+                        usage.output_tokens.saturating_sub(reasoning_tokens)
+                    } else {
+                        usage.output_tokens
+                    };
+                    self.token_speed.finish(tokens, now);
                 }
             }
-            _ => self.token_speed.first_token(now),
+            AssistantStreamEvent::TextDelta { delta, .. } if !delta.is_empty() => {
+                self.token_speed.first_token(now);
+            }
+            AssistantStreamEvent::ThinkingDelta { delta, .. }
+                if !delta.trim().is_empty() && delta != "[Reasoning redacted]" =>
+            {
+                self.token_speed.first_token(now);
+            }
+            AssistantStreamEvent::ToolCallStart {
+                name, arguments, ..
+            } if !name.is_empty() || !arguments.is_empty() => {
+                self.token_speed.first_token(now);
+            }
+            AssistantStreamEvent::ToolCallDelta { delta, .. } if !delta.is_empty() => {
+                self.token_speed.first_token(now);
+            }
+            AssistantStreamEvent::TextStart { .. }
+            | AssistantStreamEvent::TextDelta { .. }
+            | AssistantStreamEvent::TextEnd { .. }
+            | AssistantStreamEvent::ThinkingStart { .. }
+            | AssistantStreamEvent::ThinkingDelta { .. }
+            | AssistantStreamEvent::ThinkingEnd { .. }
+            | AssistantStreamEvent::ToolCallStart { .. }
+            | AssistantStreamEvent::ToolCallDelta { .. }
+            | AssistantStreamEvent::ToolCallEnd { .. } => {}
         }
         match event {
             AssistantStreamEvent::Start => {

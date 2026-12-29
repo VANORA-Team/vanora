@@ -446,6 +446,18 @@ fn each_finished_response_updates_the_token_speed() {
     app.handle_agent_event(AgentEvent::MessageStart {
         message: json!({"role": "assistant", "content": []}),
     });
+    // Structural block starts before any real token delta must not stamp live TTFT.
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: vanora_core::runtime::AssistantStreamEvent::ThinkingStart { content_index: 0 },
+    });
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: vanora_core::runtime::AssistantStreamEvent::TextStart { content_index: 1 },
+    });
+    assert_eq!(
+        app.token_speed.displayed_first_token_ms(),
+        None,
+        "ThinkingStart and TextStart must not start the TTFT or writing clock"
+    );
     // Live TTFT becomes visible immediately when the first token arrives.
     app.token_speed
         .first_token(Instant::now() - std::time::Duration::from_secs(10));
@@ -466,8 +478,52 @@ fn each_finished_response_updates_the_token_speed() {
     assert!((40.0..=42.0).contains(&speed), "{speed}");
     assert_eq!(app.token_speed.last_first_token_ms, Some(1_250));
 
-    // A failed response discards any pending measurement and keeps the previous TTFT.
+    // When the Core supplies authoritative `writingMs`/`writingTokens`, the TUI uses them
+    // directly instead of UI-thread elapsed time.
     app.handle_agent_event(AgentEvent::TurnStart { turn: 2 });
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    });
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "streamed".to_owned(),
+    });
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "streamed"}],
+            "stopReason": "stop",
+            "firstTokenMs": 900,
+            "writingMs": 500,
+            "writingTokens": 45,
+            "usage": {"input": 1000, "output": 1245, "cacheRead": 0, "cacheWrite": 0},
+        }),
+    });
+    assert_eq!(app.token_speed.last, Some(90.0));
+    assert_eq!(app.token_speed.last_first_token_ms, Some(900));
+
+    // An untimed response (`writingMs: 0`) preserves the previous speed while updating TTFT.
+    app.handle_agent_event(AgentEvent::TurnStart { turn: 3 });
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    });
+    app.token_speed
+        .first_token(Instant::now() - std::time::Duration::from_secs(1));
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}],
+            "stopReason": "stop",
+            "firstTokenMs": 600,
+            "writingMs": 0,
+            "writingTokens": 0,
+            "usage": {"input": 1000, "output": 1500, "cacheRead": 0, "cacheWrite": 0},
+        }),
+    });
+    assert_eq!(app.token_speed.last, Some(90.0));
+    assert_eq!(app.token_speed.last_first_token_ms, Some(600));
+
+    // A failed response discards any pending measurement and keeps the previous TTFT.
+    app.handle_agent_event(AgentEvent::TurnStart { turn: 4 });
     app.handle_agent_event(AgentEvent::MessageStart {
         message: json!({"role": "assistant", "content": []}),
     });
@@ -482,7 +538,8 @@ fn each_finished_response_updates_the_token_speed() {
             "firstTokenMs": 50,
         }),
     });
-    assert_eq!(app.token_speed.displayed_first_token_ms(), Some(1_250));
+    assert_eq!(app.token_speed.displayed_first_token_ms(), Some(600));
+    assert_eq!(app.token_speed.last, Some(90.0));
 }
 
 /// A cancelled run ends with an aborted turn and no `agent_end`; the tab
