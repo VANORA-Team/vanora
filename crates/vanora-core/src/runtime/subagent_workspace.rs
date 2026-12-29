@@ -112,6 +112,9 @@ fn is_build_command(command: &str) -> bool {
 /// never reopened, and the next worktree created for the repository removes
 /// what is left.
 const PRUNED_MARKER: &str = ".pruned";
+/// What the name of a subagent's branch starts with. The name of its container
+/// follows.
+const SUBAGENT_BRANCHES: &str = "vanora/subagent/";
 /// The status of a container whose removed checkout is being recreated.
 const RESTORING_STATUS: &str = "restoring";
 /// What the submodule copies in a checkout looked like when it was created.
@@ -1063,7 +1066,7 @@ fn create_worktree_snapshot_with_scope(
         }
     };
     let worktree_root = container.join("worktree");
-    let branch = format!("vanora/subagent/{id}");
+    let branch = format!("{SUBAGENT_BRANCHES}{id}");
     if let Err(error) = write_manifest(
         &container,
         &repo_root,

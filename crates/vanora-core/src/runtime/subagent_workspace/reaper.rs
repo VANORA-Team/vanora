@@ -3,7 +3,7 @@
 //! served their purpose. It covers the worktrees of every repository, because
 //! one that is never opened again has no session to do it.
 
-use super::delivery::{Manifest, OWNER_LEASE};
+use super::delivery::{BranchRemoval, Manifest, OWNER_LEASE};
 use super::*;
 use crate::runtime::{
     lease::Lease,
@@ -160,7 +160,16 @@ fn reap(container: &Path, retention: Duration, now: u64) -> Result<()> {
     }
 
     match manifest.record() {
-        Some(record) if record.state.is_settled() => {
+        Some(mut record) if record.state.is_settled() => {
+            if record.branch_left {
+                // Without the record nobody would know that the branch has to
+                // go, so it outlasts whatever still uses the branch.
+                if manifest.delete_branch()? == BranchRemoval::InUse {
+                    return Ok(());
+                }
+                record.branch_left = false;
+                manifest.save_record(record.clone())?;
+            }
             if expired(record.at_ms) {
                 drop(lease);
                 remove_container(container)?;
@@ -170,21 +179,33 @@ fn reap(container: &Path, retention: Duration, now: u64) -> Result<()> {
             if matches!(record.state, State::Pending | State::Deferred)
                 && (record.kept.is_some() || !manifest.checkout().exists()) =>
         {
-            // The parent still has to settle these, however long it takes.
-            // Deleting the branch by hand is another way to do that, after a
-            // merge or instead of one. While Git cannot tell which it was, the
-            // record stays as it is.
-            if record.kept.is_none()
-                && branch_tip(&manifest.repository, &manifest.branch)?.is_none()
-            {
-                // Some time after the branch, Git deletes the commit as well.
-                let comparable = match &manifest.delivered_tip {
-                    Some(tip) => has_commit(&manifest.repository, tip)?,
-                    None => false,
-                };
+            // The parent still has to settle these, however long it takes. The
+            // user can also merge them without its session, or delete the
+            // branch by hand, after a merge or instead of one. While Git cannot
+            // tell which it was, the record stays as it is.
+            if record.kept.is_some() {
+                return Ok(());
+            }
+            // Some time after the branch, Git deletes the commit as well.
+            let comparable = match &manifest.delivered_tip {
+                Some(tip) => has_commit(&manifest.repository, tip)?,
+                None => false,
+            };
+            if branch_tip(&manifest.repository, &manifest.branch)?.is_none() {
                 if !comparable || !manifest.settle_if_integrated()? {
                     manifest.settle(State::Discarded, Some("the branch was deleted".to_owned()))?;
                 }
+                return Ok(());
+            }
+            // Most changes are not merged yet, and comparing them takes a
+            // while. Their session passes over them while this has the lease,
+            // so it is taken again only for those that are.
+            drop(lease);
+            if comparable
+                && manifest.is_in_parent()?
+                && let Some(_lease) = manifest.lease()?
+            {
+                Manifest::read(container)?.settle_if_integrated()?;
             }
         }
         // Nobody resumed the subagent, or an older version left the checkout.

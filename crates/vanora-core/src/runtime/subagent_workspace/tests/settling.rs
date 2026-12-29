@@ -77,6 +77,12 @@ impl Fixture {
     fn has_branch(&self, manifest: &Manifest) -> bool {
         branch_tip(&self.repo, &manifest.branch).unwrap().is_some()
     }
+
+    fn current_branch(&self) -> String {
+        run_git(&self.repo, &["branch", "--show-current"])
+            .trim()
+            .to_owned()
+    }
 }
 
 fn state_of(manifest: &Manifest) -> Option<State> {
@@ -202,25 +208,55 @@ async fn changes_the_parent_already_has_are_settled_without_a_reminder() {
         &fixture.repo,
         &["merge", "--quiet", "--no-edit", &merged.branch],
     );
+    // Rebasing gives the branch commits that the subagent did not make. After
+    // the fast-forward, the parent's branch has them as well.
+    let rebased = fixture
+        .deliver("rebased", &[("rebased.txt", "rebased\n")])
+        .await;
+    fixture.write("parent.txt", "parent\n");
+    run_git(&fixture.repo, &["add", "--all"]);
+    run_git(&fixture.repo, &["commit", "--quiet", "--message", "parent"]);
+    let parent = fixture.current_branch();
+    run_git(
+        &fixture.repo,
+        &["rebase", "--quiet", &parent, &rebased.branch],
+    );
+    run_git(&fixture.repo, &["checkout", "--quiet", &parent]);
+    run_git(
+        &fixture.repo,
+        &["merge", "--quiet", "--ff-only", &rebased.branch],
+    );
     // Somebody continued on this branch, so deleting it would lose work.
     let continued = fixture
         .deliver("continued", &[("continued.txt", "continued\n")])
         .await;
+    let tree = format!("{}^{{tree}}", continued.branch);
+    let commit = run_git(
+        &fixture.repo,
+        &["commit-tree", "-p", &continued.branch, "-m", "more", &tree],
+    );
     run_git(
         &fixture.repo,
-        &["branch", "--quiet", "--force", &continued.branch, "HEAD"],
+        &[
+            "branch",
+            "--quiet",
+            "--force",
+            &continued.branch,
+            commit.trim(),
+        ],
     );
     fixture.write("continued.txt", "continued\n");
 
     assert_eq!(fixture.reminders(), Vec::<String>::new());
 
-    for manifest in [&copied, &merged, &continued] {
+    for manifest in [&copied, &merged, &rebased, &continued] {
         assert_eq!(state_of(manifest), Some(State::Integrated));
         assert!(!manifest.checkout().exists());
         assert!(manifest.container.join("delivery.patch").is_file());
     }
     assert!(!fixture.has_branch(&copied));
     assert!(!fixture.has_branch(&merged));
+    assert!(!fixture.has_branch(&rebased));
     assert!(fixture.has_branch(&continued));
 }
 
@@ -355,6 +391,70 @@ async fn cleanup_continues_where_a_dead_process_stopped() {
         alive_manifest.status
     );
     assert!(alive.worktree_root().is_dir());
+}
+
+/// A user can merge a branch after its session closed. No session settles the
+/// changes then, so the branch would stay forever.
+#[tokio::test]
+async fn cleanup_deletes_a_branch_that_was_merged_without_its_session() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let now = crate::runtime::subagent_runtime::now_ms();
+    let retention = 14 * DAY;
+    let parent = fixture.current_branch();
+    let agent = fixture.deliver("agent", &[("agent.txt", "agent\n")]).await;
+
+    // While the parent looks at the branch its files have the changes, too, but
+    // that ends when it goes back.
+    for look in [vec!["checkout", "--quiet"], vec!["checkout", "--detach"]] {
+        let look = [look, vec![agent.branch.as_str()]].concat();
+        run_git(&fixture.repo, &look);
+        reaper::sweep(&fixture.managed, retention, now);
+        run_git(&fixture.repo, &["checkout", "--quiet", &parent]);
+        reaper::sweep(&fixture.managed, retention, now);
+        assert_eq!(state_of(&agent), Some(State::Pending), "{look:?}");
+        assert!(fixture.has_branch(&agent), "{look:?}");
+    }
+
+    run_git(
+        &fixture.repo,
+        &["merge", "--quiet", "--no-edit", &agent.branch],
+    );
+    reaper::sweep(&fixture.managed, retention, now);
+
+    assert_eq!(state_of(&agent), Some(State::Integrated));
+    assert!(!fixture.has_branch(&agent));
+}
+
+/// A branch that another worktree has checked out cannot be deleted with the
+/// rest. Only the record of the changes still says that it has to go.
+#[tokio::test]
+async fn cleanup_deletes_a_settled_branch_once_no_worktree_uses_it() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let now = crate::runtime::subagent_runtime::now_ms();
+    let retention = 14 * DAY;
+    let later = now + (15 * DAY).as_millis() as u64;
+    let agent = fixture.deliver("agent", &[("agent.txt", "agent\n")]).await;
+    let review = fixture.scratch.0.join("review");
+    let review = review.to_str().unwrap();
+    run_git(
+        &fixture.repo,
+        &["worktree", "add", "--quiet", review, &agent.branch],
+    );
+    fixture.write("agent.txt", "agent\n");
+    assert_eq!(fixture.reminders(), Vec::<String>::new());
+    assert_eq!(state_of(&agent), Some(State::Integrated));
+    reaper::sweep(&fixture.managed, retention, later);
+    assert!(fixture.has_branch(&agent));
+
+    run_git(&fixture.repo, &["worktree", "remove", review]);
+    reaper::sweep(&fixture.managed, retention, later);
+
+    assert!(!fixture.has_branch(&agent));
+    assert!(!agent.container.exists());
 }
 
 /// Git can fail for a while, for example until somebody accepts its license

@@ -334,16 +334,18 @@ them. The branch still has them as you last committed them, so neither way of
 integrating deletes them.
 
 After `integrate` or `discard`, the worktree and branch are removed. The branch
-stays if somebody else committed to it or has it checked out. The patch is kept
-for 14 days.
+stays if you are on it, or if somebody else added commits that no other branch
+has. If another worktree has it checked out, it is removed once that is over.
+The patch is kept for 14 days.
 
 Before the parent stops, Vanora reminds it once of changes it has not settled.
 It does not count changes that your files already contain, whether they were
-merged with Git or by hand. Deleting the child's branch drops its changes. The
-agents sidebar shows how many are left.
+merged with Git or by hand, and removes their branch as well. Deleting the
+child's branch drops its changes. The agents sidebar shows how many are left.
 
 Vanora also cleans up what no session takes care of, in all repositories:
 
+- The branch of changes that you merged after their session closed is removed.
 - A worktree whose process died is kept so that the child can resume.
 - Unfinished work that nobody resumed for 14 days is put on its branch, and the
   worktree is removed.

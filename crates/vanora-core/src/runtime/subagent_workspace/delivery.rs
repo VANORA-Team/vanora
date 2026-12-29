@@ -71,6 +71,19 @@ pub(crate) struct DeliveryRecord {
     /// Integrated files with conflict markers that the parent has to resolve.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) unresolved: Vec<String>,
+    /// The changes are settled, but their branch still has to be deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) branch_left: bool,
+}
+
+/// What became of the branch of settled changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BranchRemoval {
+    Deleted,
+    /// Somebody else works with it by now, so it is theirs.
+    Kept,
+    /// Another worktree has it checked out, and it can go after that.
+    InUse,
 }
 
 impl DeliveryRecord {
@@ -83,6 +96,7 @@ impl DeliveryRecord {
             kept: None,
             integrated: Vec::new(),
             unresolved: Vec::new(),
+            branch_left: false,
         }
     }
 }
@@ -291,29 +305,54 @@ impl Manifest {
         delivery
     }
 
-    /// Delete the branch unless somebody moved it or works on it. Returns
-    /// whether it is gone.
-    fn delete_branch(&self) -> Result<bool> {
+    /// Delete the branch unless somebody works on it, or added commits that
+    /// would be on no branch any more.
+    pub(super) fn delete_branch(&self) -> Result<BranchRemoval> {
         let Some(tip) = branch_tip(&self.repository, &self.branch)? else {
-            return Ok(true);
+            return Ok(BranchRemoval::Deleted);
         };
+        // The manifest must not name a branch that is not the subagent's.
+        if self.branch != format!("{SUBAGENT_BRANCHES}{}", self.id()) {
+            return Ok(BranchRemoval::Kept);
+        }
         let own = [
             self.delivered_tip.as_ref(),
             self.last_child_tip.as_ref(),
             Some(&self.source_snapshot),
         ];
-        // The manifest must not name a branch that is not the subagent's.
-        if self.branch != format!("vanora/subagent/{}", self.id()) || !own.contains(&Some(&tip)) {
-            return Ok(false);
+        // Whoever rebases the branch before merging it moves it to new commits,
+        // which are on the branch it was merged into as well.
+        if !own.contains(&Some(&tip)) && !is_on_other_branch(&self.repository, &tip)? {
+            return Ok(BranchRemoval::Kept);
         }
         let branch_ref = format!("refs/heads/{}", self.branch);
         if is_checked_out(&self.repository, &branch_ref)? {
-            return Ok(false);
+            // The parent would lose the changes when it leaves the branch.
+            return Ok(if self.is_shown_to_parent(&tip)? {
+                BranchRemoval::Kept
+            } else {
+                BranchRemoval::InUse
+            });
         }
         // Git compares the branch with `tip` once more while it holds the lock.
         git_output(&self.repository, ["update-ref", "-d", &branch_ref, &tip])
             .context("delete the subagent's branch")?;
-        Ok(true)
+        Ok(BranchRemoval::Deleted)
+    }
+
+    /// Whether the parent has the branch itself checked out, or its commit
+    /// `tip` without a branch, as for a review. Its files have the changes
+    /// then, but only until it goes back.
+    fn is_shown_to_parent(&self, tip: &str) -> Result<bool> {
+        let head = git_text(
+            &self.repository,
+            ["rev-parse", "--symbolic-full-name", "HEAD"],
+        )?;
+        Ok(match head.trim() {
+            // No branch is checked out.
+            "HEAD" => git_text(&self.repository, ["rev-parse", "HEAD"])?.trim() == tip,
+            name => name.strip_prefix("refs/heads/") == Some(self.branch.as_str()),
+        })
     }
 
     /// Settle the changes for good. Their patch stays until the reaper removes
@@ -323,15 +362,37 @@ impl Manifest {
         let mut record = self.record_in(state);
         record.reason = reason;
         record.unresolved.clear();
-        self.save_record(record)?;
+        // The reaper deletes the branch if this process ends before it can, or
+        // something is in the way.
+        record.branch_left = true;
+        self.save_record(record.clone())?;
         let mut remains = Vec::new();
-        match self.delete_branch() {
-            Ok(true) => {}
-            Ok(false) => remains.push(format!(
-                "branch {} stays because it is checked out or has other commits",
+        let removal = self.delete_branch();
+        match &removal {
+            Ok(BranchRemoval::Deleted) => {}
+            Ok(BranchRemoval::Kept) => remains.push(format!(
+                "branch {} stays because it is checked out here or has other commits",
                 self.branch
             )),
-            Err(error) => remains.push(format!("branch {} stays: {error:#}", self.branch)),
+            Ok(BranchRemoval::InUse) => remains.push(format!(
+                "branch {} is checked out in another worktree and is removed later",
+                self.branch
+            )),
+            Err(error) => remains.push(format!(
+                "branch {} could not be removed yet: {error:#}",
+                self.branch
+            )),
+        }
+        if matches!(removal, Ok(BranchRemoval::Deleted | BranchRemoval::Kept)) {
+            record.branch_left = false;
+            // The changes are settled even so. The reaper finds out as well
+            // that nothing is left to do.
+            if let Err(error) = self.save_record(record) {
+                log::warn!(
+                    "vanora: could not record what became of branch {}: {error:#}",
+                    self.branch
+                );
+            }
         }
         if self.checkout().exists()
             && let Err(error) =
@@ -348,6 +409,19 @@ impl Manifest {
     /// Settle changes that the parent's files already contain, however they
     /// got there. Returns whether they do.
     pub(crate) fn settle_if_integrated(&mut self) -> Result<bool> {
+        let integrated = self.is_in_parent()?;
+        if integrated {
+            self.settle(
+                State::Integrated,
+                Some("the parent's files contain the changes".to_owned()),
+            )?;
+        }
+        Ok(integrated)
+    }
+
+    /// Whether the parent's files contain these changes although they are not
+    /// settled, and the checkout has nothing else.
+    pub(super) fn is_in_parent(&self) -> Result<bool> {
         let Some(record) = self.record() else {
             return Ok(false);
         };
@@ -363,15 +437,11 @@ impl Manifest {
             return Ok(false);
         }
         // Settling removes the checkout, which can have more by now.
-        let integrated = (is_ancestor(&self.repository, &tip) || self.plan(None)?.is_applied())
-            && (!self.checkout().is_dir() || self.checkout_is_delivered()?);
-        if integrated {
-            self.settle(
-                State::Integrated,
-                Some("the parent's files contain the changes".to_owned()),
-            )?;
-        }
-        Ok(integrated)
+        Ok(
+            (is_ancestor(&self.repository, &tip) || self.plan(None)?.is_applied())
+                && !self.is_shown_to_parent(&tip)?
+                && (!self.checkout().is_dir() || self.checkout_is_delivered()?),
+        )
     }
 
     /// Compare the changes with the parent's files, without the files whose
@@ -435,6 +505,24 @@ fn has_unresolved_files(repository: &Path, record: &DeliveryRecord) -> bool {
 
 fn is_ancestor(repo_root: &Path, commit: &str) -> bool {
     git_output(repo_root, ["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok()
+}
+
+/// Whether a branch that is not a subagent's has `commit`. Those of subagents
+/// do not count, because they are deleted as well.
+fn is_on_other_branch(repo_root: &Path, commit: &str) -> Result<bool> {
+    let branches = git_text(
+        repo_root,
+        [
+            "for-each-ref",
+            &format!("--contains={commit}"),
+            "--format=%(refname)",
+            "refs/heads",
+        ],
+    )?;
+    Ok(branches
+        .lines()
+        .filter_map(|name| name.strip_prefix("refs/heads/"))
+        .any(|name| !name.starts_with(SUBAGENT_BRANCHES)))
 }
 
 fn read_value(container: &Path) -> Result<serde_json::Value> {
