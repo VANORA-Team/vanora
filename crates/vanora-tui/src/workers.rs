@@ -130,7 +130,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
     let mut dequeue_channel_open = true;
     let mut reconnecting = false;
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
-    let mut failed_attempts = 0_u32;
     let mut side_questions = SideQuestionsInFlight::new();
 
     loop {
@@ -174,7 +173,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             // tab's conversation can attach again.
             let mut refreshed = false;
             if reconnecting && let Some(shared) = &shared_core {
-                match shared.peer(failed_attempts).await {
+                match shared.peer().await {
                     Ok(fresh) => {
                         peer = fresh;
                         refreshed = true;
@@ -182,7 +181,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                             event_tx.send((tab_id, UiEvent::SharedCorePeerChanged(peer.clone())));
                     }
                     Err(error) => {
-                        failed_attempts += 1;
                         let status = remote_reconnect_status(
                             &active_prompt,
                             format!(
@@ -232,7 +230,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             };
             match connection {
                 Ok(connection) => {
-                    failed_attempts = 0;
                     if reconnecting {
                         let has_uncertain_prompt =
                             active_prompt.id.is_some() && !active_prompt.failure_reported;
@@ -286,7 +283,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 continue;
                             }
                             Err(error) => {
-                                failed_attempts += 1;
                                 let status = remote_reconnect_status(
                                     &active_prompt,
                                     format!(
@@ -302,7 +298,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                             }
                         }
                     }
-                    failed_attempts += 1;
                     let protocol_mismatch = is_remote_protocol_version_mismatch(&error);
                     // A restarted shared Core rejects the old owner token; the next attempt
                     // reads the new one.

@@ -126,7 +126,8 @@ terminal.
   a link or another file is never touched.
 - A terminal that loses its Core retries with backoff, reading the discovery
   file again on each try: a restarted Core has a new address and owner token.
-  If the shared Core stays away for several tries, the terminal starts it.
+  It waits until the Core is started again rather than restarting a stopped Core
+  on its own.
 - The first tab that reaches the Core again opens the next shared connection and
   the other tabs join it. Each replays its missed events by cursor. A prompt
   whose outcome it cannot tell is reported as uncertain instead of being sent

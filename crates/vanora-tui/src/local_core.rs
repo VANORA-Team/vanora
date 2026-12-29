@@ -72,25 +72,16 @@ pub(crate) struct SharedCoreReconnect {
     pub(crate) connection: SharedConnection,
 }
 
-/// After this many failed attempts a tab starts the shared Core itself; a
-/// restart in progress publishes the new Core well before that.
-const RESTART_SHARED_CORE_AFTER_ATTEMPTS: u32 = 8;
-
 impl SharedCoreReconnect {
-    /// The owner connection to the Core the discovery file names now, starting
-    /// the shared Core when `attempt` shows it has stayed away.
-    pub(crate) async fn peer(&self, attempt: u32) -> Result<RemotePeer> {
+    /// The owner connection to the Core the discovery file names now.
+    ///
+    /// Reconnection only polls the discovery file and never restarts a Core
+    /// that the user explicitly stopped.
+    pub(crate) async fn peer(&self) -> Result<RemotePeer> {
         let owner = self.owner;
-        let start = attempt >= RESTART_SHARED_CORE_AFTER_ATTEMPTS;
-        let peer = tokio::task::spawn_blocking(move || {
-            if start {
-                shared_core_peer(owner)
-            } else {
-                owner()
-            }
-        })
-        .await
-        .context("read the shared Core endpoint")??;
+        let peer = tokio::task::spawn_blocking(owner)
+            .await
+            .context("read the shared Core endpoint")??;
         // The owner token grants owner access, as it did for the first
         // connection.
         let peer = peer.with_shared_connection(self.connection.clone());
@@ -557,5 +548,41 @@ mod tests {
                 .any(|option| option == ["--action-review", "observe"]),
             "{launch:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn reconnect_polls_owner_without_starting_a_stopped_core() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        fn scripted_owner() -> Result<RemotePeer> {
+            let attempt = ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+            if attempt < 10 {
+                bail!("start the local Core with `vanora daemon start`");
+            }
+            RemotePeer::new("http://127.0.0.1:1", "owner-token")
+        }
+
+        ATTEMPTS.store(0, Ordering::SeqCst);
+        let reconnect = SharedCoreReconnect {
+            owner: scripted_owner,
+            participant_name: None,
+            connection: SharedConnection::default(),
+        };
+        for _ in 0..10 {
+            let Err(error) = reconnect.peer().await else {
+                panic!("stopped Core must surface its error instead of restarting");
+            };
+            assert!(
+                error.to_string().contains("vanora daemon start"),
+                "{error:#}"
+            );
+        }
+        let peer = reconnect
+            .peer()
+            .await
+            .expect("reconnect succeeds once a Core publishes again");
+        assert_eq!(peer.server_authority(), "127.0.0.1:1");
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 11);
     }
 }
