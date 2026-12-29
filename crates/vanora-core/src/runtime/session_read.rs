@@ -290,27 +290,49 @@ pub struct SessionTokenSpeed {
 }
 
 /// A response that was written in less than this is too short to time.
-const MIN_TIMED_RESPONSE_MS: u64 = 200;
+pub const MIN_TIMED_RESPONSE_MS: u64 = 200;
+
+/// A response that streamed fewer tokens than this after its initial arrival burst is too short
+/// to separate generation speed from packet jitter.
+pub const MIN_TIMED_TOKENS: u64 = 10;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SavedResponseTiming {
+    pub output_tokens: u64,
+    pub duration_ms: Option<u64>,
+    pub first_token_ms: Option<u64>,
+    pub writing_ms: Option<u64>,
+    pub writing_tokens: Option<u64>,
+}
 
 impl SessionTokenSpeed {
-    /// Adds one saved response: its output tokens, its whole duration, and when its first token
-    /// arrived, both in milliseconds after the request.
-    pub(crate) fn add(
-        &mut self,
-        output_tokens: u64,
-        duration_ms: u64,
-        first_token_ms: Option<u64>,
-    ) {
-        if let Some(ms) = first_token_ms {
+    /// Adds one completed response's saved timing. Responses persisted with an explicit active
+    /// writing window (`writing_ms` and `writing_tokens`) use that measurement directly so
+    /// unstreamed reasoning, initial packet bursts, inter-block pauses, and post-stream server
+    /// work do not distort the rate; older entries fall back to `duration_ms - first_token_ms`.
+    pub(crate) fn add(&mut self, timing: SavedResponseTiming) {
+        if let Some(ms) = timing.first_token_ms {
             self.last_first_token_ms = Some(ms);
         }
-        let writing_ms = duration_ms.saturating_sub(first_token_ms.unwrap_or(0));
-        if output_tokens == 0 || writing_ms < MIN_TIMED_RESPONSE_MS {
+        let (tokens, writing_ms) = match (timing.writing_tokens, timing.writing_ms) {
+            (Some(tokens), Some(ms)) => (tokens, ms),
+            (_, Some(ms)) => (timing.output_tokens, ms),
+            _ => {
+                let Some(duration_ms) = timing.duration_ms else {
+                    return;
+                };
+                (
+                    timing.output_tokens,
+                    duration_ms.saturating_sub(timing.first_token_ms.unwrap_or(0)),
+                )
+            }
+        };
+        if tokens < MIN_TIMED_TOKENS || writing_ms < MIN_TIMED_RESPONSE_MS {
             return;
         }
         let seconds = writing_ms as f64 / 1_000.0;
-        self.last = Some(output_tokens as f64 / seconds);
-        self.tokens = self.tokens.saturating_add(output_tokens);
+        self.last = Some(tokens as f64 / seconds);
+        self.tokens = self.tokens.saturating_add(tokens);
         self.seconds += seconds;
         self.responses += 1;
     }
@@ -508,19 +530,38 @@ pub(crate) fn compute_session_stats(
                         "assistant",
                     );
                     // The last response that reported its usage sets the cache rate and speed a
-                    // resumed session opens with.
+                    // resumed session opens with. Failed, aborted, and steered turns are skipped.
                     let output_tokens =
                         usage_count(usage, "output_tokens", "output").unwrap_or_default();
                     let replay = payload.and_then(|payload| payload.get("replay"));
-                    let timing = |key: &str| {
-                        replay
-                            .and_then(|replay| replay.get(key))
-                            .and_then(Value::as_u64)
-                    };
-                    if let Some(duration_ms) = timing("durationMs") {
-                        stats
-                            .token_speed
-                            .add(output_tokens, duration_ms, timing("firstTokenMs"));
+                    let stop_reason = payload
+                        .and_then(|payload| payload.get("stop_reason"))
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            replay
+                                .and_then(|replay| replay.get("stopReason"))
+                                .and_then(Value::as_str)
+                        });
+                    if !matches!(stop_reason, Some("error" | "aborted" | "steered")) {
+                        let timing = |key: &str| {
+                            replay
+                                .and_then(|replay| replay.get(key))
+                                .and_then(Value::as_u64)
+                        };
+                        let duration_ms = timing("durationMs");
+                        let first_token_ms = timing("firstTokenMs");
+                        let writing_ms = timing("writingMs");
+                        let writing_tokens = timing("writingTokens");
+                        if duration_ms.is_some() || writing_ms.is_some() || first_token_ms.is_some()
+                        {
+                            stats.token_speed.add(SavedResponseTiming {
+                                output_tokens,
+                                duration_ms,
+                                first_token_ms,
+                                writing_ms,
+                                writing_tokens,
+                            });
+                        }
                     }
                 }
             }

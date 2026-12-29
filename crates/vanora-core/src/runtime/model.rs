@@ -831,6 +831,8 @@ pub(crate) fn pending_pi_assistant_event_value(
             timestamp,
             duration_ms: None,
             first_token_ms: None,
+            writing_ms: None,
+            writing_tokens: None,
             responses_timing: Vec::new(),
             reasoning_deadline_ms: None,
         },
@@ -1043,10 +1045,18 @@ pub(crate) struct PiAssistantMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     /// When the first token of the response arrived, in milliseconds after the request was sent.
-    /// The rest of `duration_ms` is the time the model spent writing, which is what its token
-    /// speed is measured over. Older sessions have none.
+    /// Older sessions have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token_ms: Option<u64>,
+    /// Active streamed writing time in milliseconds, excluding prefill wait, initial buffered
+    /// bursts, inter-block server/thinking pauses, and post-token teardown or compaction.
+    /// `Some(0)` marks a response whose stream was too short or unstreamed to time so readers do
+    /// not fall back to `duration_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing_ms: Option<u64>,
+    /// Output tokens generated across `writing_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing_tokens: Option<u64>,
     /// Hosted Responses items paired with the number of preceding assistant blocks.
     /// These carry the model's clock across tool calls without exposing local tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2094,6 +2104,8 @@ impl Completion {
             timestamp,
             duration_ms,
             first_token_ms: None,
+            writing_ms: None,
+            writing_tokens: None,
             responses_timing: self.responses_timing.clone(),
             reasoning_deadline_ms: self
                 .responses_timing

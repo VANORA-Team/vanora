@@ -309,10 +309,8 @@ impl IndexedSession {
         if let Some(usage) = parsed.usage {
             let label = parsed.usage_label.as_deref().or(model_label.as_deref());
             add_usage_digest(&mut self.stats, &usage, label, parsed.usage_source);
-            if let Some((output_tokens, duration_ms, first_token_ms)) = parsed.token_speed {
-                self.stats
-                    .token_speed
-                    .add(output_tokens, duration_ms, first_token_ms);
+            if let Some(timing) = parsed.token_speed {
+                self.stats.token_speed.add(timing);
             }
         }
         self.stats.total_messages = self
@@ -1127,7 +1125,7 @@ struct ParsedEntryDigest {
     usage: Option<UsageDigest>,
     usage_label: Option<String>,
     usage_source: &'static str,
-    token_speed: Option<(u64, u64, Option<u64>)>,
+    token_speed: Option<crate::runtime::session_read::SavedResponseTiming>,
     total_messages_delta: usize,
     user_messages_delta: usize,
     assistant_messages_delta: usize,
@@ -1314,12 +1312,20 @@ impl ParsedEntryDigest {
                                     _ => None,
                                 };
                                 let output_tokens = usage.output.unwrap_or_default();
-                                if let Some(duration_ms) = payload.replay.duration_ms {
-                                    out.token_speed = Some((
-                                        output_tokens,
-                                        duration_ms,
-                                        payload.replay.first_token_ms,
-                                    ));
+                                let effective_stop = stop.or(payload.replay.stop_reason.as_deref());
+                                if !matches!(effective_stop, Some("error" | "aborted" | "steered"))
+                                    && (payload.replay.duration_ms.is_some()
+                                        || payload.replay.writing_ms.is_some()
+                                        || payload.replay.first_token_ms.is_some())
+                                {
+                                    out.token_speed =
+                                        Some(crate::runtime::session_read::SavedResponseTiming {
+                                            output_tokens,
+                                            duration_ms: payload.replay.duration_ms,
+                                            first_token_ms: payload.replay.first_token_ms,
+                                            writing_ms: payload.replay.writing_ms,
+                                            writing_tokens: payload.replay.writing_tokens,
+                                        });
                                 }
                                 out.usage = Some(usage);
                                 out.usage_label = replay_label;
@@ -1618,15 +1624,39 @@ impl ParsedEntryDigest {
                                     (!p.is_empty() && !m.is_empty()).then(|| format!("{p}/{m}"))
                                 });
                                 let output_tokens = usage.output.unwrap_or_default();
-                                if let Some(duration_ms) = replay
-                                    .and_then(|r| r.get("durationMs"))
-                                    .and_then(Value::as_u64)
+                                let effective_stop = stop.or_else(|| {
+                                    replay
+                                        .and_then(|r| r.get("stopReason"))
+                                        .and_then(Value::as_str)
+                                });
+                                if !matches!(effective_stop, Some("error" | "aborted" | "steered"))
                                 {
+                                    let duration_ms = replay
+                                        .and_then(|r| r.get("durationMs"))
+                                        .and_then(Value::as_u64);
                                     let first_token_ms = replay
                                         .and_then(|r| r.get("firstTokenMs"))
                                         .and_then(Value::as_u64);
-                                    out.token_speed =
-                                        Some((output_tokens, duration_ms, first_token_ms));
+                                    let writing_ms = replay
+                                        .and_then(|r| r.get("writingMs"))
+                                        .and_then(Value::as_u64);
+                                    let writing_tokens = replay
+                                        .and_then(|r| r.get("writingTokens"))
+                                        .and_then(Value::as_u64);
+                                    if duration_ms.is_some()
+                                        || writing_ms.is_some()
+                                        || first_token_ms.is_some()
+                                    {
+                                        out.token_speed = Some(
+                                            crate::runtime::session_read::SavedResponseTiming {
+                                                output_tokens,
+                                                duration_ms,
+                                                first_token_ms,
+                                                writing_ms,
+                                                writing_tokens,
+                                            },
+                                        );
+                                    }
                                 }
                                 out.usage = Some(usage);
                                 out.usage_label = replay_label;
@@ -1835,6 +1865,7 @@ enum Key {
     Images,
     Author,
     StopReason,
+    StopReasonCamel,
     ResponseId,
     ToolCalls,
     Usage,
@@ -1855,6 +1886,8 @@ enum Key {
     Kind,
     DurationMs,
     FirstTokenMs,
+    WritingMs,
+    WritingTokens,
     InputTokens,
     Input,
     OutputTokens,
@@ -1889,6 +1922,7 @@ impl Pick for Key {
             "images" => Self::Images,
             "author" => Self::Author,
             "stop_reason" => Self::StopReason,
+            "stopReason" => Self::StopReasonCamel,
             "response_id" => Self::ResponseId,
             "tool_calls" => Self::ToolCalls,
             "usage" => Self::Usage,
@@ -1909,6 +1943,8 @@ impl Pick for Key {
             "kind" => Self::Kind,
             "durationMs" => Self::DurationMs,
             "firstTokenMs" => Self::FirstTokenMs,
+            "writingMs" => Self::WritingMs,
+            "writingTokens" => Self::WritingTokens,
             "input_tokens" => Self::InputTokens,
             "input" => Self::Input,
             "output_tokens" => Self::OutputTokens,
@@ -2302,8 +2338,11 @@ struct ReplayDigest {
     touches_files: bool,
     personal_desktop_scope: bool,
     usage: Option<UsageDigest>,
+    stop_reason: Option<String>,
     duration_ms: Option<u64>,
     first_token_ms: Option<u64>,
+    writing_ms: Option<u64>,
+    writing_tokens: Option<u64>,
 }
 impl Pick for ReplayDigest {
     fn object<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
@@ -2344,6 +2383,10 @@ impl Pick for ReplayDigest {
                         r.usage = Some(u);
                     }
                 }
+                Key::StopReasonCamel => {
+                    let Picked(JsonString(v)) = map.next_value::<Picked<JsonString>>()?;
+                    r.stop_reason = v;
+                }
                 Key::DurationMs => {
                     let Picked(JsonU64(v)) = map.next_value::<Picked<JsonU64>>()?;
                     r.duration_ms = v;
@@ -2351,6 +2394,14 @@ impl Pick for ReplayDigest {
                 Key::FirstTokenMs => {
                     let Picked(JsonU64(v)) = map.next_value::<Picked<JsonU64>>()?;
                     r.first_token_ms = v;
+                }
+                Key::WritingMs => {
+                    let Picked(JsonU64(v)) = map.next_value::<Picked<JsonU64>>()?;
+                    r.writing_ms = v;
+                }
+                Key::WritingTokens => {
+                    let Picked(JsonU64(v)) = map.next_value::<Picked<JsonU64>>()?;
+                    r.writing_tokens = v;
                 }
                 _ => {
                     map.next_value::<IgnoredAny>()?;

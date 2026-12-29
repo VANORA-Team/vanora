@@ -47,8 +47,8 @@ use retry::{
 };
 use tool_catalog::search_and_load_tools;
 pub(crate) use turn_output::{
-    StreamedAssistantContent, assistant_message_from_completion, synthetic_interrupted_tool_result,
-    tool_result_message_with_blocks_and_details,
+    ResponseStreamTiming, StreamedAssistantContent, assistant_message_from_completion,
+    synthetic_interrupted_tool_result, tool_result_message_with_blocks_and_details,
 };
 use turn_output::{
     append_message, append_tool_result_message, emit_message_start_end, finish_cancelled,
@@ -1550,10 +1550,11 @@ async fn run_prompt_body(
                 && turn == 1)
                 .then(String::new),
         );
-        // When the first token arrived: the saved response keeps it, so the time the model spent
-        // writing (and its token speed) can be read back from the session.
-        let first_token_at = Mutex::new(None::<Instant>);
-        let request_started = Instant::now();
+        // Tracks TTFT and active writing duration directly on the provider stream so prefill
+        // waits, unstreamed or summarized reasoning, initial buffered bursts, inter-block
+        // pauses, and post-token server work do not distort token speed.
+        let mut request_started = Instant::now();
+        let stream_timing = Mutex::new(ResponseStreamTiming::new(request_started));
         let mut request_clock = GoalWorkClock::new(request_goal_id, request_started);
         let retry_response = RetryResponseObserver::default();
         let mut private_tool_stream_blocks = HashSet::new();
@@ -1671,10 +1672,10 @@ async fn run_prompt_body(
                 Ok(())
             };
             let mut on_text = |text: &str| {
-                first_token_at
+                stream_timing
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get_or_insert_with(Instant::now);
+                    .observe_text(text, Instant::now());
                 streamed_text.push_str(text);
                 if sink_error
                     .lock()
@@ -1741,18 +1742,15 @@ async fn run_prompt_body(
                     flush_sentinel_buffer()?;
                     ensure_message_started()?;
                 }
-                match &event {
-                    AssistantStreamEvent::Start
-                    | AssistantStreamEvent::ReasoningDeadline { .. } => {}
-                    AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
-                        stream_terminal.store(true, Ordering::Relaxed)
-                    }
-                    _ => {
-                        first_token_at
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get_or_insert_with(Instant::now);
-                    }
+                stream_timing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .observe_stream_event(&event, Instant::now());
+                if matches!(
+                    &event,
+                    AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. }
+                ) {
+                    stream_terminal.store(true, Ordering::Relaxed);
                 }
                 let event = match event {
                     AssistantStreamEvent::TextDelta {
@@ -1971,6 +1969,11 @@ async fn run_prompt_body(
                 desktop_accessibility = None;
                 desktop_context_generation = None;
                 retry_response.take();
+                request_started = Instant::now();
+                stream_timing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reset_attempt(request_started);
             }
         };
         // The request may borrow the transcript; release it before the
@@ -2135,23 +2138,10 @@ async fn run_prompt_body(
         if let Some(redactor) = redactor {
             redact_assistant_message_secrets(&mut assistant_message, redactor);
         }
-        if let (
-            Message::Assistant {
-                replay: Some(replay),
-                ..
-            },
-            Some(first_token),
-        ) = (
-            &mut assistant_message,
-            first_token_at
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        ) {
-            let first_token_ms = first_token
-                .saturating_duration_since(request_started)
-                .as_millis();
-            replay.first_token_ms = Some(first_token_ms.min(u128::from(u64::MAX)) as u64);
-        }
+        stream_timing
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .apply_to_message(&mut assistant_message);
         let call_count = tool_calls.len();
         if !steered
             && multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser

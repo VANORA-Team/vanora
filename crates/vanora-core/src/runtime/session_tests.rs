@@ -5400,11 +5400,49 @@ mod session_initialization_tests {
                 json!({"input_tokens": 100, "output_tokens": 300, "cache_read_tokens": 100}),
                 json!({"durationMs": 10_000}),
             ),
-            // 400 tokens written in the 4 s after its first token.
+            // 400 tokens written in the 4 s after its first token (legacy format without writingMs).
             assistant(
                 json!({"input_tokens": 200, "output_tokens": 400, "cache_read_tokens": 800}),
                 json!({"durationMs": 5_000, "firstTokenMs": 1_000}),
             ),
+            // Explicit writing window overrides total duration (e.g. excludes compaction tail).
+            assistant(
+                json!({"input_tokens": 200, "output_tokens": 1_080, "cache_read_tokens": 800}),
+                json!({
+                    "durationMs": 20_000,
+                    "firstTokenMs": 1_500,
+                    "writingMs": 800,
+                    "writingTokens": 80,
+                }),
+            ),
+            // Untimed single-chunk response (`writingMs: 0`) updates TTFT without falling back to
+            // `durationMs - firstTokenMs`.
+            assistant(
+                json!({"input_tokens": 200, "output_tokens": 1_500, "cache_read_tokens": 800}),
+                json!({
+                    "durationMs": 9_750,
+                    "firstTokenMs": 9_500,
+                    "writingMs": 0,
+                    "writingTokens": 0,
+                }),
+            ),
+            // A failed turn with partial usage and duration must not overwrite TTFT or speed.
+            SessionEntry {
+                id: EntryId::new(),
+                parent_id: None,
+                created_at_ms: 0,
+                kind: "message".to_owned(),
+                data: json!({
+                    "type": "assistant",
+                    "payload": {
+                        "text": "",
+                        "tool_calls": [],
+                        "stop_reason": "error",
+                        "usage": {"input_tokens": 200, "output_tokens": 20, "cache_read_tokens": 800},
+                        "replay": {"stopReason": "error", "durationMs": 30_000, "firstTokenMs": 50}
+                    }
+                }),
+            },
             // A failed request reported no usage: the rate and speed above stand.
             assistant(json!(null), json!({"durationMs": 300})),
         ];
@@ -5412,7 +5450,7 @@ mod session_initialization_tests {
             id: SessionId::new(),
             created_at_ms: 0,
             metadata: SessionMetadata::empty(),
-            entries,
+            entries: entries.clone(),
             active_leaf: None,
         };
 
@@ -5420,10 +5458,22 @@ mod session_initialization_tests {
 
         assert_eq!(stats.last_cache_hit_rate, Some(80.0));
         assert_eq!(stats.token_speed.last, Some(100.0));
-        assert_eq!(stats.token_speed.last_first_token_ms, Some(1_000));
-        assert_eq!(stats.token_speed.responses, 2);
-        assert_eq!(stats.token_speed.tokens, 700);
-        assert!((stats.token_speed.seconds - 14.0).abs() < 1e-9);
+        assert_eq!(stats.token_speed.last_first_token_ms, Some(9_500));
+        assert_eq!(stats.token_speed.responses, 3);
+        assert_eq!(stats.token_speed.tokens, 780);
+        assert!((stats.token_speed.seconds - 14.8).abs() < 1e-9);
+
+        // Verify the byte-offset transcript indexer computes identical token_speed stats.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore::from_data_dir(dir.path());
+        let created = store.create(SessionMetadata::empty()).expect("session");
+        for entry in &entries {
+            store
+                .append(created.id, &entry.kind, entry.data.clone())
+                .expect("append entry");
+        }
+        let indexed = store.load_index(created.id).expect("load index");
+        assert_eq!(indexed.stats.token_speed, stats.token_speed);
     }
 
     #[test]

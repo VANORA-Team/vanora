@@ -1,7 +1,7 @@
 //! Transcript records and event output for completed and cancelled turns.
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde_json::Value;
@@ -9,11 +9,294 @@ use serde_json::Value;
 use crate::runtime::{
     AgentEvent, AssistantStreamEvent, ProviderUsage,
     model::{
-        Completion, Message, PiAssistantContent, PiInputContent, PiTextContent, PiThinkingContent,
-        PiToolResultMessage, ToolCall, UserInput, pending_pi_assistant_event_value,
+        Completion, Message, PiAssistantContent, PiInputContent, PiStopReason, PiTextContent,
+        PiThinkingContent, PiToolResultMessage, ToolCall, UserInput,
+        pending_pi_assistant_event_value,
     },
-    provider::ProviderClient,
+    provider::{ProviderClient, estimate},
+    session_read::{MIN_TIMED_RESPONSE_MS, MIN_TIMED_TOKENS},
 };
+
+/// Coalesces chunks unpacked from the same buffered network read into a segment's initial
+/// arrival burst so pre-generated tokens are not credited to the subsequent elapsed window.
+const INITIAL_BURST_WINDOW: Duration = Duration::from_millis(5);
+
+/// When a block has closed and no token arrives for at least this long, start a new writing
+/// segment instead of counting the non-writing server pause as generation time.
+const INTER_BLOCK_PAUSE_SPLIT: Duration = Duration::from_millis(500);
+
+/// Placeholder Bedrock emits once when opaque encrypted reasoning bytes arrive.
+const REDACTED_THINKING_PLACEHOLDER: &str = "[Reasoning redacted]";
+
+#[derive(Clone, Copy, Debug)]
+struct StreamSegment {
+    first_at: Instant,
+    initial_end_at: Instant,
+    last_at: Instant,
+    initial_len: u64,
+    after_len: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StreamWindow {
+    first_at: Option<Instant>,
+    active: Option<StreamSegment>,
+    /// Whether the active block has ended, meaning a long gap before the next token is an
+    /// inter-block pause rather than slow continuous generation inside one block.
+    at_block_boundary: bool,
+    completed_elapsed: Duration,
+    completed_initial_len: u64,
+    completed_after_len: u64,
+}
+
+impl StreamWindow {
+    fn commit_active(&mut self) {
+        if let Some(seg) = self.active.take() {
+            self.completed_elapsed = self
+                .completed_elapsed
+                .saturating_add(seg.last_at.saturating_duration_since(seg.initial_end_at));
+            self.completed_initial_len = self.completed_initial_len.saturating_add(seg.initial_len);
+            self.completed_after_len = self.completed_after_len.saturating_add(seg.after_len);
+        }
+    }
+
+    fn record_chunk(&mut self, len: u64, now: Instant) {
+        if len == 0 {
+            return;
+        }
+        self.first_at.get_or_insert(now);
+        if let Some(seg) = self.active
+            && self.at_block_boundary
+            && now.saturating_duration_since(seg.last_at) >= INTER_BLOCK_PAUSE_SPLIT
+        {
+            self.commit_active();
+        }
+        if let Some(seg) = &mut self.active {
+            if seg.after_len == 0
+                && now.saturating_duration_since(seg.first_at) <= INITIAL_BURST_WINDOW
+            {
+                seg.initial_end_at = now;
+                seg.last_at = now;
+                seg.initial_len = seg.initial_len.saturating_add(len);
+            } else {
+                seg.last_at = now;
+                seg.after_len = seg.after_len.saturating_add(len);
+            }
+        } else {
+            self.active = Some(StreamSegment {
+                first_at: now,
+                initial_end_at: now,
+                last_at: now,
+                initial_len: len,
+                after_len: 0,
+            });
+        }
+        self.at_block_boundary = false;
+    }
+
+    fn mark_block_end(&mut self) {
+        self.at_block_boundary = true;
+    }
+
+    fn interrupt_phase(&mut self) {
+        self.commit_active();
+        self.at_block_boundary = false;
+    }
+
+    fn totals(&self) -> (Duration, u64, u64) {
+        let mut elapsed = self.completed_elapsed;
+        let mut initial_len = self.completed_initial_len;
+        let mut after_len = self.completed_after_len;
+        if let Some(seg) = self.active {
+            elapsed =
+                elapsed.saturating_add(seg.last_at.saturating_duration_since(seg.initial_end_at));
+            initial_len = initial_len.saturating_add(seg.initial_len);
+            after_len = after_len.saturating_add(seg.after_len);
+        }
+        (elapsed, initial_len, after_len)
+    }
+}
+
+/// Measures a provider response's TTFT and active writing window directly on the runtime stream
+/// so prefill waits, unstreamed or summarized reasoning, initial buffered bursts, inter-block
+/// pauses, and post-token server work do not distort token speed.
+#[derive(Clone, Debug)]
+pub(crate) struct ResponseStreamTiming {
+    request_started: Instant,
+    all_stream: StreamWindow,
+    output_stream: StreamWindow,
+    thinking_len: u64,
+}
+
+impl ResponseStreamTiming {
+    pub(crate) fn new(request_started: Instant) -> Self {
+        Self {
+            request_started,
+            all_stream: StreamWindow::default(),
+            output_stream: StreamWindow::default(),
+            thinking_len: 0,
+        }
+    }
+
+    pub(crate) fn reset_attempt(&mut self, request_started: Instant) {
+        *self = Self::new(request_started);
+    }
+
+    pub(crate) fn observe_text(&mut self, text: &str, now: Instant) {
+        if text.is_empty() {
+            return;
+        }
+        let len = estimate::text_length(text);
+        self.all_stream.record_chunk(len, now);
+        self.output_stream.record_chunk(len, now);
+    }
+
+    pub(crate) fn observe_stream_event(&mut self, event: &AssistantStreamEvent, now: Instant) {
+        match event {
+            AssistantStreamEvent::Start => {
+                self.all_stream = StreamWindow::default();
+                self.output_stream = StreamWindow::default();
+                self.thinking_len = 0;
+            }
+            AssistantStreamEvent::ThinkingStart { .. } => {
+                // Opening a reasoning item (such as OpenAI Responses `output_item.added`) emits
+                // no tokens yet, and closes any preceding commentary output segment.
+                self.output_stream.interrupt_phase();
+            }
+            AssistantStreamEvent::ThinkingDelta { delta, .. } => {
+                self.output_stream.interrupt_phase();
+                if delta.is_empty()
+                    || delta == REDACTED_THINKING_PLACEHOLDER
+                    || (self.thinking_len == 0 && delta.trim().is_empty())
+                {
+                    return;
+                }
+                let len = estimate::text_length(delta);
+                self.thinking_len = self.thinking_len.saturating_add(len);
+                self.all_stream.record_chunk(len, now);
+            }
+            AssistantStreamEvent::ThinkingEnd { .. } => {
+                self.all_stream.mark_block_end();
+                self.output_stream.interrupt_phase();
+            }
+            // Visible text already reaches `observe_text` via `on_text`; skip `TextDelta` here
+            // to avoid double-counting streamed chunks.
+            AssistantStreamEvent::TextStart { .. } | AssistantStreamEvent::TextDelta { .. } => {}
+            AssistantStreamEvent::TextEnd { .. } | AssistantStreamEvent::ToolCallEnd { .. } => {
+                self.all_stream.mark_block_end();
+                self.output_stream.mark_block_end();
+            }
+            AssistantStreamEvent::ToolCallStart {
+                name, arguments, ..
+            } => {
+                let len =
+                    estimate::text_length(name).saturating_add(estimate::text_length(arguments));
+                self.all_stream.record_chunk(len, now);
+                self.output_stream.record_chunk(len, now);
+            }
+            AssistantStreamEvent::ToolCallDelta { delta, .. } => {
+                let len = estimate::text_length(delta);
+                self.all_stream.record_chunk(len, now);
+                self.output_stream.record_chunk(len, now);
+            }
+            AssistantStreamEvent::ReasoningDeadline { .. }
+            | AssistantStreamEvent::Done { .. }
+            | AssistantStreamEvent::Error { .. } => {}
+        }
+    }
+
+    pub(crate) fn apply_to_message(&self, message: &mut Message) {
+        let Message::Assistant {
+            replay: Some(replay),
+            ..
+        } = message
+        else {
+            return;
+        };
+        if matches!(
+            replay.stop_reason,
+            PiStopReason::Error
+                | PiStopReason::Aborted
+                | PiStopReason::Steered
+                | PiStopReason::Pending
+        ) {
+            replay.first_token_ms = None;
+            replay.writing_ms = None;
+            replay.writing_tokens = None;
+            return;
+        }
+        replay.first_token_ms = self.all_stream.first_at.map(|first| {
+            first
+                .saturating_duration_since(self.request_started)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64
+        });
+
+        let has_redacted_thinking = replay.content.iter().any(|block| {
+            matches!(block, PiAssistantContent::Thinking(thinking) if thinking.redacted == Some(true))
+        });
+        let reasoning_tokens = replay.usage.reasoning.unwrap_or(0);
+        let estimated_thinking = estimate::estimate_tokens_for_length(self.thinking_len);
+        let summarized_thinking_api = matches!(
+            replay.api.as_str(),
+            "google-generative-ai" | "google-vertex" | "google-interactions"
+        );
+        let unstreamed_or_summarized_thinking = has_redacted_thinking
+            || (reasoning_tokens > 0
+                && (summarized_thinking_api
+                    || estimated_thinking.saturating_mul(4) < reasoning_tokens.saturating_mul(3)));
+        let (window, reported_tokens) = if unstreamed_or_summarized_thinking {
+            (
+                &self.output_stream,
+                replay.usage.output.saturating_sub(reasoning_tokens),
+            )
+        } else {
+            (&self.all_stream, replay.usage.output)
+        };
+
+        let has_any_usage = replay.usage.input > 0
+            || replay.usage.output > 0
+            || replay.usage.cache_read > 0
+            || replay.usage.cache_write > 0;
+        if !has_any_usage {
+            return;
+        }
+
+        let (elapsed, initial_len, after_len) = window.totals();
+        let raw_writing_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+        let total_len = initial_len.saturating_add(after_len);
+        if raw_writing_ms < MIN_TIMED_RESPONSE_MS
+            || after_len == 0
+            || total_len == 0
+            || reported_tokens == 0
+        {
+            replay.writing_ms = Some(0);
+            replay.writing_tokens = Some(0);
+            return;
+        }
+
+        // No byte-level BPE tokenizer can emit more than ~4x `estimate_tokens_for_length` plus
+        // constant message framing for purely streamed text. Exceeding that ceiling indicates
+        // unreported hidden tokens (such as proxies stripping `reasoning_tokens` or Anthropic
+        // `redacted_thinking` without a split), so bound to the streamed text estimate instead.
+        let estimated_total = estimate::estimate_tokens_for_length(total_len);
+        let effective_total =
+            if reported_tokens > estimated_total.saturating_mul(4).saturating_add(16) {
+                estimated_total
+            } else {
+                reported_tokens
+            };
+        let timed_tokens =
+            (effective_total as f64 * (after_len as f64 / total_len as f64)).round() as u64;
+        if timed_tokens < MIN_TIMED_TOKENS {
+            replay.writing_ms = Some(0);
+            replay.writing_tokens = Some(0);
+        } else {
+            replay.writing_ms = Some(raw_writing_ms);
+            replay.writing_tokens = Some(timed_tokens);
+        }
+    }
+}
 
 /// Accumulates streamed thinking and text blocks by provider `content_index` so an aborted or
 /// failed request can still persist what the model already showed to the user.
@@ -657,4 +940,403 @@ where
     persist(&message)?;
     messages.push(message);
     Ok(())
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use crate::runtime::model::{PiAssistantMessage, PiUsage, PiUsageCost};
+    use rstest::rstest;
+
+    fn assistant_message(
+        api: &str,
+        output: u64,
+        reasoning: Option<u64>,
+        stop_reason: PiStopReason,
+        content: Vec<PiAssistantContent>,
+    ) -> Message {
+        Message::Assistant {
+            text: String::new(),
+            tool_calls: Vec::new(),
+            stop_reason: None,
+            usage: None,
+            response_id: None,
+            replay: Some(Box::new(PiAssistantMessage {
+                content,
+                api: api.to_owned(),
+                provider: "test".to_owned(),
+                model: "test-model".to_owned(),
+                response_model: None,
+                response_id: None,
+                provider_thinking_level: None,
+                thinking_level: None,
+                usage: PiUsage {
+                    input: 1_000,
+                    output,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cache_read_unreported: false,
+                    cache_write_unreported: false,
+                    cache_write_1h: None,
+                    reasoning,
+                    total_tokens: 1_000 + output,
+                    cost: PiUsageCost::default(),
+                },
+                stop_reason,
+                error_message: None,
+                diagnostics: Vec::new(),
+                deferred: None,
+                raw_stop_reason: None,
+                end_turn: None,
+                timestamp: 0,
+                duration_ms: Some(30_000),
+                first_token_ms: None,
+                writing_ms: None,
+                writing_tokens: None,
+                responses_timing: Vec::new(),
+                reasoning_deadline_ms: None,
+            })),
+        }
+    }
+
+    fn timing_fields(message: &Message) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let Message::Assistant {
+            replay: Some(replay),
+            ..
+        } = message
+        else {
+            panic!("expected assistant message with replay");
+        };
+        (
+            replay.first_token_ms,
+            replay.writing_ms,
+            replay.writing_tokens,
+        )
+    }
+
+    fn speed_from(message: &Message) -> Option<f64> {
+        let (_, writing_ms, writing_tokens) = timing_fields(message);
+        let ms = writing_ms?;
+        let tokens = writing_tokens?;
+        (ms >= MIN_TIMED_RESPONSE_MS && tokens >= MIN_TIMED_TOKENS)
+            .then(|| tokens as f64 / (ms as f64 / 1_000.0))
+    }
+
+    /// Streams `count` uniform ~1-token chunks (`"tok "` = 4 ASCII chars ≈ 1 token) evenly across
+    /// `start_ms..=start_ms + span_ms`.
+    fn stream_text_chunks(
+        timing: &mut ResponseStreamTiming,
+        base: Instant,
+        start_ms: u64,
+        span_ms: u64,
+        count: usize,
+    ) {
+        let denom = count.saturating_sub(1).max(1) as u64;
+        for idx in 0..count {
+            let offset_ms = start_ms + span_ms * idx as u64 / denom;
+            timing.observe_text("tok ", base + Duration::from_millis(offset_ms));
+        }
+    }
+
+    /// Streams `count` uniform ~1-token thinking deltas evenly across `start_ms..=start_ms + span_ms`.
+    fn stream_thinking_chunks(
+        timing: &mut ResponseStreamTiming,
+        base: Instant,
+        start_ms: u64,
+        span_ms: u64,
+        count: usize,
+    ) {
+        let denom = count.saturating_sub(1).max(1) as u64;
+        for idx in 0..count {
+            let offset_ms = start_ms + span_ms * idx as u64 / denom;
+            timing.observe_stream_event(
+                &AssistantStreamEvent::ThinkingDelta {
+                    content_index: 0,
+                    delta: "rea ".to_owned(),
+                },
+                base + Duration::from_millis(offset_ms),
+            );
+        }
+    }
+
+    #[test]
+    fn early_thinking_start_and_post_token_compaction_do_not_dilute_speed() {
+        let base = Instant::now();
+        let mut timing = ResponseStreamTiming::new(base);
+        timing.observe_stream_event(
+            &AssistantStreamEvent::Start,
+            base + Duration::from_millis(50),
+        );
+        // OpenAI/Codex emits ThinkingStart immediately before prefill completes.
+        timing.observe_stream_event(
+            &AssistantStreamEvent::ThinkingStart { content_index: 0 },
+            base + Duration::from_millis(200),
+        );
+        timing.observe_stream_event(
+            &AssistantStreamEvent::TextStart { content_index: 1 },
+            base + Duration::from_millis(14_900),
+        );
+        // 101 tokens stream evenly over 1,000 ms after a 15 s prefill wait, followed by a 12 s
+        // inline compaction tail before `apply_to_message` runs.
+        stream_text_chunks(&mut timing, base, 15_000, 1_000, 101);
+        timing.observe_stream_event(
+            &AssistantStreamEvent::TextEnd {
+                content_index: 1,
+                content: String::new(),
+            },
+            base + Duration::from_millis(16_010),
+        );
+
+        let mut msg = assistant_message(
+            "openai-codex-responses",
+            101,
+            Some(0),
+            PiStopReason::Stop,
+            Vec::new(),
+        );
+        timing.apply_to_message(&mut msg);
+
+        let (first_token_ms, writing_ms, writing_tokens) = timing_fields(&msg);
+        assert_eq!(first_token_ms, Some(15_000));
+        assert_eq!(writing_ms, Some(1_000));
+        assert_eq!(writing_tokens, Some(100));
+        let speed = speed_from(&msg).expect("timed speed");
+        assert!((98.0..=102.0).contains(&speed), "{speed}");
+    }
+
+    #[rstest]
+    #[case::codex_summarized_reasoning("openai-codex-responses", true)]
+    #[case::google_thought_summary("google-generative-ai", true)]
+    #[case::completions_silent_reasoning("openai-completions", false)]
+    fn unstreamed_or_summarized_reasoning_does_not_spike_token_speed(
+        #[case] api: &str,
+        #[case] emit_summary: bool,
+    ) {
+        let base = Instant::now();
+        let mut timing = ResponseStreamTiming::new(base);
+        timing.observe_stream_event(
+            &AssistantStreamEvent::Start,
+            base + Duration::from_millis(20),
+        );
+        if emit_summary {
+            // A short 40-token summary arrives near the end of 8 s of hidden reasoning.
+            timing.observe_stream_event(
+                &AssistantStreamEvent::ThinkingStart { content_index: 0 },
+                base + Duration::from_millis(200),
+            );
+            stream_thinking_chunks(&mut timing, base, 7_900, 100, 40);
+            timing.observe_stream_event(
+                &AssistantStreamEvent::ThinkingEnd {
+                    content_index: 0,
+                    content: String::new(),
+                },
+                base + Duration::from_millis(8_000),
+            );
+        }
+        // 61 non-reasoning tokens stream over 600 ms (true writing speed = 100 tok/s).
+        stream_text_chunks(&mut timing, base, 8_050, 600, 61);
+
+        let mut msg = assistant_message(api, 1_261, Some(1_200), PiStopReason::Stop, Vec::new());
+        timing.apply_to_message(&mut msg);
+
+        let speed = speed_from(&msg).expect("output stream is timed");
+        assert!(
+            (95.0..=105.0).contains(&speed),
+            "api={api} emit_summary={emit_summary} speed={speed}"
+        );
+    }
+
+    #[rstest]
+    #[case::anthropic_raw_thinking("anthropic-messages", None)]
+    #[case::completions_raw_reasoning("openai-completions", Some(800))]
+    fn raw_streamed_reasoning_times_the_full_stream(
+        #[case] api: &str,
+        #[case] reasoning_tokens: Option<u64>,
+    ) {
+        let base = Instant::now();
+        let mut timing = ResponseStreamTiming::new(base);
+        timing.observe_stream_event(
+            &AssistantStreamEvent::Start,
+            base + Duration::from_millis(50),
+        );
+        // 800 raw thinking tokens over 8 s + 100 visible text tokens over 1 s = 900 tok / 9 s.
+        stream_thinking_chunks(&mut timing, base, 1_000, 8_000, 800);
+        stream_text_chunks(&mut timing, base, 9_010, 990, 100);
+
+        let mut msg = assistant_message(api, 900, reasoning_tokens, PiStopReason::Stop, Vec::new());
+        timing.apply_to_message(&mut msg);
+
+        let speed = speed_from(&msg).expect("full raw stream is timed");
+        assert!((95.0..=105.0).contains(&speed), "api={api} speed={speed}");
+    }
+
+    #[test]
+    fn interleaved_preamble_reasoning_pause_and_tool_call_excludes_hidden_thinking_gap() {
+        let base = Instant::now();
+        let mut timing = ResponseStreamTiming::new(base);
+        timing.observe_stream_event(
+            &AssistantStreamEvent::Start,
+            base + Duration::from_millis(20),
+        );
+        // Commentary preamble: 21 tokens over 200 ms.
+        stream_text_chunks(&mut timing, base, 1_000, 200, 21);
+        timing.observe_stream_event(
+            &AssistantStreamEvent::TextEnd {
+                content_index: 0,
+                content: String::new(),
+            },
+            base + Duration::from_millis(1_200),
+        );
+        // 12 seconds of hidden reasoning (1,000 reasoning tokens).
+        timing.observe_stream_event(
+            &AssistantStreamEvent::ThinkingStart { content_index: 1 },
+            base + Duration::from_millis(1_210),
+        );
+        timing.observe_stream_event(
+            &AssistantStreamEvent::ThinkingEnd {
+                content_index: 1,
+                content: String::new(),
+            },
+            base + Duration::from_millis(13_200),
+        );
+        // Tool call: 41 tokens streamed over 400 ms.
+        timing.observe_stream_event(
+            &AssistantStreamEvent::ToolCallStart {
+                content_index: 2,
+                id: "call_1".to_owned(),
+                name: "read".to_owned(),
+                arguments: String::new(),
+            },
+            base + Duration::from_millis(13_200),
+        );
+        for idx in 1..=40 {
+            timing.observe_stream_event(
+                &AssistantStreamEvent::ToolCallDelta {
+                    content_index: 2,
+                    delta: "arg ".to_owned(),
+                },
+                base + Duration::from_millis(13_200 + idx * 10),
+            );
+        }
+
+        let mut msg = assistant_message(
+            "openai-codex-responses",
+            1_062,
+            Some(1_000),
+            PiStopReason::ToolUse,
+            Vec::new(),
+        );
+        timing.apply_to_message(&mut msg);
+
+        let (_, writing_ms, _) = timing_fields(&msg);
+        assert_eq!(writing_ms, Some(600));
+        let speed = speed_from(&msg).expect("combined output segments are timed");
+        assert!((92.0..=105.0).contains(&speed), "{speed}");
+    }
+
+    #[test]
+    fn single_chunk_initial_burst_and_stripped_reasoning_do_not_spike_speed() {
+        let base = Instant::now();
+
+        // 1. Single-chunk 1,500-token tool call (e.g. Google functionCall) is marked untimed.
+        let mut single_chunk = ResponseStreamTiming::new(base);
+        single_chunk.observe_stream_event(&AssistantStreamEvent::Start, base);
+        single_chunk.observe_stream_event(
+            &AssistantStreamEvent::ToolCallStart {
+                content_index: 0,
+                id: "call_g".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: String::new(),
+            },
+            base + Duration::from_millis(9_500),
+        );
+        single_chunk.observe_stream_event(
+            &AssistantStreamEvent::ToolCallDelta {
+                content_index: 0,
+                delta: "a".repeat(5_250),
+            },
+            base + Duration::from_millis(9_500),
+        );
+        let mut single_msg = assistant_message(
+            "google-generative-ai",
+            1_500,
+            Some(0),
+            PiStopReason::ToolUse,
+            Vec::new(),
+        );
+        single_chunk.apply_to_message(&mut single_msg);
+        assert_eq!(timing_fields(&single_msg), (Some(9_500), Some(0), Some(0)));
+        assert_eq!(speed_from(&single_msg), None);
+
+        // 2. Proxy initial burst (400 tokens in one read at t=4s) + 30 streamed tokens over 300ms.
+        let mut burst = ResponseStreamTiming::new(base);
+        burst.observe_stream_event(&AssistantStreamEvent::Start, base);
+        burst.observe_text(&"tok ".repeat(400), base + Duration::from_millis(4_000));
+        stream_text_chunks(&mut burst, base, 4_010, 290, 30);
+        let mut burst_msg = assistant_message(
+            "openai-completions",
+            430,
+            Some(0),
+            PiStopReason::Stop,
+            Vec::new(),
+        );
+        burst.apply_to_message(&mut burst_msg);
+        let burst_speed = speed_from(&burst_msg).expect("post-burst tokens are timed");
+        assert!(
+            (90.0..=110.0).contains(&burst_speed),
+            "post-burst speed should reflect only the 30 streamed tokens: {burst_speed}"
+        );
+
+        // 3. Proxy stripping `reasoning_tokens` (`reasoning = 0` while billing 1,200 hidden tokens)
+        //    is bounded by the byte-BPE ceiling to the streamed text estimate.
+        let mut stripped = ResponseStreamTiming::new(base);
+        stripped.observe_stream_event(&AssistantStreamEvent::Start, base);
+        stream_text_chunks(&mut stripped, base, 8_000, 400, 41);
+        let mut stripped_msg = assistant_message(
+            "openai-completions",
+            1_241,
+            Some(0),
+            PiStopReason::Stop,
+            Vec::new(),
+        );
+        stripped.apply_to_message(&mut stripped_msg);
+        let stripped_speed = speed_from(&stripped_msg).expect("bounded streamed estimate");
+        assert!(
+            (85.0..=125.0).contains(&stripped_speed),
+            "unreported hidden reasoning must not inflate speed: {stripped_speed}"
+        );
+    }
+
+    #[test]
+    fn slow_single_block_stream_is_not_split_and_failed_turns_clear_timing() {
+        let base = Instant::now();
+        let mut slow = ResponseStreamTiming::new(base);
+        slow.observe_stream_event(&AssistantStreamEvent::Start, base);
+        // 30 tokens arriving at 1.5 tok/s (every 667 ms > INTER_BLOCK_PAUSE_SPLIT) inside one
+        // continuous open text block must not be split into segments.
+        for idx in 0..30_u64 {
+            slow.observe_text("tok ", base + Duration::from_millis(1_000 + idx * 667));
+        }
+        let mut slow_msg = assistant_message(
+            "openai-completions",
+            30,
+            Some(0),
+            PiStopReason::Stop,
+            Vec::new(),
+        );
+        slow.apply_to_message(&mut slow_msg);
+        let slow_speed = speed_from(&slow_msg).expect("slow stream is timed");
+        assert!((1.3..=1.7).contains(&slow_speed), "{slow_speed}");
+
+        for stop_reason in [
+            PiStopReason::Error,
+            PiStopReason::Aborted,
+            PiStopReason::Steered,
+        ] {
+            let mut failed =
+                assistant_message("openai-completions", 30, Some(0), stop_reason, Vec::new());
+            slow.apply_to_message(&mut failed);
+            assert_eq!(timing_fields(&failed), (None, None, None));
+        }
+    }
 }

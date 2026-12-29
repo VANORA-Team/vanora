@@ -412,19 +412,32 @@ impl Runtime {
             &mut options,
         );
         let started = Instant::now();
+        let stream_timing = std::sync::Mutex::new(agent::ResponseStreamTiming::new(started));
         let mut streamed_text = String::new();
         let mut aborted = false;
         let completion = {
             let mut on_text = |text: &str| {
+                stream_timing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .observe_text(text, Instant::now());
                 streamed_text.push_str(text);
                 Ok(())
             };
-            let completion = state.provider.complete(
+            let mut on_stream_event = |event| {
+                stream_timing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .observe_stream_event(&event, Instant::now());
+                Ok(())
+            };
+            let completion = state.provider.complete_with_stream_events(
                 &messages,
                 &system_prompt,
                 &tool_specs.specs,
                 &options,
                 &mut on_text,
+                &mut on_stream_event,
             );
             tokio::pin!(completion);
             tokio::select! {
@@ -489,6 +502,10 @@ impl Runtime {
         {
             replay.reasoning_deadline_ms = replay.reasoning_deadline_ms.or(client_deadline);
         }
+        stream_timing
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .apply_to_message(&mut message);
         let entry = EntryDraft {
             kind: AGENT_MESSAGE_ENTRY_KIND.to_owned(),
             model: Some(vec![serde_json::to_value(&message)?]),
