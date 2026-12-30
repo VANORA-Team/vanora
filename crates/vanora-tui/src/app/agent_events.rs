@@ -134,10 +134,16 @@ const MIN_TIMED_TOKENS: u64 = vanora_core::runtime::MIN_TIMED_TOKENS;
 pub(crate) struct TokenSpeed {
     /// When the current model request started waiting for its first token.
     request_started_at: Option<Instant>,
+    /// Whether the response stream has already opened, so mid-stream context updates cannot reset
+    /// `request_started_at`.
+    stream_started: bool,
     /// When the response streaming now sent its first token.
     first_token_at: Option<Instant>,
     /// Time to first token measured for the response currently streaming, committed when it ends.
     pending_first_token_ms: Option<u64>,
+    /// Saved `last` value before an in-process `AssistantStreamEvent::Done` tentatively updated
+    /// it, restored if the subsequent `MessageEnd` reports an untimed authoritative window.
+    pre_done_last: Option<Option<f64>>,
     /// The last completed response's time to first token, in milliseconds.
     pub(crate) last_first_token_ms: Option<u64>,
     /// The last timed response's speed.
@@ -148,14 +154,19 @@ impl TokenSpeed {
     /// A new model turn starts waiting for the provider's first token.
     pub(crate) fn begin_request(&mut self, now: Instant) {
         self.request_started_at = Some(now);
+        self.stream_started = false;
         self.first_token_at = None;
         self.pending_first_token_ms = None;
+        self.pre_done_last = None;
     }
 
     /// Refines the request start timestamp right as the runtime dispatches the provider request,
-    /// after any pre-turn hooks complete and before the first token arrives.
+    /// after any pre-turn hooks complete and before the response stream opens.
     pub(crate) fn mark_request_dispatched(&mut self, now: Instant) {
-        if self.request_started_at.is_some() && self.first_token_at.is_none() {
+        if self.request_started_at.is_some()
+            && !self.stream_started
+            && self.first_token_at.is_none()
+        {
             self.request_started_at = Some(now);
         }
     }
@@ -163,8 +174,10 @@ impl TokenSpeed {
     /// A new response stream begins; its writing clock starts with its first token without
     /// discarding the earlier request-start timestamp used to measure TTFT.
     pub(crate) fn start(&mut self) {
+        self.stream_started = true;
         self.first_token_at = None;
         self.pending_first_token_ms = None;
+        self.pre_done_last = None;
     }
 
     /// The stream sent content at `now`; the first time, the writing clock starts and live TTFT is
@@ -196,14 +209,17 @@ impl TokenSpeed {
     /// preserving the last completed response's TTFT and writing speed.
     pub(crate) fn abort(&mut self) {
         self.request_started_at = None;
+        self.stream_started = false;
         self.first_token_at = None;
         self.pending_first_token_ms = None;
+        self.pre_done_last = None;
     }
 
     /// The stream ended at `now` with `output_tokens` written: the response is timed when it
     /// streamed long enough and wrote enough tokens to time.
     pub(crate) fn finish(&mut self, output_tokens: u64, now: Instant) {
         self.request_started_at = None;
+        self.stream_started = false;
         if let Some(ms) = self.pending_first_token_ms.take() {
             self.last_first_token_ms = Some(ms);
         }
@@ -217,6 +233,14 @@ impl TokenSpeed {
         self.last = Some(output_tokens as f64 / elapsed.as_secs_f64());
     }
 
+    /// Tentatively times an in-process `AssistantStreamEvent::Done`, remembering the prior speed
+    /// so a following `MessageEnd` with an authoritative untimed window can restore it.
+    pub(crate) fn finish_stream_done(&mut self, output_tokens: u64, now: Instant) {
+        let prior = self.last;
+        self.finish(output_tokens, now);
+        self.pre_done_last = Some(prior);
+    }
+
     /// Commits a completed response's TTFT and speed from the Core's authoritative timing when
     /// present, falling back to the local stream clock only for callers that report no writing
     /// window.
@@ -228,6 +252,8 @@ impl TokenSpeed {
         has_usage: bool,
         now: Instant,
     ) {
+        self.stream_started = false;
+        let prior_last = self.pre_done_last.take();
         if reported_first_token_ms.is_some() || has_usage {
             self.commit_first_token_ms(reported_first_token_ms);
         } else {
@@ -240,6 +266,8 @@ impl TokenSpeed {
                 && Duration::from_millis(writing_ms) >= MIN_TIMED_STREAM
             {
                 self.last = Some(writing_tokens as f64 / (writing_ms as f64 / 1_000.0));
+            } else if let Some(prior) = prior_last {
+                self.last = prior;
             }
             return;
         }
@@ -1147,7 +1175,7 @@ impl App {
                     } else {
                         usage.output_tokens
                     };
-                    self.token_speed.finish(tokens, now);
+                    self.token_speed.finish_stream_done(tokens, now);
                 }
             }
             AssistantStreamEvent::TextDelta { delta, .. } if !delta.is_empty() => {

@@ -501,13 +501,41 @@ fn each_finished_response_updates_the_token_speed() {
     assert_eq!(app.token_speed.last, Some(90.0));
     assert_eq!(app.token_speed.last_first_token_ms, Some(900));
 
-    // An untimed response (`writingMs: 0`) preserves the previous speed while updating TTFT.
+    // An untimed response (`writingMs: 0`) preserves the previous speed while updating TTFT,
+    // even if an in-process `AssistantStreamEvent::Done` tentatively updated the local clock
+    // before `MessageEnd`, and mid-stream `ContextUsage` after `MessageStart` must not reset the
+    // request-start timestamp for live TTFT.
+    let live_first_token = Instant::now() - std::time::Duration::from_secs(1);
     app.handle_agent_event(AgentEvent::TurnStart { turn: 3 });
+    app.token_speed
+        .begin_request(live_first_token - std::time::Duration::from_secs(5));
     app.handle_agent_event(AgentEvent::MessageStart {
         message: json!({"role": "assistant", "content": []}),
     });
-    app.token_speed
-        .first_token(Instant::now() - std::time::Duration::from_secs(1));
+    app.handle_agent_event(AgentEvent::ContextUsage {
+        tokens: 1_500,
+        context_window: 100_000,
+    });
+    app.token_speed.first_token(live_first_token);
+    assert_eq!(
+        app.token_speed.displayed_first_token_ms(),
+        Some(5_000),
+        "mid-stream ContextUsage after MessageStart must not reset live TTFT start"
+    );
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: vanora_core::runtime::AssistantStreamEvent::Done {
+            stop_reason: Some("stop".to_owned()),
+            usage: Some(vanora_core::runtime::ProviderUsage {
+                input_tokens: 1_000,
+                output_tokens: 1_500,
+                ..Default::default()
+            }),
+        },
+    });
+    assert!(
+        app.token_speed.last.is_some_and(|speed| speed > 1_000.0),
+        "Done tentatively updates the local fallback clock before MessageEnd arrives"
+    );
     app.handle_agent_event(AgentEvent::MessageEnd {
         message: json!({
             "role": "assistant",
