@@ -117,6 +117,29 @@ impl StreamWindow {
     }
 }
 
+fn responses_has_raw_reasoning_content(content: &[PiAssistantContent]) -> bool {
+    content.iter().any(|block| {
+        let PiAssistantContent::Thinking(thinking) = block else {
+            return false;
+        };
+        let Some(signature) = thinking.thinking_signature.as_deref() else {
+            return false;
+        };
+        serde_json::from_str::<Value>(signature)
+            .ok()
+            .and_then(|item| {
+                item.get("content").and_then(Value::as_array).map(|parts| {
+                    parts.iter().any(|part| {
+                        part.get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.is_empty())
+                    })
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
 /// Measures a provider response's TTFT and active writing window directly on the runtime stream
 /// so prefill waits, unstreamed or summarized reasoning, initial buffered bursts, inter-block
 /// pauses, and post-token server work do not distort token speed.
@@ -205,7 +228,7 @@ impl ResponseStreamTiming {
         }
     }
 
-    pub(crate) fn apply_to_message(&self, message: &mut Message) {
+    pub(crate) fn apply_to_message(&self, message: &mut Message, steered: bool) {
         let Message::Assistant {
             replay: Some(replay),
             ..
@@ -225,6 +248,15 @@ impl ResponseStreamTiming {
             replay.writing_tokens = None;
             return;
         }
+        // A steered WebSocket response that drained a settled prefix still has `Stop` or
+        // `ToolUse`, while `stream_timing` observed discarded draft tokens. Mark it explicitly
+        // untimed (`Some(0)`) so readers do not fall back to `duration_ms`.
+        if steered {
+            replay.first_token_ms = None;
+            replay.writing_ms = Some(0);
+            replay.writing_tokens = Some(0);
+            return;
+        }
         replay.first_token_ms = self.all_stream.first_at.map(|first| {
             first
                 .saturating_duration_since(self.request_started)
@@ -237,14 +269,17 @@ impl ResponseStreamTiming {
         });
         let reasoning_tokens = replay.usage.reasoning.unwrap_or(0);
         let estimated_thinking = estimate::estimate_tokens_for_length(self.thinking_len);
-        let summarized_thinking_api = matches!(
-            replay.api.as_str(),
-            "google-generative-ai" | "google-vertex" | "google-interactions"
-        );
+        let summarized_thinking_api = match replay.api.as_str() {
+            "google-generative-ai" | "google-vertex" | "google-interactions" => true,
+            "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => {
+                !responses_has_raw_reasoning_content(&replay.content)
+            }
+            _ => false,
+        };
         let unstreamed_or_summarized_thinking = has_redacted_thinking
             || (reasoning_tokens > 0
                 && (summarized_thinking_api
-                    || estimated_thinking.saturating_mul(4) < reasoning_tokens.saturating_mul(3)));
+                    || estimated_thinking.saturating_mul(2) < reasoning_tokens));
         let (window, reported_tokens) = if unstreamed_or_summarized_thinking {
             (
                 &self.output_stream,
@@ -1094,7 +1129,7 @@ mod timing_tests {
             PiStopReason::Stop,
             Vec::new(),
         );
-        timing.apply_to_message(&mut msg);
+        timing.apply_to_message(&mut msg, false);
 
         let (first_token_ms, writing_ms, writing_tokens) = timing_fields(&msg);
         assert_eq!(first_token_ms, Some(15_000));
@@ -1137,13 +1172,83 @@ mod timing_tests {
         stream_text_chunks(&mut timing, base, 8_050, 600, 61);
 
         let mut msg = assistant_message(api, 1_261, Some(1_200), PiStopReason::Stop, Vec::new());
-        timing.apply_to_message(&mut msg);
+        timing.apply_to_message(&mut msg, false);
 
         let speed = speed_from(&msg).expect("output stream is timed");
         assert!(
             (95.0..=105.0).contains(&speed),
             "api={api} emit_summary={emit_summary} speed={speed}"
         );
+    }
+
+    #[test]
+    fn short_responses_reasoning_with_verbose_summary_still_times_output_stream() {
+        let base = Instant::now();
+        let mut timing = ResponseStreamTiming::new(base);
+        timing.observe_stream_event(
+            &AssistantStreamEvent::Start,
+            base + Duration::from_millis(20),
+        );
+        timing.observe_stream_event(
+            &AssistantStreamEvent::ThinkingStart { content_index: 0 },
+            base + Duration::from_millis(100),
+        );
+        // Verbose 60-token summary arrives in 100 ms after 64 hidden reasoning tokens.
+        stream_thinking_chunks(&mut timing, base, 1_100, 100, 60);
+        timing.observe_stream_event(
+            &AssistantStreamEvent::ThinkingEnd {
+                content_index: 0,
+                content: String::new(),
+            },
+            base + Duration::from_millis(1_200),
+        );
+        // 31 visible tokens stream over 300 ms (true speed = 100 tok/s).
+        stream_text_chunks(&mut timing, base, 1_250, 300, 31);
+
+        let mut msg = assistant_message(
+            "openai-codex-responses",
+            95,
+            Some(64),
+            PiStopReason::Stop,
+            vec![PiAssistantContent::Thinking(PiThinkingContent {
+                thinking: "verbose summary".to_owned(),
+                thinking_signature: Some(
+                    r#"{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"verbose summary"}]}"#
+                        .to_owned(),
+                ),
+                redacted: None,
+            })],
+        );
+        timing.apply_to_message(&mut msg, false);
+
+        let speed = speed_from(&msg).expect("output stream is timed");
+        assert!((95.0..=105.0).contains(&speed), "{speed}");
+    }
+
+    #[test]
+    fn dense_symbol_raw_reasoning_on_completions_stays_classified_as_raw() {
+        let base = Instant::now();
+        let mut timing = ResponseStreamTiming::new(base);
+        timing.observe_stream_event(
+            &AssistantStreamEvent::Start,
+            base + Duration::from_millis(20),
+        );
+        // 500 estimated tokens of symbol-dense math/code raw `reasoning_content` over 8 s
+        // corresponding to 800 BPE reasoning tokens, followed by a tiny 5-token answer.
+        stream_thinking_chunks(&mut timing, base, 1_000, 8_000, 500);
+        stream_text_chunks(&mut timing, base, 9_010, 40, 5);
+
+        let mut msg = assistant_message(
+            "openai-completions",
+            805,
+            Some(800),
+            PiStopReason::Stop,
+            Vec::new(),
+        );
+        timing.apply_to_message(&mut msg, false);
+
+        let speed = speed_from(&msg).expect("dense raw reasoning is timed on full stream");
+        assert!((95.0..=105.0).contains(&speed), "{speed}");
     }
 
     #[rstest]
@@ -1164,7 +1269,7 @@ mod timing_tests {
         stream_text_chunks(&mut timing, base, 9_010, 990, 100);
 
         let mut msg = assistant_message(api, 900, reasoning_tokens, PiStopReason::Stop, Vec::new());
-        timing.apply_to_message(&mut msg);
+        timing.apply_to_message(&mut msg, false);
 
         let speed = speed_from(&msg).expect("full raw stream is timed");
         assert!((95.0..=105.0).contains(&speed), "api={api} speed={speed}");
@@ -1226,7 +1331,7 @@ mod timing_tests {
             PiStopReason::ToolUse,
             Vec::new(),
         );
-        timing.apply_to_message(&mut msg);
+        timing.apply_to_message(&mut msg, false);
 
         let (_, writing_ms, _) = timing_fields(&msg);
         assert_eq!(writing_ms, Some(600));
@@ -1264,7 +1369,7 @@ mod timing_tests {
             PiStopReason::ToolUse,
             Vec::new(),
         );
-        single_chunk.apply_to_message(&mut single_msg);
+        single_chunk.apply_to_message(&mut single_msg, false);
         assert_eq!(timing_fields(&single_msg), (Some(9_500), Some(0), Some(0)));
         assert_eq!(speed_from(&single_msg), None);
 
@@ -1280,7 +1385,7 @@ mod timing_tests {
             PiStopReason::Stop,
             Vec::new(),
         );
-        burst.apply_to_message(&mut burst_msg);
+        burst.apply_to_message(&mut burst_msg, false);
         let burst_speed = speed_from(&burst_msg).expect("post-burst tokens are timed");
         assert!(
             (90.0..=110.0).contains(&burst_speed),
@@ -1299,7 +1404,7 @@ mod timing_tests {
             PiStopReason::Stop,
             Vec::new(),
         );
-        stripped.apply_to_message(&mut stripped_msg);
+        stripped.apply_to_message(&mut stripped_msg, false);
         let stripped_speed = speed_from(&stripped_msg).expect("bounded streamed estimate");
         assert!(
             (85.0..=125.0).contains(&stripped_speed),
@@ -1324,7 +1429,7 @@ mod timing_tests {
             PiStopReason::Stop,
             Vec::new(),
         );
-        slow.apply_to_message(&mut slow_msg);
+        slow.apply_to_message(&mut slow_msg, false);
         let slow_speed = speed_from(&slow_msg).expect("slow stream is timed");
         assert!((1.3..=1.7).contains(&slow_speed), "{slow_speed}");
 
@@ -1335,8 +1440,22 @@ mod timing_tests {
         ] {
             let mut failed =
                 assistant_message("openai-completions", 30, Some(0), stop_reason, Vec::new());
-            slow.apply_to_message(&mut failed);
+            slow.apply_to_message(&mut failed, false);
             assert_eq!(timing_fields(&failed), (None, None, None));
         }
+
+        // A steered WebSocket turn that drained a settled prefix (`Stop`) marks itself explicitly
+        // untimed (`Some(0)`) so readers neither pair discarded draft deltas nor fall back to
+        // `duration_ms`.
+        let mut drained_steered = assistant_message(
+            "openai-codex-responses",
+            30,
+            Some(0),
+            PiStopReason::Stop,
+            Vec::new(),
+        );
+        slow.apply_to_message(&mut drained_steered, true);
+        assert_eq!(timing_fields(&drained_steered), (None, Some(0), Some(0)));
+        assert_eq!(speed_from(&drained_steered), None);
     }
 }

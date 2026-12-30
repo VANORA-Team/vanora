@@ -2141,7 +2141,7 @@ async fn run_prompt_body(
         stream_timing
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .apply_to_message(&mut assistant_message);
+            .apply_to_message(&mut assistant_message, steered);
         let call_count = tool_calls.len();
         if !steered
             && multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser

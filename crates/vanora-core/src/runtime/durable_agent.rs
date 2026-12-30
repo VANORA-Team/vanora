@@ -505,7 +505,7 @@ impl Runtime {
         stream_timing
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .apply_to_message(&mut message);
+            .apply_to_message(&mut message, false);
         let entry = EntryDraft {
             kind: AGENT_MESSAGE_ENTRY_KIND.to_owned(),
             model: Some(vec![serde_json::to_value(&message)?]),
