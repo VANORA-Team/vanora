@@ -66,13 +66,17 @@ pub fn inspect(path: &Path) -> Existing {
         }
     };
     existing.exists = true;
-    let value = match serde_json::from_slice::<Value>(&bytes) {
+    let mut value = match serde_json::from_slice::<Value>(&bytes) {
         Ok(value) => value,
         Err(error) => {
             existing.problem = Some(format!("it is not valid JSON: {error}"));
             return existing;
         }
     };
+    if let Err(error) = crate::im::config::decrypt_im_value_from_disk(&path, &mut value) {
+        existing.problem = Some(format!("cannot unlock credentials: {error:#}"));
+        return existing;
+    }
     existing.owners = value["owners"]
         .as_array()
         .into_iter()
@@ -308,9 +312,14 @@ pub fn save_managed(path: &Path, plan: &SetupPlan) -> Result<Saved> {
 fn save_plan(path: &Path, plan: &SetupPlan, managed: bool) -> Result<Saved> {
     let path = crate::im::config::expand_home(path);
     let existing = match fs::read(&path) {
-        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes).with_context(|| {
-            format!("{} is not valid JSON; fix or move it first", path.display())
-        })?),
+        Ok(bytes) => {
+            let mut value = serde_json::from_slice::<Value>(&bytes).with_context(|| {
+                format!("{} is not valid JSON; fix or move it first", path.display())
+            })?;
+            crate::im::config::decrypt_im_value_from_disk(&path, &mut value)
+                .with_context(|| format!("unlock {}", path.display()))?;
+            Some(value)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
@@ -350,6 +359,8 @@ fn account<'a>(config: &'a mut Value, name: &str) -> Result<&'a mut Value> {
 pub fn set_managed_enabled(path: &Path, name: &str, enabled: bool) -> Result<()> {
     let path = crate::im::config::expand_home(path);
     let mut value: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    crate::im::config::decrypt_im_value_from_disk(&path, &mut value)
+        .with_context(|| format!("unlock {}", path.display()))?;
     let entry = account(&mut value, name)?;
     entry["managed"] = Value::Bool(true);
     entry["enabled"] = Value::Bool(enabled);
@@ -384,6 +395,8 @@ impl ImConfig {
         };
         let mut updated: Value = serde_json::from_slice(&original)
             .with_context(|| format!("decode {}", path.display()))?;
+        crate::im::config::decrypt_im_value_from_disk(&path, &mut updated)
+            .with_context(|| format!("unlock {}", path.display()))?;
         let mut pending: BTreeSet<_> = channels.iter().map(String::as_str).collect();
         let mut changed = false;
         for channel in updated
@@ -459,7 +472,10 @@ fn write_config(path: &Path, value: &Value, created: bool) -> Result<Option<Path
         write_private(parent, &backup, &previous)?;
         Some(backup)
     };
-    let mut bytes = serde_json::to_vec_pretty(value).context("serialize the configuration")?;
+    let disk_value = crate::im::config::encrypt_im_value_for_disk(path, value)
+        .with_context(|| format!("encrypt credentials for {}", path.display()))?;
+    let mut bytes =
+        serde_json::to_vec_pretty(&disk_value).context("serialize the configuration")?;
     bytes.push(b'\n');
     write_private(parent, path, &bytes)?;
     Ok(backup)
@@ -640,5 +656,85 @@ mod tests {
         save(&path, &telegram_plan(SecretStorage::ConfigFile)).expect_err("broken file");
         assert_eq!(fs::read_to_string(&path).expect("read"), "{ not json");
         assert!(!inspect(&directory.path().join("missing.json")).exists);
+    }
+
+    #[test]
+    fn encrypted_im_secrets_keep_non_secret_fields_readable_and_report_locked_vault() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("im.json");
+        let _vault = crate::secret_vault::set_test_vault_key(directory.path(), Some([0x7Cu8; 32]));
+
+        let plan = SetupPlan {
+            platform: platform("lark").expect("lark"),
+            values: BTreeMap::from([
+                ("FEISHU_APP_ID".to_owned(), "cli_public_id".to_owned()),
+                (
+                    "FEISHU_APP_SECRET".to_owned(),
+                    "feishu-app-secret".to_owned(),
+                ),
+                (
+                    "FEISHU_ENCRYPT_KEY".to_owned(),
+                    "feishu-encrypt-secret".to_owned(),
+                ),
+            ]),
+            learned: BTreeMap::from([("FEISHU_BOT_OPEN_ID".to_owned(), "ou_bot".to_owned())]),
+            owners: vec!["feishu:ou_me".to_owned()],
+            storage: SecretStorage::ConfigFile,
+        };
+        save(&path, &plan).expect("save encrypted im.json");
+
+        let raw = fs::read_to_string(&path).expect("read raw");
+        assert!(!raw.contains("feishu-app-secret"));
+        assert!(!raw.contains("feishu-encrypt-secret"));
+        let on_disk: Value = serde_json::from_str(&raw).expect("json");
+        let env = &on_disk["channels"][0]["env"];
+        assert_eq!(env["FEISHU_APP_ID"], json!("cli_public_id"));
+        assert_eq!(env["FEISHU_API_BASE"], json!("https://open.larksuite.com"));
+        assert_eq!(env["FEISHU_BOT_OPEN_ID"], json!("ou_bot"));
+        assert!(crate::secret_vault::is_encrypted(
+            env["FEISHU_APP_SECRET"].as_str().unwrap()
+        ));
+        assert!(crate::secret_vault::is_encrypted(
+            env["FEISHU_ENCRYPT_KEY"].as_str().unwrap()
+        ));
+
+        let loaded = ImConfig::load(&path).expect("load decrypted config");
+        assert_eq!(
+            loaded.channels[0]
+                .env
+                .get("FEISHU_APP_SECRET")
+                .map(String::as_str),
+            Some("feishu-app-secret")
+        );
+        assert_eq!(
+            loaded.channels[0]
+                .env
+                .get("FEISHU_ENCRYPT_KEY")
+                .map(String::as_str),
+            Some("feishu-encrypt-secret")
+        );
+        let inspected = inspect(&path);
+        assert_eq!(inspected.problem, None);
+        assert_eq!(
+            inspected
+                .channel_for(platform("lark").expect("lark"))
+                .expect("channel")
+                .env
+                .get("FEISHU_APP_SECRET")
+                .map(String::as_str),
+            Some("feishu-app-secret")
+        );
+
+        let _locked = crate::secret_vault::set_test_vault_key(directory.path(), None);
+        assert!(ImConfig::load(&path).is_err());
+        let locked_summary = inspect(&path);
+        assert!(locked_summary.exists);
+        assert!(
+            locked_summary
+                .problem
+                .as_deref()
+                .is_some_and(|problem| problem.contains("cannot unlock credentials")),
+            "{locked_summary:?}"
+        );
     }
 }

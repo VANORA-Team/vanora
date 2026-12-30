@@ -296,8 +296,10 @@ unfinished marker report `interrupted`.
 
 | Path | Contents |
 | --- | --- |
+| `~/.vanora/auth.json` | Provider API keys, OAuth tokens, and `accountDeviceKey` (secret fields encrypted at rest with AES-256-GCM when a credential key source is available; see [At-rest credential encryption](#multi-user-shared-sessions)). |
+| `~/.vanora/im.json` | IM bridge accounts, owners, and group policies (`server.token` and secret channel `env` entries encrypted at rest when a credential key source is available). |
 | `~/.vanora/sessions/` (or `sessionDir`) | Session JSONL conversation trees. |
-| `~/.vanora/state.sqlite` | Private Core state, including grants, paired hosts, Relay identity, Host task records, RPC request and run state, user trust decisions, Workflow history, and Team state. |
+| `~/.vanora/state.sqlite` | Private Core state, including grants, paired hosts (with `bearer_token` and Relay `device_seed` encrypted at rest when a credential key source is available), Relay identity, Host task records, RPC request and run state, user trust decisions, Workflow history, and Team state. |
 | `~/.vanora/durable.sqlite` | Optional Durable task store. If it cannot be opened, `vanora serve` logs a warning and starts without `/v2/durable/*`. |
 | `~/.vanora/cache/cache.sqlite` | Rebuildable provider model catalogs and the last observed terminal palette. |
 
@@ -765,6 +767,19 @@ multi-user room mode for that session:
   processes, and a session `SecretRedactor` replaces known host secrets, API
   keys, owner tokens, and grant tokens with `[redacted]` across outputs,
   permission payloads, streams, and subagent summaries.
+- **At-rest credential encryption:** Provider tokens in `~/.vanora/auth.json`,
+  IM secrets in `~/.vanora/im.json`, and paired host credentials in
+  `state.sqlite` are automatically field-encrypted with AES-256-GCM when an
+  unlocked OS credential store (macOS Keychain, Windows DPAPI, or Linux
+  `org.freedesktop.secrets`) is available for the default `~/.vanora`
+  directory, leaving non-secret metadata readable. For a custom `--agent-dir`
+  or headless server, set `VANORA_CREDENTIALS_KEY` (at least 16 bytes),
+  provision `$CREDENTIALS_DIRECTORY/vanora-credentials-key` via systemd
+  `LoadCredential=`, or opt into the OS credential store with
+  `VANORA_CREDENTIAL_STORE=keychain`. When no key source is available—or when
+  `VANORA_CREDENTIAL_STORE=file` is set—writes fall back to user-only `0600`
+  files. Existing plaintext entries remain readable and upgrade in place on the
+  next login, refresh, or save.
 
 ## WebSocket protocol
 

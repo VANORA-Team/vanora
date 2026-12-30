@@ -1310,7 +1310,9 @@ pub fn authenticated_provider_ids() -> Result<Vec<String>> {
 /// updated file is published through the same atomic rename as credential
 /// writes.
 pub(crate) fn remove_provider_credential_at(path: &Path, provider_id: &str) -> Result<bool> {
-    let Some(mut data) = read_auth_data(path)? else {
+    // Operate on raw JSON so logout succeeds even if the vault is locked and
+    // leaves untouched provider entries exactly as they were stored on disk.
+    let Some(mut data) = read_raw_auth_data(path)? else {
         return Ok(false);
     };
     let credentials = data
@@ -1319,7 +1321,7 @@ pub(crate) fn remove_provider_credential_at(path: &Path, provider_id: &str) -> R
     if credentials.remove(provider_id).is_none() {
         return Ok(false);
     }
-    write_auth_data_atomically(path, &data)?;
+    write_raw_auth_data_atomically(path, &data)?;
     Ok(true)
 }
 
@@ -1418,7 +1420,64 @@ pub(crate) async fn store_provider_credential_at(
     write_auth_data_atomically(path, &data)
 }
 
-fn read_auth_data(path: &Path) -> Result<Option<Value>> {
+fn vault_dir_for_auth_path(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if path.file_name().and_then(|name| name.to_str()) == Some("auth.json")
+        && parent.file_name().and_then(|name| name.to_str()) == Some("agent")
+        && let Some(root) = parent.parent().filter(|root| !root.as_os_str().is_empty())
+    {
+        return root.to_path_buf();
+    }
+    parent.to_path_buf()
+}
+
+fn transform_auth_secrets(vault_dir: &Path, data: &mut Value, encrypt: bool) -> Result<()> {
+    let Some(credentials) = data.as_object_mut() else {
+        return Ok(());
+    };
+    for (provider_id, entry) in credentials.iter_mut() {
+        let Some(object) = entry.as_object_mut() else {
+            continue;
+        };
+        for field in ["key", "access", "refresh"] {
+            if let Some(raw) = object.get(field).and_then(Value::as_str).map(str::to_owned) {
+                let aad = format!("vanora:auth:v1:{provider_id}:{field}");
+                let transformed = if encrypt {
+                    crate::secret_vault::encrypt_string_if_available(vault_dir, &aad, &raw)?
+                } else {
+                    crate::secret_vault::decrypt_string_if_encrypted(vault_dir, &aad, &raw)?
+                };
+                if transformed != raw {
+                    object.insert(field.to_owned(), Value::String(transformed));
+                }
+            }
+        }
+        if let Some(device_key) = object
+            .get_mut("accountDeviceKey")
+            .and_then(Value::as_object_mut)
+            && let Some(raw) = device_key
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        {
+            let aad = format!("vanora:auth:v1:{provider_id}:accountDeviceKey:key");
+            let transformed = if encrypt {
+                crate::secret_vault::encrypt_string_if_available(vault_dir, &aad, &raw)?
+            } else {
+                crate::secret_vault::decrypt_string_if_encrypted(vault_dir, &aad, &raw)?
+            };
+            if transformed != raw {
+                device_key.insert("key".to_owned(), Value::String(transformed));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_raw_auth_data(path: &Path) -> Result<Option<Value>> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1429,6 +1488,16 @@ fn read_auth_data(path: &Path) -> Result<Option<Value>> {
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
     let data: Value = serde_json::from_str(contents)
         .with_context(|| format!("parse credentials at {}", path.display()))?;
+    Ok(Some(data))
+}
+
+fn read_auth_data(path: &Path) -> Result<Option<Value>> {
+    let Some(mut data) = read_raw_auth_data(path)? else {
+        return Ok(None);
+    };
+    let vault_dir = vault_dir_for_auth_path(path);
+    transform_auth_secrets(&vault_dir, &mut data, false)
+        .with_context(|| format!("unlock credentials at {}", path.display()))?;
     Ok(Some(data))
 }
 
@@ -1759,6 +1828,14 @@ fn apply_refreshed_token(credential: &mut Map<String, Value>, refreshed: Refresh
 }
 
 fn write_auth_data_atomically(path: &Path, data: &Value) -> Result<()> {
+    let mut disk_data = data.clone();
+    let vault_dir = vault_dir_for_auth_path(path);
+    transform_auth_secrets(&vault_dir, &mut disk_data, true)
+        .with_context(|| format!("encrypt credentials for {}", path.display()))?;
+    write_raw_auth_data_atomically(path, &disk_data)
+}
+
+fn write_raw_auth_data_atomically(path: &Path, data: &Value) -> Result<()> {
     let serialized = serde_json::to_vec_pretty(data).context("serialize refreshed credentials")?;
     let parent = path.parent().context("auth file has no parent directory")?;
     let file_name = path
@@ -2809,6 +2886,109 @@ mod tests {
         );
         assert!(request.is_none(), "must not refresh after replacement");
         assert_eq!(read_auth_data(&target)?.unwrap(), replacement);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn envelope_encryption_upgrades_auth_secrets_on_write_and_allows_locked_logout()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("auth.json");
+        let legacy = directory.path().join("agent/auth.json");
+
+        // Legacy plaintext credentials remain readable even after a vault key becomes active.
+        write(
+            &legacy,
+            json!({
+                "openai": {"type": "api_key", "key": "sk-legacy-plain"}
+            }),
+        );
+        let _vault = crate::secret_vault::set_test_vault_key(directory.path(), Some([0x5Au8; 32]));
+        let snapshot = StoredAuthSnapshot::from_paths(&path, &legacy)?;
+        assert_eq!(
+            snapshot.location_for("openai").unwrap().data["openai"]["key"],
+            json!("sk-legacy-plain")
+        );
+
+        // Storing a credential encrypts secret fields on disk while keeping metadata cleartext.
+        use base64::Engine as _;
+        let device_key = base64::engine::general_purpose::STANDARD.encode([0x33u8; 32]);
+        store_provider_credential_at(
+            &path,
+            "vanora",
+            json!({
+                "type": "oauth",
+                "access": "vanora-access-secret",
+                "refresh": "vanora-refresh-secret",
+                "expires": 99_999_999_999_u64,
+                "accountDeviceKey": {
+                    "subject": "user-42",
+                    "key": device_key
+                }
+            }),
+        )
+        .await?;
+        store_provider_credential_at(
+            &path,
+            "anthropic",
+            json!({"type": "api_key", "key": "sk-ant-secret"}),
+        )
+        .await?;
+
+        let raw_text = fs::read_to_string(&path)?;
+        assert!(!raw_text.contains("vanora-access-secret"));
+        assert!(!raw_text.contains("vanora-refresh-secret"));
+        assert!(!raw_text.contains("sk-ant-secret"));
+        assert!(!raw_text.contains(&device_key));
+        let on_disk: Value = serde_json::from_str(&raw_text)?;
+        assert_eq!(on_disk["vanora"]["type"], json!("oauth"));
+        assert_eq!(on_disk["vanora"]["expires"], json!(99_999_999_999_u64));
+        assert_eq!(
+            on_disk["vanora"]["accountDeviceKey"]["subject"],
+            json!("user-42")
+        );
+        assert!(crate::secret_vault::is_encrypted(
+            on_disk["vanora"]["access"].as_str().unwrap()
+        ));
+        assert!(crate::secret_vault::is_encrypted(
+            on_disk["vanora"]["refresh"].as_str().unwrap()
+        ));
+        assert!(crate::secret_vault::is_encrypted(
+            on_disk["vanora"]["accountDeviceKey"]["key"]
+                .as_str()
+                .unwrap()
+        ));
+        assert!(crate::secret_vault::is_encrypted(
+            on_disk["anthropic"]["key"].as_str().unwrap()
+        ));
+
+        // Reading back through auth resolution transparently decrypts every secret field.
+        let decrypted = read_auth_data(&path)?.unwrap();
+        assert_eq!(decrypted["vanora"]["access"], json!("vanora-access-secret"));
+        assert_eq!(
+            decrypted["vanora"]["refresh"],
+            json!("vanora-refresh-secret")
+        );
+        assert_eq!(
+            decrypted["vanora"]["accountDeviceKey"]["key"],
+            json!(device_key)
+        );
+        assert_eq!(decrypted["anthropic"]["key"], json!("sk-ant-secret"));
+
+        // Swapping ciphertext between providers fails AAD verification.
+        let mut tampered = on_disk.clone();
+        tampered["anthropic"]["key"] = on_disk["vanora"]["access"].clone();
+        let tampered_path = directory.path().join("tampered-auth.json");
+        write(&tampered_path, tampered);
+        assert!(read_auth_data(&tampered_path).is_err());
+
+        // Logout still removes an entry even when the vault is locked.
+        let _locked = crate::secret_vault::set_test_vault_key(directory.path(), None);
+        assert!(read_auth_data(&path).is_err());
+        assert!(remove_provider_credential_at(&path, "anthropic")?);
+        let remaining_raw: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        assert!(remaining_raw.get("anthropic").is_none());
+        assert!(remaining_raw.get("vanora").is_some());
         Ok(())
     }
 }

@@ -182,7 +182,11 @@ Channel entry fields:
 | `inheritEnv` | Default `true`. `false` limits the adapter to `env` plus a minimal base environment. |
 
 `VANORA_*` variables and the variable named by `server.tokenEnv` are stripped
-from adapter environments.
+from adapter environments. Secret `env` entries and `server.token` saved in
+`im.json` are automatically encrypted at rest when an unlocked OS credential
+store, `VANORA_CREDENTIALS_KEY`, or systemd
+`$CREDENTIALS_DIRECTORY/vanora-credentials-key` is available (falling back to
+`0600` files otherwise; set `VANORA_CREDENTIAL_STORE=file` to disable).
 
 ### Standalone channel adapters
 

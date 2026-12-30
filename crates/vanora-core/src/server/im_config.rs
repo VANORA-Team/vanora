@@ -197,7 +197,7 @@ fn read_config_file(path: &Path) -> Result<Option<Value>, ImConfigError> {
             ));
         }
     };
-    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|error| {
         ImConfigError::invalid(format!(
             "IM configuration {} is not valid JSON: {error}",
             path.display()
@@ -209,6 +209,16 @@ fn read_config_file(path: &Path) -> Result<Option<Value>, ImConfigError> {
             path.display()
         )));
     }
+    crate::im::config::decrypt_im_value_from_disk(path, &mut value).map_err(|error| {
+        ImConfigError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "im_config_read_failed",
+            format!(
+                "Could not unlock IM configuration {}: {error:#}",
+                path.display()
+            ),
+        )
+    })?;
     Ok(Some(value))
 }
 
@@ -403,7 +413,9 @@ fn write_config(path: &Path, value: &Value, created: bool) -> Result<Option<Path
         write_private(parent, &backup, &previous)?;
         Some(backup)
     };
-    let mut bytes = serde_json::to_vec_pretty(value)
+    let disk_value = crate::im::config::encrypt_im_value_for_disk(path, value)
+        .map_err(|error| format!("encrypt IM configuration: {error:#}"))?;
+    let mut bytes = serde_json::to_vec_pretty(&disk_value)
         .map_err(|error| format!("serialize IM configuration: {error}"))?;
     bytes.push(b'\n');
     write_private(parent, path, &bytes)?;
@@ -1560,6 +1572,70 @@ mod tests {
             "123456789:AAHabcdefghijklmnopqrstuvwxyz012345"
         );
         assert_eq!(on_disk["owners"], json!(["telegram:42"]));
+        test.state.sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn put_im_config_encrypts_secrets_on_disk_and_preserves_redacted_round_trip() {
+        let test = test_state().await;
+        let headers = owner_headers(&test.state.owner_token);
+        let vault_dir = test.config_path.parent().unwrap().to_path_buf();
+        let _vault = crate::secret_vault::set_test_vault_key(&vault_dir, Some([0x41u8; 32]));
+
+        let initial = sample_config();
+        let response = put_im_config(
+            State(test.state.clone()),
+            headers.clone(),
+            Bytes::from(serde_json::to_vec(&initial).unwrap()),
+        )
+        .await
+        .unwrap();
+        let (status, saved) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["config"]["server"]["token"], REDACTED);
+
+        let raw = fs::read_to_string(&test.config_path).unwrap();
+        assert!(!raw.contains("server-secret-token"));
+        assert!(!raw.contains("AAHabcdefghijklmnopqrstuvwxyz012345"));
+        let on_disk: Value = serde_json::from_str(&raw).unwrap();
+        assert!(crate::secret_vault::is_encrypted(
+            on_disk["server"]["token"].as_str().unwrap()
+        ));
+        assert!(crate::secret_vault::is_encrypted(
+            on_disk["channels"][0]["env"]["TELEGRAM_BOT_TOKEN"]
+                .as_str()
+                .unwrap()
+        ));
+        assert_eq!(
+            on_disk["channels"][0]["env"]["TELEGRAM_API_BASE"],
+            "https://api.telegram.org"
+        );
+
+        // Sending back the redacted document restores and preserves the real credentials.
+        let mut updated = saved["config"].clone();
+        updated["owners"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("telegram:99"));
+        let response = put_im_config(
+            State(test.state.clone()),
+            headers,
+            Bytes::from(serde_json::to_vec(&updated).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let loaded = ImConfig::load(&test.config_path).unwrap();
+        assert_eq!(loaded.server_token().unwrap(), "server-secret-token");
+        assert_eq!(
+            loaded.channels[0]
+                .env
+                .get("TELEGRAM_BOT_TOKEN")
+                .map(String::as_str),
+            Some("123456789:AAHabcdefghijklmnopqrstuvwxyz012345")
+        );
+        assert_eq!(loaded.owners, ["telegram:42", "telegram:99"]);
         test.state.sessions.shutdown_workers().await.unwrap();
     }
 }

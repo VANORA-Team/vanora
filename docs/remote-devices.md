@@ -63,8 +63,11 @@ field is empty. There is no additional terminator.
 During OAuth login fetch `GET {trustedIssuer}/vanora-identity/v1/account/device-key`
 with the user's access token. The issuer includes `/realms/vanora`. Decode
 `{"key":"<base64>"}` to exactly 32 bytes. Store it privately, bound to the
-logged-in account. Clear it on logout. Never forward this key or user login
-credentials to another device. A static Relay token supplies no account trust.
+logged-in account. Vanora protects the stored key at rest with Windows DPAPI or
+its AES-256-GCM credential vault when a key source is available (see
+[server.md](server.md)). Clear it on logout. Never forward this key or user
+login credentials to another device. A static Relay token supplies no account
+trust.
 
 Use the same persistent local Ed25519 key for direct and Relay paths.
 `clientId` is derived from the raw client public key like `hostId`. Through a
@@ -127,7 +130,10 @@ or `lan_unavailable` when it has no LAN address and no Relay took the code.
   Sign `lines("vanora Core Relay device pairing v1", code, deviceName)`.
   Legacy devices may omit both fields for direct-only access.
   Store the returned `{device:{id,name},bearerToken}` privately on this
-  controller. Keep the signed device key to open Relay tunnels.
+  controller. Keep the signed device key to open Relay tunnels. Vanora encrypts
+  saved `paired_hosts` credentials (`bearer_token` and Relay `device_seed`,
+  authenticated against `certificate` as AAD) in `state.sqlite` when a
+  credential key source is available.
 - If no LAN invitation can be reached and Relay is enabled, use the same
   code with the existing Relay `/pairing/lookup`, signed pairing tunnel
   and Core `/v2/relay/pairing` exchange. A host may require approval.

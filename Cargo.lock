@@ -5691,6 +5691,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-native-certs",
+ "security-framework",
  "serde",
  "serde_json",
  "sha1",
@@ -5723,6 +5724,7 @@ dependencies = [
  "x11rb",
  "yaml-rust2",
  "zbus",
+ "zeroize",
  "zstd",
 ]
 

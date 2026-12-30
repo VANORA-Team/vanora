@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use serde_json::Value;
 use url::Url;
 
 const DEFAULT_CONFIG_PATH: &str = "~/.vanora/im.json";
@@ -160,6 +161,105 @@ pub struct ChannelConfig {
     pub inherit_env: bool,
 }
 
+fn im_vault_dir(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+fn is_im_secret_env_key(name: &str) -> bool {
+    crate::im::setup::PLATFORMS
+        .iter()
+        .flat_map(|platform| platform.fields.iter())
+        .any(|field| field.kind == crate::im::setup::FieldKind::Secret && field.env == name)
+        || crate::runtime::privacy::is_sensitive_env_key(name)
+}
+
+/// Decrypt any vault-encrypted secret strings in a parsed `im.json` document.
+pub(crate) fn decrypt_im_value_from_disk(config_path: &Path, value: &mut Value) -> Result<()> {
+    let vault_dir = im_vault_dir(config_path);
+    if let Some(server) = value.get_mut("server").and_then(Value::as_object_mut)
+        && let Some(raw) = server
+            .get("token")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    {
+        let decrypted = crate::secret_vault::decrypt_string_if_encrypted(
+            &vault_dir,
+            "vanora:im:v1:server:token",
+            &raw,
+        )?;
+        if decrypted != raw {
+            server.insert("token".to_owned(), Value::String(decrypted));
+        }
+    }
+    if let Some(channels) = value.get_mut("channels").and_then(Value::as_array_mut) {
+        for channel in channels {
+            if let Some(env) = channel.get_mut("env").and_then(Value::as_object_mut) {
+                let keys = env.keys().cloned().collect::<Vec<_>>();
+                for key in keys {
+                    if let Some(raw) = env.get(&key).and_then(Value::as_str).map(str::to_owned) {
+                        let aad = format!("vanora:im:v1:env:{key}");
+                        let decrypted = crate::secret_vault::decrypt_string_if_encrypted(
+                            &vault_dir, &aad, &raw,
+                        )?;
+                        if decrypted != raw {
+                            env.insert(key, Value::String(decrypted));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return a copy of `value` with secret `im.json` fields encrypted when a vault
+/// master key is available; non-secret configuration fields remain cleartext.
+pub(crate) fn encrypt_im_value_for_disk(config_path: &Path, value: &Value) -> Result<Value> {
+    let vault_dir = im_vault_dir(config_path);
+    let mut disk = value.clone();
+    if let Some(server) = disk.get_mut("server").and_then(Value::as_object_mut)
+        && let Some(raw) = server
+            .get("token")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    {
+        let encrypted = crate::secret_vault::encrypt_string_if_available(
+            &vault_dir,
+            "vanora:im:v1:server:token",
+            &raw,
+        )?;
+        if encrypted != raw {
+            server.insert("token".to_owned(), Value::String(encrypted));
+        }
+    }
+    if let Some(channels) = disk.get_mut("channels").and_then(Value::as_array_mut) {
+        for channel in channels {
+            if let Some(env) = channel.get_mut("env").and_then(Value::as_object_mut) {
+                let keys = env.keys().cloned().collect::<Vec<_>>();
+                for key in keys {
+                    if !is_im_secret_env_key(&key) {
+                        continue;
+                    }
+                    if let Some(raw) = env.get(&key).and_then(Value::as_str).map(str::to_owned) {
+                        let aad = format!("vanora:im:v1:env:{key}");
+                        let encrypted = crate::secret_vault::encrypt_string_if_available(
+                            &vault_dir, &aad, &raw,
+                        )?;
+                        if encrypted != raw {
+                            env.insert(key, Value::String(encrypted));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(disk)
+}
+
 impl ImConfig {
     /// Read and validate a configuration file.
     pub fn load(path: &Path) -> Result<Self> {
@@ -176,7 +276,11 @@ impl ImConfig {
                     .with_context(|| format!("read IM bridge configuration {}", path.display()));
             }
         };
-        let config: Self = serde_json::from_slice(&bytes)
+        let mut value: Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("decode IM bridge configuration {}", path.display()))?;
+        decrypt_im_value_from_disk(&path, &mut value)
+            .with_context(|| format!("unlock IM bridge configuration {}", path.display()))?;
+        let config: Self = serde_json::from_value(value)
             .with_context(|| format!("decode IM bridge configuration {}", path.display()))?;
         config.validate()?;
         Ok(config)

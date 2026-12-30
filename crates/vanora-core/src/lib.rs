@@ -15,6 +15,7 @@ mod local_socket;
 pub mod protocol;
 pub mod remote;
 pub mod runtime;
+pub(crate) mod secret_vault;
 pub mod server;
 pub(crate) mod service;
 pub mod wasm_host;
