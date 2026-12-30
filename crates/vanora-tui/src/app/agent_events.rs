@@ -661,14 +661,14 @@ impl App {
                             let usage = message
                                 .get("usage")
                                 .and_then(crate::remote_events::pi_usage);
+                            let fallback_tokens =
+                                usage.as_ref().map_or(0, |usage| usage.output_tokens);
                             let reported_writing =
                                 message.get("writingMs").and_then(Value::as_u64).map(|ms| {
                                     let tokens = message
                                         .get("writingTokens")
                                         .and_then(Value::as_u64)
-                                        .unwrap_or_else(|| {
-                                            usage.as_ref().map_or(0, |usage| usage.output_tokens)
-                                        });
+                                        .unwrap_or(fallback_tokens);
                                     (tokens, ms)
                                 });
                             let has_usage = usage.as_ref().is_some_and(|usage| {

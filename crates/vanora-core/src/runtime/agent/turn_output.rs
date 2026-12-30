@@ -125,18 +125,17 @@ fn responses_has_raw_reasoning_content(content: &[PiAssistantContent]) -> bool {
         let Some(signature) = thinking.thinking_signature.as_deref() else {
             return false;
         };
-        serde_json::from_str::<Value>(signature)
-            .ok()
-            .and_then(|item| {
-                item.get("content").and_then(Value::as_array).map(|parts| {
-                    parts.iter().any(|part| {
-                        part.get("text")
-                            .and_then(Value::as_str)
-                            .is_some_and(|text| !text.is_empty())
-                    })
-                })
-            })
-            .unwrap_or(false)
+        let Ok(item) = serde_json::from_str::<Value>(signature) else {
+            return false;
+        };
+        let Some(parts) = item.get("content").and_then(Value::as_array) else {
+            return false;
+        };
+        parts.iter().any(|part| {
+            part.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty())
+        })
     })
 }
 
@@ -1054,7 +1053,7 @@ mod timing_tests {
         let ms = writing_ms?;
         let tokens = writing_tokens?;
         (ms >= MIN_TIMED_RESPONSE_MS && tokens >= MIN_TIMED_TOKENS)
-            .then(|| tokens as f64 / (ms as f64 / 1_000.0))
+            .then_some(tokens as f64 / (ms as f64 / 1_000.0))
     }
 
     /// Streams `count` uniform ~1-token chunks (`"tok "` = 4 ASCII chars ≈ 1 token) evenly across
