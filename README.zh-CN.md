@@ -44,6 +44,8 @@ Linux 需要安装系统的 `bubblewrap` 包。macOS 使用系统自带的 Seatb
 
 Android 设备可下载 [Termux 的 ARM64、x86-64 或通用包](docs/termux.md)，也可从源码编译。
 
+使用 `vanora update --check` / `vanora update`（或在 TUI 中执行 `/update`）检查并安装预编译新版本；如需关闭启动时后台检查，可在 `~/.vanora/settings.json` 中设置 `"checkForUpdates": false` 或设置环境变量 `VANORA_NO_UPDATE_CHECK=1`。
+
 在项目目录运行 `vanora`，它会自动启动或连接到本机共享 Core（传入 `--no-daemon` 可运行独立进程）。进入后使用 `/login`、`/model` 和 `/thinking`。
 输入 `/exit` 或 `/quit` 即可退出 TUI。
 TUI 恢复终端后，运行时诊断信息会从缓冲区输出到标准错误。

@@ -40,6 +40,7 @@ mod plugin_cmd;
 pub(crate) mod remote_control;
 mod rpc;
 mod serve;
+mod update;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum RunMode {
@@ -262,7 +263,7 @@ fn cli_help() -> String {
     help.push_str("Type /im in the TUI for guided setup, or see docs/im.md.");
     #[cfg(not(feature = "tui"))]
     help.push_str("See docs/im.md.");
-    help.push_str("\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox status.");
+    help.push_str("\nUpdates: vanora update [--check | --version VERSION | --pre | --models].\nOS sandbox: vanora sandbox status.");
     help
 }
 
@@ -512,6 +513,7 @@ fn install_tls_crypto_provider() {
 pub fn main() -> ExitCode {
     daemon::scrub_foreground_environment_if_needed();
     agent_sandbox::init();
+    crate::runtime::self_update::cleanup_previous_executable();
     diagnostics::install();
     install_tls_crypto_provider();
     let cli = thread::Builder::new()
@@ -699,12 +701,8 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     }
 
     if argv.get(1).is_some_and(|argument| argument == "update") {
-        if argv.get(2).is_none_or(|argument| argument != "--models") {
-            bail!("usage: vanora update --models");
-        }
-        crate::runtime::storage::migration::migrate_if_needed(&user_config_dir()?)?;
-        update_model_catalogs().await?;
-        return Ok(ExitCode::SUCCESS);
+        let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
+        return update::run(std::iter::once(program).chain(argv.into_iter().skip(2))).await;
     }
 
     if argv.get(1).is_some_and(|argument| argument == "auth") {

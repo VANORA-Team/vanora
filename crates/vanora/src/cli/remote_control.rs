@@ -995,6 +995,24 @@ fn pairing_admin(path: &Path) -> Result<(DaemonEndpoint, String, RemoteServerCli
     Ok((endpoint, certificate, client))
 }
 
+/// Build an owner client for the local daemon over its local socket, managed
+/// loopback TLS certificate, or plain loopback HTTP endpoint.
+pub(crate) fn local_daemon_client(
+    path: &Path,
+    endpoint: &DaemonEndpoint,
+) -> Result<Option<RemoteServerClient>> {
+    if let Some(socket) = endpoint.local_socket.as_ref() {
+        return RemoteServerClient::local_unix(socket, &endpoint.token).map(Some);
+    }
+    if let Some(certificate) = managed_certificate(path, endpoint)? {
+        return managed_client(endpoint, &certificate).map(Some);
+    }
+    if endpoint.url.starts_with("http://") {
+        return RemoteServerClient::new(&endpoint.url, &endpoint.token).map(Some);
+    }
+    Ok(None)
+}
+
 /// The owner connection over the local socket a Core on Windows publishes.
 #[cfg(windows)]
 fn local_socket_client(endpoint: &DaemonEndpoint) -> Option<Result<RemoteServerClient>> {

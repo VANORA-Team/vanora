@@ -45,6 +45,8 @@ Linux requires the system `bubblewrap` package. The `vanora` executable uses Sea
 
 For Android, see the [Termux builds for ARM64, x86-64 and both architectures in one package](docs/termux.md).
 
+Check for or install prebuilt releases with `vanora update --check` / `vanora update` (or `/update` in the TUI); disable background startup checks with `"checkForUpdates": false` in `~/.vanora/settings.json` or `VANORA_NO_UPDATE_CHECK=1`.
+
 Run `vanora` in any project directory — it automatically starts or connects to your shared local Core (`--no-daemon` runs an isolated Core instead). Then use `/login`, `/model`, and `/thinking`.
 Use `/exit` or `/quit` to close the TUI.
 Buffered runtime diagnostics are printed to stderr after the TUI restores the terminal.

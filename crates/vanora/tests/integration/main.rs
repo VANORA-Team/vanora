@@ -16,5 +16,6 @@ mod im_setup;
 mod im_supervisor;
 mod mcp;
 mod plugin_cli;
+mod self_update;
 #[cfg(feature = "tui")]
 mod tui_draft;
