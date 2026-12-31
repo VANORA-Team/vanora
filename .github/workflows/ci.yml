@@ -5,6 +5,11 @@ on:
     branches: ['**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      build:
+        description: Build release archives for all supported targets
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,14 +21,16 @@ concurrency:
 jobs:
   check:
     name: Check
+    # Release commits pushed alongside a v* tag are verified end-to-end by release.yml.
+    if: "github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore: release ')"
     uses: ./.github/workflows/check.yml
 
   test:
     name: Test
+    if: "github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore: release ')"
     uses: ./.github/workflows/test.yml
 
   build:
     name: Build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/rust-rewrite'
-    needs: check
+    if: github.event_name == 'workflow_dispatch' && (inputs.build == true || github.event.inputs.build == 'true')
     uses: ./.github/workflows/build.yml

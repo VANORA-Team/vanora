@@ -36,17 +36,18 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-
       - name: Ensure LLD linker
         run: command -v ld.lld >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
 
       - name: Check formatting
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path examples/Cargo.toml --all -- --check
       - name: Check the headless CLI
-        run: cargo check -p vanora --no-default-features --locked
+        run: cargo clippy -p vanora --no-default-features --locked -- -D warnings
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Check the plugin SDK package for Wasm

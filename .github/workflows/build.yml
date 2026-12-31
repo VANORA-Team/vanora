@@ -32,21 +32,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install cross compiler
-        if: matrix.gnu
+      - name: Install toolchain dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-${{ matrix.gnu }} g++-${{ matrix.gnu }}
-          if [[ "${{ matrix.bindgen }}" == "true" ]]; then
-            sudo apt-get install -y --no-install-recommends libclang-dev
-            echo "BINDGEN_EXTRA_CLANG_ARGS_${TARGET//-/_}=--sysroot=/usr/${{ matrix.gnu }}" >> "$GITHUB_ENV"
+          packages=()
+          command -v ld.lld >/dev/null || packages+=(lld)
+          if [[ -n "${{ matrix.gnu }}" ]]; then
+            packages+=(gcc-${{ matrix.gnu }} g++-${{ matrix.gnu }})
+            if [[ "${{ matrix.bindgen }}" == "true" ]]; then
+              packages+=(libclang-dev)
+              echo "BINDGEN_EXTRA_CLANG_ARGS_${TARGET//-/_}=--sysroot=/usr/${{ matrix.gnu }}" >> "$GITHUB_ENV"
+            fi
+            echo "CROSS_COMPILE=${{ matrix.gnu }}-" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C linker=${{ matrix.gnu }}-gcc" >> "$GITHUB_ENV"
           fi
-          echo "CROSS_COMPILE=${{ matrix.gnu }}-" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-C linker=${{ matrix.gnu }}-gcc" >> "$GITHUB_ENV"
-      - name: Ensure LLD linker
-        run: command -v ld.lld >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+          if (( ${#packages[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y "${packages[@]}"
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
       - name: Build binary
         run: python3 scripts/build-release.py --target "$TARGET"
       - name: Package archive
@@ -85,6 +90,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
 
       - name: Build binary
         run: python3 scripts/build-release.py --target "$TARGET"
@@ -127,6 +134,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
 
       - name: Build binary
         shell: bash
@@ -166,12 +175,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-
       - name: Install libclang and LLD
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev lld
+          packages=()
+          dpkg -s libclang-dev >/dev/null 2>&1 || packages+=(libclang-dev)
+          command -v ld.lld >/dev/null || packages+=(lld)
+          if (( ${#packages[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
       - name: Build binary
         run: bash scripts/build-termux.sh "$TARGET"
       - name: Package archive

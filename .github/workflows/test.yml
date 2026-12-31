@@ -34,6 +34,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.suite }}
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
@@ -41,8 +43,10 @@ jobs:
       - name: Install Linux test dependencies
         if: runner.os == 'Linux'
         run: |
+          packages=(bubblewrap)
+          command -v ld.lld >/dev/null || packages+=(lld)
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap lld
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
       - name: Run ${{ matrix.suite }} tests
         shell: bash
         run: cargo nextest run --profile ci --workspace --locked ${{ matrix.args }}

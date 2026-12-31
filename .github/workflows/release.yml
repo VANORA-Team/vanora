@@ -57,17 +57,17 @@ jobs:
 
   test:
     name: Test
-    needs: check
+    needs: prepare
     uses: ./.github/workflows/test.yml
 
   build:
     name: Build
-    needs: [prepare, check]
+    needs: prepare
     uses: ./.github/workflows/build.yml
 
   release:
     name: Publish the GitHub release
-    needs: [prepare, test, build]
+    needs: [prepare, check, test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
