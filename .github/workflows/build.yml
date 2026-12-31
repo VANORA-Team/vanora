@@ -88,17 +88,22 @@ jobs:
 
       - name: Build binary
         run: python3 scripts/build-release.py --target "$TARGET"
-      - name: Package installer
+      - name: Package installer and archive
         env:
           VANORA_MACOS_HELPER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_HELPER_SIGNING_IDENTITY }}
           VANORA_MACOS_INSTALLER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_INSTALLER_SIGNING_IDENTITY }}
-        run: >-
-          bash crates/vanora-core/src/computer_use/macos/build-installer.sh
-          "target/$TARGET/release/vanora" "target/vanora-$TARGET.pkg"
+        run: |
+          bash crates/vanora-core/src/computer_use/macos/build-installer.sh \
+            "target/$TARGET/release/vanora" "target/vanora-$TARGET.pkg"
+          python3 scripts/release-metadata.py dist
+          install -m 755 "target/$TARGET/release/vanora" dist/vanora
+          tar -czf "target/vanora-$TARGET.tar.gz" -C dist vanora LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt third-party-licenses
       - uses: actions/upload-artifact@v7
         with:
           name: vanora-${{ matrix.target }}
-          path: target/vanora-${{ matrix.target }}.pkg
+          path: |
+            target/vanora-${{ matrix.target }}.pkg
+            target/vanora-${{ matrix.target }}.tar.gz
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
@@ -126,15 +131,17 @@ jobs:
       - name: Build binary
         shell: bash
         run: python scripts/build-release.py --target "$TARGET"
-      - name: Package binary
+      - name: Package archive
         shell: bash
         run: |
           python scripts/release-metadata.py dist
           cp "target/$TARGET/release/vanora.exe" dist/
+          powershell -NoProfile -Command "Compress-Archive -Path dist/* -DestinationPath target/vanora-$env:TARGET.zip -Force"
       - uses: actions/upload-artifact@v7
         with:
           name: vanora-${{ matrix.target }}
-          path: dist/
+          path: target/vanora-${{ matrix.target }}.zip
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
 
