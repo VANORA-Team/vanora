@@ -202,6 +202,10 @@ pub(crate) enum UiEvent {
         result: std::result::Result<Option<vanora_core::runtime::SideAnswer>, String>,
     },
     HtmlPreviewOpened(std::result::Result<(), String>),
+    UpdateAvailable(vanora_core::runtime::self_update::UpdateNotice),
+    UpdateCommandFinished {
+        result: std::result::Result<crate::update::UpdateCommandResult, String>,
+    },
     SessionNameFinished {
         command: String,
         name: Option<String>,

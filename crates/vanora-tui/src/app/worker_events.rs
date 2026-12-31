@@ -536,6 +536,34 @@ impl App {
                     Err(error) => self.report_command_error("Could not send bug report", &error),
                 }
             }
+            UiEvent::UpdateAvailable(notice) => {
+                if self.quiet_startup && self.status.is_empty() {
+                    self.status = format!(
+                        "Vanora v{} available · run /update",
+                        sanitize_single_line(&notice.latest_version)
+                    );
+                }
+                self.available_update = Some(notice);
+            }
+            UiEvent::UpdateCommandFinished { result } => {
+                self.self_update_pending = false;
+                match result {
+                    Ok(outcome) => {
+                        if let Some(notice) = outcome.available_update {
+                            self.available_update = Some(notice);
+                        } else if outcome.clear_available_update {
+                            self.available_update = None;
+                        }
+                        self.transcript.push_str(&format!(
+                            "\n{}\n",
+                            sanitize_single_line(&outcome.transcript_line)
+                        ));
+                        self.follow_stream_output();
+                        self.status = sanitize_single_line(&outcome.status);
+                    }
+                    Err(error) => self.report_command_error("Could not update Vanora", &error),
+                }
+            }
             UiEvent::HtmlPreviewOpened(result) => {
                 self.status = match result {
                     Ok(()) => "Opened HTML preview in the browser".to_owned(),

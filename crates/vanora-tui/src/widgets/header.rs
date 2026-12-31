@@ -79,11 +79,20 @@ pub(crate) fn header(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     let version = env!("CARGO_PKG_VERSION");
     let with_mark = width >= MARK_MIN_WIDTH;
+    let mut title_row = vec![
+        text::span(theme::fg("text").add_modifier(Modifier::BOLD), "Vanora"),
+        text::span(theme::fg("dim"), format!("  v{version}")),
+    ];
+    if let Some(update) = &app.available_update {
+        title_row.push(text::span(theme::fg("dim"), "  ·  "));
+        title_row.push(text::span(
+            theme::fg("accent"),
+            format!("v{} available", update.latest_version),
+        ));
+        title_row.push(text::span(theme::fg("dim"), " (/update)"));
+    }
     let text_rows = vec![
-        vec![
-            text::span(theme::fg("text").add_modifier(Modifier::BOLD), "Vanora"),
-            text::span(theme::fg("dim"), format!("  v{version}")),
-        ],
+        title_row,
         vec![text::span(
             theme::fg("muted").add_modifier(Modifier::ITALIC),
             "Ask it how to use or extend Vanora; it can read its own docs.",
@@ -253,6 +262,28 @@ mod tests {
             format!("Vanora  v{}", env!("CARGO_PKG_VERSION"))
         );
         assert!(!lines.iter().any(|line| row_text(line).contains('█')));
+    }
+
+    #[test]
+    fn available_update_renders_inline_without_shifting_header_rows() {
+        init_test_theme();
+        let mut app = test_app();
+        app.available_update = Some(vanora_core::runtime::self_update::UpdateNotice {
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            latest_version: "9.9.9".to_owned(),
+            latest_tag: "v9.9.9".to_owned(),
+            release_url: "https://github.com/VANORA-Team/vanora/releases/tag/v9.9.9".to_owned(),
+            prerelease: false,
+        });
+        let lines = header(&app, 100);
+        assert_eq!(
+            lines.len(),
+            6,
+            "inline notice keeps the exact 6 header rows"
+        );
+        let title_line = row_text(&lines[2]);
+        assert!(title_line.contains("v9.9.9 available"), "{title_line:?}");
+        assert!(title_line.contains("(/update)"), "{title_line:?}");
     }
 
     #[test]

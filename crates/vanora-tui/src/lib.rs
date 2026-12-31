@@ -65,6 +65,7 @@ mod transcript;
 mod transcript_view;
 mod trust_prompt;
 mod tui_plugins;
+mod update;
 mod widgets;
 mod workers;
 

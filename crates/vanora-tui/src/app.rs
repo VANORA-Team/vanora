@@ -371,6 +371,8 @@ pub(crate) struct App {
     pub(crate) session_share_pending: bool,
     pub(crate) bug_report_prompt: Option<crate::bug_report::BugReportPrompt>,
     pub(crate) bug_report_pending: bool,
+    pub(crate) self_update_pending: bool,
+    pub(crate) available_update: Option<vanora_core::runtime::self_update::UpdateNotice>,
     /// When the tab opened: the mascot's poses are timed from it.
     pub(crate) mascot_epoch: Instant,
     pub(crate) next_side_question_id: u64,
@@ -817,6 +819,8 @@ impl App {
             session_share_pending: false,
             bug_report_prompt: None,
             bug_report_pending: false,
+            self_update_pending: false,
+            available_update: None,
             mascot_epoch: Instant::now(),
             next_side_question_id: 0,
             scroll_from_bottom: 0,

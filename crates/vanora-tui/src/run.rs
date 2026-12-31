@@ -988,6 +988,9 @@ async fn run_with_args(
     let terminal_io = session.terminal_io();
     let mut tabs = vec![initial_tab];
     tabs[0].app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
+    if interactive && let Ok(config_dir) = user_config_dir() {
+        crate::update::spawn_startup_check(config_dir, tabs[0].id, event_tx.clone());
+    }
     // A match picked in the history search opens its conversation with the search on the query.
     // The history load moves it to the match once the transcript is laid out. A session picked
     // from the empty-query list opens without a conversation search.

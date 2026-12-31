@@ -962,6 +962,14 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .effect(CommandEffect::Ui)
     .requires_host_access(),
     Command::new(
+        "update",
+        "Check for Vanora updates or install a release",
+        "[check | <version> | --pre | auto [on|off|status]]",
+        Session(crate::update::handle_command),
+    )
+    .arguments(Values(&["check", "--pre", "auto"]))
+    .requires_host_access(),
+    Command::new(
         "trust",
         "Save project trust decision for future sessions",
         "",
