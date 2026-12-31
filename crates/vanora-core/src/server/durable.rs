@@ -488,6 +488,27 @@ impl DurableManager {
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }
+
+    pub(crate) async fn active_task_count(&self) -> Result<usize, StatusCode> {
+        self.run_blocking(|runtime| -> Result<usize> {
+            let mut count = 0usize;
+            let mut after = None;
+            loop {
+                let page = runtime.tasks_page(after, 256)?;
+                if page.is_empty() {
+                    break;
+                }
+                count += page.iter().filter(|task| !task.state.is_terminal()).count();
+                after = page.last().map(|task| task.id);
+                if page.len() < 256 {
+                    break;
+                }
+            }
+            Ok(count)
+        })
+        .await?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
 }
 
 fn request_conflict(request_id: &str) -> anyhow::Error {

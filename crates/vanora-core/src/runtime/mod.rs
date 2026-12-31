@@ -62,6 +62,7 @@ mod sandbox;
 pub(crate) use sandbox::OS_SANDBOX_DISABLED;
 pub use sandbox::admin as sandbox_admin;
 mod schema;
+pub mod self_update;
 mod session;
 mod session_checkpoint;
 mod session_config;

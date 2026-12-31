@@ -617,6 +617,43 @@ impl RemotePeer {
         })
     }
 
+    /// Count active sessions, Host tasks, and Durable tasks running on this Core.
+    ///
+    /// Falls back to active Host tasks when talking to an older Core that does
+    /// not yet expose `/v2/activity`.
+    pub async fn active_work_count(&self) -> Result<usize> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ActivityResponse {
+            protocol_version: u32,
+            busy_sessions: usize,
+            active_host_tasks: usize,
+            active_durable_tasks: usize,
+        }
+
+        let url = self.endpoint(&["v2", "activity"])?;
+        match self.get_json::<ActivityResponse>(self.http.get(url)).await {
+            Ok(response) => {
+                check_protocol_version(response.protocol_version)?;
+                Ok(response.busy_sessions
+                    + response.active_host_tasks
+                    + response.active_durable_tasks)
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<RemoteServerHttpError>()
+                    .is_some_and(|http| http.status() == 404) =>
+            {
+                let tasks = self.host_tasks(None).await?;
+                Ok(tasks
+                    .iter()
+                    .filter(|task| !task.status.is_terminal())
+                    .count())
+            }
+            Err(error) => Err(error).context("query Vanora server activity"),
+        }
+    }
+
     /// List models available to the authenticated server principal.
     ///
     /// The response contains model selection and display metadata only; it

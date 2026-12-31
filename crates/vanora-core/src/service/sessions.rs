@@ -854,6 +854,34 @@ impl SessionSupervisor {
         sessions.keys().copied().collect()
     }
 
+    /// Count in-process session workers currently executing a turn, tool, compaction, or subagent.
+    pub fn busy_session_count(&self) -> usize {
+        let mut sessions = write_lock(&self.sessions);
+        let finished = sessions
+            .iter()
+            .filter_map(|(session_id, worker)| worker.task.is_finished().then_some(*session_id))
+            .collect::<Vec<_>>();
+        for session_id in finished {
+            self.retire_finished_worker(&mut sessions, session_id);
+        }
+        sessions
+            .values()
+            .filter(|worker| {
+                worker.subagent_runs.borrow().iter().any(|run| {
+                    matches!(
+                        run.status,
+                        crate::runtime::BackgroundSubagentStatus::Running
+                            | crate::runtime::BackgroundSubagentStatus::Cancelling
+                    )
+                }) || session_is_busy(
+                    worker.queue.status(),
+                    worker.events.is_bash_running(),
+                    worker.events.is_compacting(),
+                )
+            })
+            .count()
+    }
+
     /// Stop one worker while its caller holds the session's attachment gate.
     async fn stop_session(&self, session_id: SessionId) {
         let worker = write_lock(&self.sessions).remove(&session_id);
@@ -1533,6 +1561,11 @@ impl SessionManager {
     /// Stop all in-process session workers before shutting down the server.
     pub async fn shutdown_workers(&self) -> Result<()> {
         self.supervisor.shutdown().await
+    }
+
+    /// Count live session workers currently executing a turn, command, compaction, or subagent.
+    pub fn busy_session_count(&self) -> usize {
+        self.supervisor.busy_session_count()
     }
 
     /// Start a live session that saves its first conversation entry on demand.

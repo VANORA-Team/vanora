@@ -86,6 +86,17 @@ impl HostTasks {
         })
     }
 
+    pub(crate) async fn active_count(&self) -> Result<usize, StatusCode> {
+        let records = self
+            .db(|store| store.list(None, None))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(records
+            .iter()
+            .filter(|record| !record.status.is_terminal())
+            .count())
+    }
+
     pub(crate) async fn for_session(
         &self,
         id: SessionId,

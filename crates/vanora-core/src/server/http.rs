@@ -514,6 +514,7 @@ pub async fn serve_inner(
             get(crate::server::subagents::get_subagents),
         )
         .route("/v2/access", get(access_info))
+        .route("/v2/activity", get(server_activity))
         .route(
             "/v2/provider-auth/ws",
             get(crate::server::provider_auth::websocket),
@@ -915,6 +916,28 @@ async fn health() -> Json<serde_json::Value> {
         "status": "ok",
         "protocolVersion": PROTOCOL_VERSION,
     }))
+}
+
+async fn server_activity(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let principal = authenticate(&headers, &state)?;
+    if !matches!(principal, AuthenticatedPrincipal::Owner) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let busy_sessions = state.sessions.busy_session_count();
+    let active_host_tasks = state.host_tasks.active_count().await?;
+    let active_durable_tasks = match &state.durable {
+        Some(durable) => durable.active_task_count().await?,
+        None => 0,
+    };
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "busySessions": busy_sessions,
+        "activeHostTasks": active_host_tasks,
+        "activeDurableTasks": active_durable_tasks,
+    })))
 }
 
 async fn list_models(
@@ -1808,5 +1831,40 @@ pub(crate) fn ensure_session_exists(
         Ok(())
     } else {
         Err(StatusCode::NOT_FOUND)
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use crate::runtime::{SessionStore, ThinkingSelection};
+
+    #[tokio::test]
+    async fn server_activity_requires_owner_and_reports_zero_when_idle() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let sessions = crate::server::SessionManager::new(
+            SessionStore::project(workspace),
+            crate::server::sessions::test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let state = lan_state_for_test(sessions, &workspace.join("grants.sqlite")).unwrap();
+
+        let unauth = server_activity(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(unauth.unwrap_err(), StatusCode::UNAUTHORIZED);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", state.owner_token).parse().unwrap(),
+        );
+        let Json(value) = server_activity(State(state), headers).await.unwrap();
+        assert_eq!(value["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(value["busySessions"], 0);
+        assert_eq!(value["activeHostTasks"], 0);
+        assert_eq!(value["activeDurableTasks"], 0);
     }
 }
