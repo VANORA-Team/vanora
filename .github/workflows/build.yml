@@ -132,11 +132,14 @@ jobs:
         shell: bash
         run: python scripts/build-release.py --target "$TARGET"
       - name: Package archive
-        shell: bash
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           python scripts/release-metadata.py dist
-          cp "target/$TARGET/release/vanora.exe" dist/
-          powershell -NoProfile -Command "Compress-Archive -Path dist/* -DestinationPath target/vanora-$env:TARGET.zip -Force"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "target/$env:TARGET/release/vanora.exe" -Destination dist/
+          Compress-Archive -Path dist/* -DestinationPath "target/vanora-$env:TARGET.zip" -Force
+          Get-Item "target/vanora-$env:TARGET.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: vanora-${{ matrix.target }}
