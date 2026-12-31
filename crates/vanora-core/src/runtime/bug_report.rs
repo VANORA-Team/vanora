@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use reqwest::{StatusCode, multipart};
+use reqwest::multipart;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use crate::runtime::{
     SessionSnapshot,
-    session_share::{redact, share_jsonl, support_credential},
+    session_share::{
+        optional_share_jsonl, optional_support_credential, read_vanora_receipt_bytes, redact,
+    },
 };
 
 const ENDPOINT: &str = "https://vanora.dev/v1/bug-reports";
@@ -26,7 +28,7 @@ pub async fn submit_bug_report(
     description: &str,
     include_session: bool,
 ) -> Result<String> {
-    let credential = support_credential().await?;
+    let credential = optional_support_credential().await;
     upload(
         ENDPOINT,
         credential.as_deref(),
@@ -133,6 +135,12 @@ async fn upload(
         .iter()
         .filter(|entry| entry.kind == "message")
         .count();
+    let attached_session = if include_session {
+        let snapshot = snapshot.context("No session conversation is available to attach")?;
+        optional_share_jsonl(snapshot, key)?
+    } else {
+        None
+    };
     let mut report = json!({
         "schemaVersion": 1,
         "id": Uuid::new_v4(),
@@ -144,7 +152,7 @@ async fn upload(
             "arch": std::env::consts::ARCH,
         },
         "session": {
-            "id": session_id, "included": include_session, "summaryIncluded": false,
+            "id": session_id, "included": attached_session.is_some(), "summaryIncluded": false,
             "messageCount": message_count,
         },
     });
@@ -165,11 +173,10 @@ async fn upload(
             "diagnostics.json",
             json_part("diagnostics.json", &diagnostics)?,
         );
-    if include_session {
-        let snapshot = snapshot.context("No session conversation is available to attach")?;
+    if let Some(jsonl) = attached_session {
         data = data.part(
             "session.jsonl",
-            multipart::Part::bytes(share_jsonl(snapshot, key)?)
+            multipart::Part::bytes(jsonl)
                 .file_name("session.jsonl")
                 .mime_str("application/x-ndjson")?,
         );
@@ -189,15 +196,7 @@ async fn upload(
         .await
         .map_err(reqwest::Error::without_url)
         .context("Submit bug report to vanora.dev")?;
-    let status = response.status();
-    ensure!(
-        status != StatusCode::UNAUTHORIZED,
-        "Vanora sign-in or API key was rejected"
-    );
-    ensure!(
-        status == StatusCode::CREATED,
-        "Vanora rejected the bug report (HTTP {status})"
-    );
+    let body = read_vanora_receipt_bytes(response, "bug report", credential.is_some(), key).await?;
 
     #[derive(Deserialize)]
     struct Receipt {
@@ -207,11 +206,8 @@ async fn upload(
     struct ReportId {
         id: String,
     }
-    let receipt: Receipt = response
-        .json()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .context("Invalid Vanora bug report response")?;
+    let receipt: Receipt =
+        serde_json::from_slice(&body).context("Invalid Vanora bug report response")?;
     let id = receipt.bug_report.id;
     ensure!(
         !id.is_empty()
@@ -383,6 +379,138 @@ mod tests {
             .await?,
             "receipt"
         );
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handles_remote_responses_and_empty_conversation_attachments() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = SessionStore::project(workspace.path());
+        let empty = store.create(SessionMetadata::empty())?;
+        let snapshot = store.load(empty.id)?;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/v1/bug-reports", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"ok":true,"bug_report":{"id":"ok-200"}}"#,
+                    true,
+                ),
+                (
+                    "200 OK",
+                    "text/html",
+                    "<!doctype html><html>spa fallback</html>",
+                    false,
+                ),
+                (
+                    "502 Bad Gateway",
+                    "application/json",
+                    r#"{"error":{"message":"upstream down password=secret-pass"}}"#,
+                    false,
+                ),
+                (
+                    "403 Forbidden",
+                    "application/json",
+                    r#"{"message":"key revoked"}"#,
+                    false,
+                ),
+                ("308 Permanent Redirect", "text/plain", "", false),
+            ];
+            for (status, content_type, body, verify_empty_attachment) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buffer = [0; 4096];
+                let (header_len, body_len) = loop {
+                    let n = stream.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap();
+                        break (end + 4, length);
+                    }
+                };
+                while raw.len() < header_len + body_len {
+                    let n = stream.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buffer[..n]);
+                }
+                if verify_empty_attachment {
+                    let request_body =
+                        std::str::from_utf8(&raw[header_len..header_len + body_len]).unwrap();
+                    assert!(request_body.contains("\"included\":false"));
+                    assert!(!request_body.contains("name=\"session.jsonl\""));
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        assert_eq!(
+            upload(&endpoint, None, Some(&snapshot), "empty session bug", true).await?,
+            "ok-200"
+        );
+        let html_err = format!(
+            "{:#}",
+            upload(&endpoint, None, Some(&snapshot), "html", false)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            html_err.contains("Invalid Vanora bug report response"),
+            "{html_err}"
+        );
+
+        let gateway_err = format!(
+            "{:#}",
+            upload(&endpoint, None, Some(&snapshot), "502", false)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            gateway_err.contains(
+                "Vanora rejected the bug report (HTTP 502 Bad Gateway): upstream down password=[redacted]"
+            ),
+            "{gateway_err}"
+        );
+        assert!(!gateway_err.contains("secret-pass"), "{gateway_err}");
+
+        let auth_err = format!(
+            "{:#}",
+            upload(&endpoint, Some("sk-fixture"), Some(&snapshot), "403", false)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            auth_err.contains("Vanora sign-in or API key was rejected: key revoked"),
+            "{auth_err}"
+        );
+
+        let redirect_err = format!(
+            "{:#}",
+            upload(&endpoint, None, Some(&snapshot), "308", false)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            redirect_err.contains(
+                "Vanora bug report endpoint redirected the request (HTTP 308 Permanent Redirect)"
+            ),
+            "{redirect_err}"
+        );
+
         server.await?;
         Ok(())
     }
