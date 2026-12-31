@@ -2713,7 +2713,7 @@ pub(crate) fn handle_tui_export_command(
     }
     let output_path = argument.trim();
     let Some(source) = source else {
-        app.status = "Session export is unavailable for this tab".to_owned();
+        app.report_command_error("Session export is unavailable for this tab", "");
         clear_submitted_command(app, prompt);
         return true;
     };

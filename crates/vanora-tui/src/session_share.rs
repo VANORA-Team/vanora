@@ -13,7 +13,8 @@ pub(crate) fn share(ctx: &mut CommandContext<'_>, prompt: &str, argument: &str) 
     let tab = &mut ctx.tabs[ctx.active_tab];
     let Some(source) = source else {
         clear_submitted_command(&mut tab.app, prompt);
-        tab.app.status = "There is no session to share".to_owned();
+        tab.app
+            .report_command_error("There is no session to share", "");
         return true;
     };
     if argument.is_empty() {
@@ -24,6 +25,10 @@ pub(crate) fn share(ctx: &mut CommandContext<'_>, prompt: &str, argument: &str) 
     }
     clear_submitted_command(&mut tab.app, prompt);
     if tab.app.session_share_pending {
+        tab.app.report_diagnostic(
+            "This conversation is already being shared",
+            Duration::from_secs(3),
+        );
         return true;
     }
     tab.app.session_share_pending = true;

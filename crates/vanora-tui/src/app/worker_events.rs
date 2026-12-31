@@ -447,8 +447,13 @@ impl App {
                     self.transcript.end_markdown();
                     self.transcript.push('\n');
                     self.follow_stream_output();
+                    self.status = sanitize_single_line(&status);
+                } else {
+                    let detail = status
+                        .strip_prefix("Could not read the Core host's sandbox status:")
+                        .map_or(status.as_str(), str::trim);
+                    self.report_command_error("Could not read sandbox status", detail);
                 }
-                self.status = sanitize_single_line(&status);
             }
             UiEvent::SessionInfoFinished {
                 session_name,
@@ -473,40 +478,32 @@ impl App {
             }
             UiEvent::SideQuestionText { id, text } => self.push_side_question_text(id, &text),
             UiEvent::SideQuestionFinished { id, result } => self.finish_side_question(id, result),
-            UiEvent::ExportFinished { format, result } => {
-                match result {
-                    Ok(path) => {
-                        let url =
-                            if matches!(format, vanora_core::runtime::SessionExportFormat::Html) {
-                                url::Url::from_file_path(&path).ok()
-                            } else {
-                                None
-                            };
-                        // The export resolves its destination, which on Windows carries the
-                        // verbatim `\\?\` prefix; the reader gets the path as they would type it.
-                        let path = widgets::status_line::strip_verbatim_prefix(&path);
-                        let label = sanitize_single_line(&path.to_string_lossy());
-                        self.status = format!("Exported session to {label}");
-                        self.transcript.push_str("\n[session exported: ");
-                        if let Some(url) = url
-                            && let Some(link) = crate::hyperlinks::osc8_label(url.as_str(), &label)
-                        {
-                            self.transcript.export_links.insert(url.into());
-                            self.transcript.push_theme_style("mdLink", None, &link);
-                        } else {
-                            self.transcript.push_str(&label);
-                        }
-                        self.transcript.push_str("]\n");
+            UiEvent::ExportFinished { format, result } => match result {
+                Ok(path) => {
+                    let url = if matches!(format, vanora_core::runtime::SessionExportFormat::Html) {
+                        url::Url::from_file_path(&path).ok()
+                    } else {
+                        None
+                    };
+                    // The export resolves its destination, which on Windows carries the
+                    // verbatim `\\?\` prefix; the reader gets the path as they would type it.
+                    let path = widgets::status_line::strip_verbatim_prefix(&path);
+                    let label = sanitize_single_line(&path.to_string_lossy());
+                    self.status = format!("Exported session to {label}");
+                    self.transcript.push_str("\n[session exported: ");
+                    if let Some(url) = url
+                        && let Some(link) = crate::hyperlinks::osc8_label(url.as_str(), &label)
+                    {
+                        self.transcript.export_links.insert(url.into());
+                        self.transcript.push_theme_style("mdLink", None, &link);
+                    } else {
+                        self.transcript.push_str(&label);
                     }
-                    Err(error) => {
-                        self.status = format!(
-                            "Could not export session: {}",
-                            sanitize_terminal_text(&error)
-                        );
-                    }
+                    self.transcript.push_str("]\n");
+                    self.follow_stream_output();
                 }
-                self.follow_stream_output();
-            }
+                Err(error) => self.report_command_error("Could not export session", &error),
+            },
             UiEvent::SessionShareFinished { result } => {
                 self.session_share_pending = false;
                 match result {
@@ -521,26 +518,23 @@ impl App {
                             self.transcript.push_str(&sanitize_single_line(&link));
                         }
                         self.transcript.push('\n');
+                        self.follow_stream_output();
                     }
-                    Err(error) => self.status = sanitize_terminal_text(&error),
+                    Err(error) => self.report_command_error("Could not share session", &error),
                 }
-                self.follow_stream_output();
             }
             UiEvent::BugReportFinished { result } => {
                 self.bug_report_pending = false;
-                self.status = match result {
+                match result {
                     Ok(id) => {
                         let id = sanitize_single_line(&id);
                         self.transcript
                             .push_str(&format!("\n[bug report sent] {id}\n"));
                         self.follow_stream_output();
-                        format!("Bug report sent · {id}")
+                        self.status = format!("Bug report sent · {id}");
                     }
-                    Err(error) => format!(
-                        "Could not send bug report: {}",
-                        sanitize_terminal_text(&error)
-                    ),
-                };
+                    Err(error) => self.report_command_error("Could not send bug report", &error),
+                }
             }
             UiEvent::HtmlPreviewOpened(result) => {
                 self.status = match result {
@@ -1435,15 +1429,12 @@ impl App {
                     apply_clipboard_paste(self, target, payload);
                 }
             }
-            UiEvent::AssistantCopyUnavailable { error } => {
-                self.status = match error {
-                    Some(error) => format!(
-                        "Could not read the last message: {}",
-                        sanitize_terminal_text(&error)
-                    ),
-                    None => "No assistant message to copy".to_owned(),
-                };
-            }
+            UiEvent::AssistantCopyUnavailable { error } => match error {
+                Some(error) => self.report_command_error("Could not read the last message", &error),
+                None => {
+                    self.report_diagnostic("No assistant message to copy", CLIPBOARD_FLASH_DURATION)
+                }
+            },
             UiEvent::ClipboardCopyFinished {
                 text,
                 truncated,

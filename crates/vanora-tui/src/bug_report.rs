@@ -65,7 +65,8 @@ pub(crate) fn report_bug(ctx: &mut CommandContext<'_>, prompt: &str, description
     let tab = &mut ctx.tabs[ctx.active_tab];
     clear_submitted_command(&mut tab.app, prompt);
     if tab.app.bug_report_pending {
-        tab.app.status = "A bug report is already being sent".to_owned();
+        tab.app
+            .report_diagnostic("A bug report is already being sent", Duration::from_secs(3));
         return true;
     }
     let grant = tab

@@ -194,6 +194,80 @@ fn bug_asks_before_sending_and_defaults_to_diagnostics_only() {
     assert!(event_rx.try_recv().is_err());
 }
 
+#[test]
+fn command_failures_render_once_in_transcript_with_flash_and_short_status() {
+    init_test_theme();
+    let long_remote_error = "Submit bug report to vanora.dev: Vanora rejected the bug report (HTTP 502 Bad Gateway): upstream unavailable\x1b[31m\x07";
+    let cases = [
+        (
+            "Could not share session",
+            UiEvent::SessionShareFinished {
+                result: Err(long_remote_error.to_owned()),
+            },
+        ),
+        (
+            "Could not send bug report",
+            UiEvent::BugReportFinished {
+                result: Err(long_remote_error.to_owned()),
+            },
+        ),
+        (
+            "Could not export session",
+            UiEvent::ExportFinished {
+                format: vanora_core::runtime::SessionExportFormat::Html,
+                result: Err(long_remote_error.to_owned()),
+            },
+        ),
+        (
+            "Could not read sandbox status",
+            UiEvent::SandboxCommandFinished {
+                markdown: None,
+                status: format!(
+                    "Could not read the Core host's sandbox status: {long_remote_error}"
+                ),
+            },
+        ),
+    ];
+
+    for (headline, event) in cases {
+        let mut app = test_app();
+        let is_share = matches!(event, UiEvent::SessionShareFinished { .. });
+        let is_bug = matches!(event, UiEvent::BugReportFinished { .. });
+        let is_sandbox = matches!(event, UiEvent::SandboxCommandFinished { .. });
+        app.session_share_pending = is_share;
+        app.bug_report_pending = is_bug;
+        app.sandbox_command_pending = is_sandbox;
+        app.handle_worker_event(event);
+
+        assert!(!app.session_share_pending);
+        assert!(!app.bug_report_pending);
+        assert!(!app.sandbox_command_pending);
+        assert_eq!(app.status, headline);
+        let flash = app
+            .flash
+            .as_ref()
+            .expect("command failure shows a flash alert");
+        assert!(flash.message.contains(headline), "{}", flash.message);
+        assert!(
+            flash.message.contains("HTTP 502 Bad Gateway"),
+            "{}",
+            flash.message
+        );
+        assert!(!flash.message.contains('\x1b'));
+        assert!(!flash.message.contains('\x07'));
+
+        let (_, rows) = draw_rows(&app, &[], 80, 24);
+        let rendered = rows.transcript.rows.join("\n");
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\x07'));
+        assert_eq!(
+            rendered.matches("HTTP 502 Bad Gateway").count(),
+            1,
+            "{headline} should appear once in selectable transcript rows without duplicating into status details:\n{rendered}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn registered_slash_arguments_use_the_existing_handlers() {
     let mut tabs = [test_tab(1)];

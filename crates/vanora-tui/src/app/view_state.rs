@@ -696,6 +696,22 @@ impl App {
         self.set_flash(sanitize_single_line(message), duration);
     }
 
+    /// Records a command failure in the transcript, flashes a one-line alert,
+    /// and keeps a short headline on the status row so narrow terminals do not
+    /// spill a second muted copy beneath the transcript notice.
+    pub(crate) fn report_command_error(&mut self, headline: &str, detail: &str) {
+        let headline = sanitize_single_line(headline);
+        let detail = sanitize_terminal_text(detail).trim().to_owned();
+        let message = if detail.is_empty() {
+            headline.clone()
+        } else {
+            format!("{headline}: {detail}")
+        };
+        self.status = headline;
+        self.set_flash(sanitize_single_line(&message), Duration::from_secs(5));
+        self.append_transcript_notice("error", message);
+    }
+
     /// Drops a flash whose deadline passed and reports it, so the frame that cleared the message is
     /// painted once the copy confirmation ran out.
     pub(crate) fn expire_flash(&mut self, now: Instant) -> bool {
