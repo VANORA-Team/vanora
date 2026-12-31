@@ -9,14 +9,15 @@
 use std::{borrow::Cow, path::Path};
 
 use ratatui::{
-    style::Style,
+    style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 use serde_json::Value;
+use vanora_tui_sdk::markdown::code::{CodeStyle, highlight_code_line};
 
 use crate::{
-    ImageCellSize, ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme,
-    tool_call_title, widgets::text,
+    ImageCellSize, ToolCallDetails, bash_display_command, sanitize_single_line,
+    sanitize_terminal_text, theme, widgets::text,
 };
 
 mod details;
@@ -28,10 +29,12 @@ mod tests;
 pub(crate) use details::format_size;
 use details::{output_shown_lines, render_tool_result_details, tool_result_detail_rows};
 use previews::{
-    collapsed_bash_preview, collapsed_edit_preview, collapsed_read_preview_state,
-    collapsed_search_preview, collapsed_todo_list_preview, collapsed_write_preview,
-    expanded_read_lines, has_edit_diff, has_patch_files, more_lines_hint, session_search_hits,
-    session_search_rows, write_content_lines,
+    agent_has_multiline_task, codemode_code_lines, codemode_line_count,
+    collapsed_agent_steps_preview, collapsed_bash_preview, collapsed_codemode_preview,
+    collapsed_edit_preview, collapsed_read_preview_state, collapsed_search_preview,
+    collapsed_todo_list_preview, collapsed_write_preview, expanded_agent_assignment_rows,
+    expanded_read_lines, expanded_write_lines, has_edit_diff, has_patch_files, more_lines_hint,
+    session_search_hits, session_search_rows, write_content_lines,
 };
 
 /// How one call state dresses its card: the frame color and the status icon in the title.
@@ -285,6 +288,198 @@ pub(crate) struct CardRows {
 /// The fewest and the most body rows a card's viewport shows at once.
 const VIEWPORT_MIN_ROWS: usize = 8;
 const VIEWPORT_MAX_ROWS: usize = 16;
+/// Maximum wrapped rows of an overflowing call header or command shown inside a collapsed card.
+const MAX_COLLAPSED_HEADER_ROWS: usize = 6;
+
+fn bash_command_code_style() -> CodeStyle {
+    let fg = |token: &str| Style {
+        fg: theme::color(token).filter(|color| *color != Color::Reset),
+        ..Style::default()
+    };
+    let fg_bold = |token: &str| fg(token).add_modifier(Modifier::BOLD);
+    CodeStyle {
+        plain: fg_bold("toolTitle"),
+        comment: fg("syntaxComment"),
+        keyword: fg_bold("syntaxKeyword"),
+        function: fg_bold("syntaxFunction"),
+        variable: fg_bold("syntaxVariable"),
+        string: fg_bold("syntaxString"),
+        number: fg_bold("syntaxNumber"),
+        type_name: fg_bold("syntaxType"),
+        operator: fg_bold("accent"),
+        punctuation: fg_bold("toolTitle"),
+    }
+}
+
+fn highlight_bash_command_spans(line: &str, in_block_comment: &mut bool) -> Vec<Span<'static>> {
+    let sanitized = sanitize_terminal_text(line);
+    highlight_code_line(
+        &sanitized,
+        "bash",
+        in_block_comment,
+        &bash_command_code_style(),
+    )
+}
+
+fn highlight_bash_command_rows(command: &str) -> Vec<Line<'static>> {
+    let mut in_block_comment = false;
+    let prompt_style = theme::fg("bashMode").add_modifier(Modifier::BOLD);
+    command
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let mut spans = if index == 0 {
+                vec![text::span(prompt_style, "$ ")]
+            } else {
+                vec![text::span(text::decoration(Style::default()), "  ")]
+            };
+            spans.extend(highlight_bash_command_spans(line, &mut in_block_comment));
+            text::line(spans)
+        })
+        .collect()
+}
+
+fn bash_timeout_span(detail: &ToolCallDetails) -> Option<Span<'static>> {
+    (detail.name == "bash")
+        .then(|| detail.input.get("timeout").and_then(Value::as_u64))
+        .flatten()
+        .map(|timeout| text::span(theme::fg("warning"), format!(" (timeout {timeout}s)")))
+}
+
+fn bash_fallback_title(detail: &ToolCallDetails) -> Vec<Span<'static>> {
+    let mut title = vec![text::span(
+        theme::fg("toolTitle").add_modifier(Modifier::BOLD),
+        "bash",
+    )];
+    if let Some(timeout) = bash_timeout_span(detail) {
+        title.push(timeout);
+    }
+    title
+}
+
+fn bash_inline_title(
+    detail: &ToolCallDetails,
+    command: &str,
+    max_width: usize,
+) -> Option<Vec<Span<'static>>> {
+    if command.contains('\n') {
+        return None;
+    }
+    let mut in_block_comment = false;
+    let mut spans = vec![text::span(
+        theme::fg("bashMode").add_modifier(Modifier::BOLD),
+        "$ ",
+    )];
+    spans.extend(highlight_bash_command_spans(command, &mut in_block_comment));
+    if let Some(timeout) = bash_timeout_span(detail) {
+        spans.push(timeout);
+    }
+    let width: usize = spans
+        .iter()
+        .map(|span| crate::display_width(span.content.as_ref()))
+        .sum();
+    (width <= max_width).then_some(spans)
+}
+
+/// Decides whether a `bash` command stays in the card's top border or moves into the body where it
+/// can wrap across rows without clipping.
+fn bash_card_header(
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+    max_width: usize,
+) -> (Vec<Span<'static>>, Option<String>) {
+    let Some(command) = bash_display_command(detail, workspace_root) else {
+        return (bash_fallback_title(detail), None);
+    };
+    if let Some(inline) = bash_inline_title(detail, &command, max_width) {
+        (inline, None)
+    } else {
+        (bash_fallback_title(detail), Some(command))
+    }
+}
+
+fn card_divider_row(inner: usize) -> Line<'static> {
+    text::line(vec![text::span(
+        text::frame_decoration(theme::fg("borderMuted")),
+        "─".repeat(inner),
+    )])
+}
+
+/// Drops a single leading `" "` or `" · "` separator when moving arguments from the top border
+/// into the card body below the tool name.
+fn trim_leading_separator(spans: &[Span<'static>]) -> Vec<Span<'static>> {
+    let mut iter = spans.iter();
+    let Some(first) = iter.next() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(spans.len());
+    let content = first.content.as_ref();
+    if content == " " || content == " · " {
+        // Standalone separator span between the tool name and a linked target or command.
+    } else if let Some(stripped) = content
+        .strip_prefix(" · ")
+        .or_else(|| content.strip_prefix(' '))
+    {
+        if !stripped.is_empty() {
+            out.push(text::span(first.style, stripped.to_owned()));
+        }
+    } else {
+        out.push(first.clone());
+    }
+    out.extend(iter.cloned());
+    out
+}
+
+/// Decides what stays on the card's top border versus what wraps at the top of the card body so
+/// long paths, patterns, URLs, or commands are never clipped by the single-line border.
+fn card_header(
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+    max_width: usize,
+) -> (Vec<Span<'static>>, Option<Vec<Line<'static>>>) {
+    if detail.name == "bash" {
+        let (title, command) = bash_card_header(detail, workspace_root, max_width);
+        return (
+            title,
+            command.map(|command| highlight_bash_command_rows(&command)),
+        );
+    }
+    if detail.name == "codemode"
+        && let Some(line_count) = codemode_line_count(&detail.input)
+    {
+        let noun = if line_count == 1 { "line" } else { "lines" };
+        return (
+            vec![
+                text::span(
+                    theme::fg("toolTitle").add_modifier(Modifier::BOLD),
+                    "codemode",
+                ),
+                text::span(theme::fg("muted"), format!(" · {line_count} {noun}")),
+            ],
+            None,
+        );
+    }
+    let hyperlinks = crate::terminal_supports_hyperlinks();
+    let full_title = link_title_url(
+        link_title_path(
+            crate::approval_call_title(detail, workspace_root),
+            detail,
+            workspace_root,
+            hyperlinks,
+        ),
+        detail,
+        hyperlinks,
+    );
+    let Some(head_span) = full_title.spans.first().cloned() else {
+        return (Vec::new(), None);
+    };
+    let arg_spans = trim_leading_separator(&full_title.spans[1..]);
+    if arg_spans.is_empty() || text::line_width(&full_title) <= max_width {
+        (full_title.spans, None)
+    } else {
+        (vec![head_span], Some(vec![text::line(arg_spans)]))
+    }
+}
 
 /// The rows one tool call paints in `view`.
 pub(crate) fn render_card(
@@ -294,6 +489,8 @@ pub(crate) fn render_card(
     workspace_root: Option<&Path>,
     tool_details_key: &str,
 ) -> CardRows {
+    let detail = crate::session_transcript::displayed_tool_detail(detail);
+    let detail = detail.as_ref();
     let card = CardStyle::of(detail);
     let width = frame_inner_width(width);
     if let Some(preview) = crate::html_preview::preview_info(detail) {
@@ -303,7 +500,7 @@ pub(crate) fn render_card(
         );
         let lines = frame_card(
             vec![text::span(
-                theme::fg("toolTitle"),
+                theme::fg("toolTitle").add_modifier(Modifier::BOLD),
                 sanitize_single_line(&preview.title),
             )],
             vec![text::line(vec![label])],
@@ -322,16 +519,23 @@ pub(crate) fn render_card(
     let inline_image = detail.shows_image_inline();
     if inline_image || view.show_details {
         let lines = if inline_image {
+            let (title, header_rows) = card_header(detail, workspace_root, width.saturating_sub(4));
             frame_card(
-                collapsed_title(detail, workspace_root),
-                full_body(detail, width, view.image_cell_size),
+                title,
+                full_body(
+                    detail,
+                    width,
+                    workspace_root,
+                    view.image_cell_size,
+                    header_rows,
+                ),
                 None,
                 &card,
                 view.focused,
                 width,
             )
         } else {
-            expanded(detail, view, &card, width)
+            expanded(detail, view, &card, width, workspace_root)
         };
         return CardRows {
             lines,
@@ -340,7 +544,7 @@ pub(crate) fn render_card(
             viewport_rows: None,
         };
     }
-    let (lines, scrollable) = collapsed(
+    let (lines, scrollable, output_omitted) = collapsed(
         detail,
         view.focused,
         width,
@@ -353,13 +557,17 @@ pub(crate) fn render_card(
             // The viewport keeps at least the collapsed card's height, so focusing it never
             // shrinks the card under the pointer.
             let collapsed_body = lines.len().saturating_sub(3);
+            let (title, header_rows) = card_header(detail, workspace_root, width.saturating_sub(4));
             let (lines, geometry, rows) = viewport(
                 detail,
                 &card,
-                collapsed_title(detail, workspace_root),
+                title,
                 width,
+                workspace_root,
                 view,
                 collapsed_body,
+                header_rows,
+                output_omitted,
             );
             CardRows {
                 lines,
@@ -381,30 +589,42 @@ pub(crate) fn render_card(
 /// right rail and the visible range in the bottom border. A focused viewport is framed in the
 /// accent color; one that lost focus keeps its window and scroll position in the card's own
 /// frame. Returns the rows, where the window sits, and the whole wrapped body.
+#[allow(clippy::too_many_arguments)]
 fn viewport(
     detail: &ToolCallDetails,
     card: &CardStyle,
     title: Vec<Span<'static>>,
     inner: usize,
+    workspace_root: Option<&Path>,
     view: CardView,
     collapsed_body: usize,
+    header_rows: Option<Vec<Line<'static>>>,
+    output_omitted: bool,
 ) -> (Vec<Line<'static>>, ViewportGeometry, Vec<Line<'static>>) {
     let focused = view.viewport_focused;
-    let rows = text::wrap_lines(&full_body(detail, inner, view.image_cell_size), inner);
+    let rows = text::wrap_lines(
+        &full_body(
+            detail,
+            inner,
+            workspace_root,
+            view.image_cell_size,
+            header_rows,
+        ),
+        inner,
+    );
     let total = rows.len().max(1);
     let height = collapsed_body
         .clamp(VIEWPORT_MIN_ROWS, VIEWPORT_MAX_ROWS)
         .min(total);
     let max = total - height;
-    // A command's output is read from its end, the way its collapsed preview showed it.
+    // A command's output is read from its end, the way its collapsed preview showed it, unless
+    // the card only opened to reveal hidden command lines.
+    let start_at_end = matches!(detail.name.as_str(), "bash" | "write_stdin")
+        && (detail.name != "bash" || output_omitted);
     let start = view
         .viewport
         .flatten()
-        .unwrap_or(if matches!(detail.name.as_str(), "bash" | "write_stdin") {
-            max
-        } else {
-            0
-        })
+        .unwrap_or(if start_at_end { max } else { 0 })
         .min(max);
     let geometry = ViewportGeometry { height, max, start };
     let window = rows
@@ -461,27 +681,6 @@ fn viewport(
     (lines, geometry, rows)
 }
 
-/// The title a collapsed card's top border carries: the call, its path or pattern, and a bash
-/// command's timeout.
-fn collapsed_title(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> Vec<Span<'static>> {
-    let mut title = link_title_path(
-        tool_call_title(detail, workspace_root),
-        detail,
-        workspace_root,
-        crate::terminal_supports_hyperlinks(),
-    )
-    .spans;
-    if detail.name == "bash"
-        && let Some(timeout) = detail.input.get("timeout").and_then(Value::as_u64)
-    {
-        title.push(text::span(
-            theme::fg("toolTitle"),
-            format!(" (timeout {timeout}s)"),
-        ));
-    }
-    title
-}
-
 /// A successful patch's per-file diffs replace the redundant file list in both views.
 fn patch_details(detail: &ToolCallDetails) -> Option<&Value> {
     if detail.name != "apply_patch" || detail.is_error {
@@ -503,7 +702,7 @@ fn collapsed(
     workspace_root: Option<&Path>,
     tool_details_key: &str,
     card: &CardStyle,
-) -> (Vec<Line<'static>>, bool) {
+) -> (Vec<Line<'static>>, bool, bool) {
     let output_style = theme::fg(if detail.is_error {
         "error"
     } else {
@@ -589,14 +788,12 @@ fn collapsed(
         )
     };
 
-    let title = collapsed_title(detail, workspace_root);
-    let hides_content = !is_todo_list
-        && (preview_start_notice.is_some()
-            || (more_notice.is_some() && !preview_lines.is_empty())
-            || read_hides_content
-            || (detail.name == "write"
-                && !detail.is_error
-                && write_content_lines(detail).is_some()));
+    let (title, body_header_rows) = card_header(detail, workspace_root, width.saturating_sub(4));
+    let output_omitted = preview_start_notice.is_some();
+    let has_more_preview = more_notice.is_some() && !preview_lines.is_empty();
+    let mut header_hides_content = false;
+    let mut codemode_hides_content = false;
+    let mut agent_hides_content = false;
     let mut lines = Vec::new();
     if detail.name == "edit" && !detail.finished && detail.preview_details.is_none() {
         lines.extend(collapsed_edit_preview(&detail.input, tool_details_key));
@@ -626,16 +823,86 @@ fn collapsed(
     if detail.output_truncated {
         lines.push(muted_row("… earlier live output omitted"));
     }
-    if let Some(preview_details) = patch.or(detail.preview_details.as_ref()) {
+    let collapsed_details = patch.or(detail.preview_details.as_ref()).or_else(|| {
+        (detail.name == "codemode")
+            .then(|| {
+                detail
+                    .result_details
+                    .as_ref()
+                    .filter(|details| details.get("calls").is_some())
+            })
+            .flatten()
+    });
+    if let Some(preview_details) = collapsed_details {
         lines.extend(tool_result_detail_rows(
             preview_details,
             output_shown_lines(detail),
             false,
         ));
     }
+    if detail.name == "codemode"
+        && let Some((mut code_rows, hides_code)) =
+            collapsed_codemode_preview(&detail.input, tool_details_key)
+    {
+        codemode_hides_content = hides_code;
+        if !lines.is_empty() {
+            code_rows.push(card_divider_row(width));
+            code_rows.extend(lines);
+        }
+        lines = code_rows;
+    }
+    if detail.name == "agent" {
+        if let Some((mut step_rows, hides_steps)) = collapsed_agent_steps_preview(&detail.input) {
+            agent_hides_content |= hides_steps;
+            if !lines.is_empty() {
+                step_rows.push(card_divider_row(width));
+                step_rows.extend(lines);
+            }
+            lines = step_rows;
+        }
+        agent_hides_content |= agent_has_multiline_task(&detail.input);
+    }
+    if let Some(header_rows) = body_header_rows {
+        let wrapped = text::wrap_lines(&header_rows, width);
+        let mut command_rows = if wrapped.len() > MAX_COLLAPSED_HEADER_ROWS {
+            header_hides_content = true;
+            let hidden = wrapped.len() - MAX_COLLAPSED_HEADER_ROWS;
+            let noun = if detail.name == "bash" {
+                "command"
+            } else {
+                "header"
+            };
+            let mut rows = wrapped
+                .into_iter()
+                .take(MAX_COLLAPSED_HEADER_ROWS)
+                .collect::<Vec<_>>();
+            rows.push(muted_row(format!(
+                "... ({hidden} more {noun} lines, {tool_details_key} to expand)"
+            )));
+            rows
+        } else {
+            wrapped
+        };
+        if !lines.is_empty() {
+            command_rows.push(card_divider_row(width));
+            command_rows.extend(lines);
+        }
+        lines = command_rows;
+    }
+    let hides_content = !is_todo_list
+        && (header_hides_content
+            || codemode_hides_content
+            || agent_hides_content
+            || output_omitted
+            || has_more_preview
+            || read_hides_content
+            || (detail.name == "write"
+                && !detail.is_error
+                && write_content_lines(detail).is_some()));
     (
         frame_card(title, lines, bash_timer(detail), card, focused, width),
         hides_content,
+        output_omitted,
     )
 }
 
@@ -644,22 +911,21 @@ fn expanded(
     view: CardView,
     card: &CardStyle,
     width: usize,
+    workspace_root: Option<&Path>,
 ) -> Vec<Line<'static>> {
-    let mut title = if detail.name == "write_stdin" {
-        collapsed_title(detail, None)
-    } else {
-        vec![text::span(
-            theme::fg("toolTitle").add_modifier(ratatui::style::Modifier::BOLD),
-            sanitize_single_line(&detail.name),
-        )]
-    };
+    const HIDE_LABEL: &str = " · − Hide details";
+    let max_inline = width.saturating_sub(4 + crate::display_width(HIDE_LABEL));
+    let (mut title, header_rows) = card_header(detail, workspace_root, max_inline);
     // The hide button is a control, not part of the card's text: a selection skips it and a
     // copy leaves it out.
-    title.push(text::span(
-        text::decoration(theme::fg("muted")),
-        " · − Hide details",
-    ));
-    let body = full_body(detail, width, view.image_cell_size);
+    title.push(text::span(text::decoration(theme::fg("muted")), HIDE_LABEL));
+    let body = full_body(
+        detail,
+        width,
+        workspace_root,
+        view.image_cell_size,
+        header_rows,
+    );
     frame_card(title, body, bash_timer(detail), card, view.focused, width)
 }
 
@@ -668,12 +934,14 @@ fn expanded(
 fn full_body(
     detail: &ToolCallDetails,
     width: usize,
+    workspace_root: Option<&Path>,
     image_cell_size: Option<ImageCellSize>,
+    header_rows: Option<Vec<Line<'static>>>,
 ) -> Vec<Line<'static>> {
     let mut rows = Rows::new();
     let result_only = shows_result_only(&detail.name);
     if result_only {
-        push_expanded_result(detail, &mut rows);
+        push_expanded_result(detail, width, workspace_root, &mut rows);
     } else {
         let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
         rows.push_styled(theme::fg("muted"), "Input:");
@@ -733,6 +1001,13 @@ fn full_body(
     let mut body = rows.finish();
     while body.last().is_some_and(|row| text::line_width(row) == 0) {
         body.pop();
+    }
+    if let Some(mut header_rows) = header_rows {
+        if !body.is_empty() {
+            header_rows.push(card_divider_row(width));
+            header_rows.extend(body);
+        }
+        return header_rows;
     }
     body
 }
@@ -796,7 +1071,7 @@ fn styled_row(style: Style, text: impl Into<std::borrow::Cow<'static, str>>) -> 
 }
 
 /// The tools whose call line links its path, the way pi's `linkPath` does for read/edit/write.
-const LINKED_PATH_TOOLS: [&str; 3] = ["read", "edit", "write"];
+const LINKED_PATH_TOOLS: [&str; 4] = ["read", "edit", "write", "image_generate"];
 
 /// The columns a card frame takes around its rows.
 const FRAME_COLUMNS: usize = text::FRAME_COLUMNS;
@@ -944,6 +1219,44 @@ fn link_title_path(
     title
 }
 
+/// The `http(s)://` URL target a `web_fetch` title links when the terminal supports OSC 8 links.
+fn url_link_target(detail: &ToolCallDetails, hyperlinks: bool) -> Option<&str> {
+    if !hyperlinks || detail.name != "web_fetch" {
+        return None;
+    }
+    let url = detail.input.get("url").and_then(Value::as_str)?.trim();
+    let valid_scheme = url.starts_with("https://") || url.starts_with("http://");
+    let safe = !url.chars().any(|ch| ch.is_control() || ch.is_whitespace());
+    (valid_scheme && safe).then_some(url)
+}
+
+/// Wraps the URL segment of `web_fetch` in one OSC 8 hyperlink span so the terminal opens it.
+fn link_title_url(
+    mut title: Line<'static>,
+    detail: &ToolCallDetails,
+    hyperlinks: bool,
+) -> Line<'static> {
+    let Some(url) = url_link_target(detail, hyperlinks) else {
+        return title;
+    };
+    let Some(span) = title.spans.get(1) else {
+        return title;
+    };
+    let style = span.style;
+    let content = span.content.to_string();
+    let (lead, label) = content
+        .strip_prefix(' ')
+        .map_or(("", content.as_str()), |label| (" ", label));
+    if label.is_empty() {
+        return title;
+    }
+    title.spans[1] = text::span(style, format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\"));
+    if !lead.is_empty() {
+        title.spans.insert(1, text::span(style, lead.to_owned()));
+    }
+    title
+}
+
 fn muted_row(text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
     styled_row(theme::fg("muted"), text)
 }
@@ -981,7 +1294,7 @@ fn bash_timer(detail: &ToolCallDetails) -> Option<String> {
 }
 
 /// The tools whose expanded card paints the call's result instead of its JSON arguments.
-const RESULT_FIRST_TOOLS: [&str; 13] = [
+const RESULT_FIRST_TOOLS: [&str; 15] = [
     "bash",
     "write_stdin",
     "ps",
@@ -997,6 +1310,8 @@ const RESULT_FIRST_TOOLS: [&str; 13] = [
     "create_preview",
     "publish_preview",
     "ask",
+    "codemode",
+    "agent",
 ];
 
 /// An `ask` card's rows: each question, with the answer it got under it, or a note that the call
@@ -1061,7 +1376,12 @@ fn output_color(detail: &ToolCallDetails) -> &'static str {
 }
 
 /// The expanded body of a result-first tool: its result instead of the input arguments.
-fn push_expanded_result(detail: &ToolCallDetails, rows: &mut Rows) {
+fn push_expanded_result(
+    detail: &ToolCallDetails,
+    width: usize,
+    workspace_root: Option<&Path>,
+    rows: &mut Rows,
+) {
     let output_style = theme::fg(output_color(detail));
     let cleaned = clean_card_output(detail);
     let push_output = |rows: &mut Rows, output: &str| {
@@ -1100,13 +1420,44 @@ fn push_expanded_result(detail: &ToolCallDetails, rows: &mut Rows) {
         "apply_patch" if patch_details(detail).is_some() => {}
         "write" if !detail.is_error => match write_content_lines(detail) {
             Some(lines) => {
-                for line in lines {
-                    rows.push_styled(output_style, &sanitize_terminal_text(line));
+                let path = detail.input.get("path").and_then(Value::as_str);
+                for line in expanded_write_lines(&lines, path, output_style) {
+                    rows.push_spans(line.spans);
                     rows.newline();
                 }
             }
             None => push_output(rows, &cleaned),
         },
+        "codemode" => {
+            let has_calls = detail
+                .result_details
+                .as_ref()
+                .or(detail.preview_details.as_ref())
+                .and_then(|details| details.get("calls"))
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty());
+            if let Some(code_lines) = codemode_code_lines(&detail.input) {
+                rows.push_lines(code_lines);
+                rows.newline();
+                if !cleaned.is_empty() || has_calls {
+                    rows.push_spans(card_divider_row(width).spans);
+                    rows.newline();
+                }
+            }
+            push_output(rows, &cleaned);
+        }
+        "agent" => {
+            let assignment = expanded_agent_assignment_rows(&detail.input, workspace_root);
+            if !assignment.is_empty() {
+                rows.push_lines(assignment);
+                rows.newline();
+                if !cleaned.is_empty() {
+                    rows.push_spans(card_divider_row(width).spans);
+                    rows.newline();
+                }
+            }
+            push_output(rows, &cleaned);
+        }
         _ => push_output(rows, &cleaned),
     }
 }

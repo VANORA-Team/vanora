@@ -614,7 +614,7 @@ fn tool_rows(
         awaiting_call_header: false,
         cold_payload: None,
     };
-    let card = tool_card::render_card(
+    tool_card::render_card(
         &detail,
         tool_card::CardView {
             show_details: open,
@@ -627,18 +627,7 @@ fn tool_rows(
         app.workspace_root.as_deref(),
         OPEN_KEY,
     )
-    .lines;
-    if !open {
-        return card;
-    }
-    // An open card shows the result, which for most tools leaves the call out of its title; the
-    // call itself, in full, goes above it.
-    let mut rows = vec![crate::tool_call_title(
-        &detail,
-        app.workspace_root.as_deref(),
-    )];
-    rows.extend(card);
-    rows
+    .lines
 }
 
 fn retry_rows(

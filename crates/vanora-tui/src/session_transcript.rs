@@ -4,17 +4,39 @@ use super::*;
 /// scheduler emitted for the target, including JSON-encoded arguments.
 pub(crate) fn displayed_tool(name: &str, input: Value) -> (String, Value) {
     if name == "tool_call"
-        && let Some(target) = input.get("name").and_then(Value::as_str)
-        && let Some(arguments) = input.get("arguments")
-        && let Some(arguments) = match arguments {
-            Value::String(raw) => serde_json::from_str::<Value>(raw).ok(),
-            value => Some(value.clone()),
-        }
-        .filter(Value::is_object)
+        && let Some(target) = input
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|target| !target.is_empty() && *target != "tool_call")
     {
-        return (target.to_owned(), arguments);
+        let arguments = match input.get("arguments") {
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
+            Some(Value::Null) | None => Some(Value::Object(serde_json::Map::new())),
+            Some(value) => Some(value.clone()),
+        };
+        if let Some(arguments) = arguments.filter(Value::is_object) {
+            return (target.to_owned(), arguments);
+        }
     }
     (name.to_owned(), input)
+}
+
+/// Unwraps a deferred `tool_call` envelope without allocating for direct tool calls.
+pub(crate) fn displayed_tool_detail(
+    detail: &ToolCallDetails,
+) -> std::borrow::Cow<'_, ToolCallDetails> {
+    if detail.name != "tool_call" {
+        return std::borrow::Cow::Borrowed(detail);
+    }
+    let (name, input) = displayed_tool(&detail.name, detail.input.clone());
+    if name == "tool_call" {
+        return std::borrow::Cow::Borrowed(detail);
+    }
+    let mut unwrapped = detail.clone();
+    unwrapped.name = name;
+    unwrapped.input = input;
+    std::borrow::Cow::Owned(unwrapped)
 }
 
 /// The text of every user message in `messages`, the active branch's message records oldest

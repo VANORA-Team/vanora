@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use ratatui::{style::Style, text::Line};
+use ratatui::{
+    style::{Modifier, Style},
+    text::Line,
+};
 use serde_json::Value;
 
 use crate::{
@@ -75,6 +78,274 @@ pub(super) fn write_content_lines(detail: &ToolCallDetails) -> Option<Vec<&str>>
         lines.pop();
     }
     (!lines.is_empty()).then_some(lines)
+}
+
+/// The expanded write body: every written line, syntax-highlighted by file extension when known.
+pub(super) fn expanded_write_lines(
+    lines: &[&str],
+    path: Option<&str>,
+    style: Style,
+) -> Vec<Line<'static>> {
+    let language = path.and_then(read_preview_language);
+    let mut in_block_comment = false;
+    lines
+        .iter()
+        .map(|line| {
+            let sanitized = sanitize_terminal_text(line);
+            match &language {
+                Some(language) => text::line(markdown::highlight_tool_line(
+                    language,
+                    &sanitized,
+                    &mut in_block_comment,
+                )),
+                None => styled_row(style, sanitized),
+            }
+        })
+        .collect()
+}
+
+/// The trimmed JavaScript source lines a `codemode` call executes.
+fn codemode_raw_lines(input: &Value) -> Option<Vec<&str>> {
+    let code = input.get("code").and_then(Value::as_str)?;
+    let mut lines: Vec<&str> = code.lines().collect();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// How many source lines a `codemode` call carries (excluding trailing blank lines).
+pub(super) fn codemode_line_count(input: &Value) -> Option<usize> {
+    codemode_raw_lines(input).map(|lines| lines.len())
+}
+
+/// Every JavaScript source line of a `codemode` call, syntax-highlighted as `"js"`.
+pub(super) fn codemode_code_lines(input: &Value) -> Option<Vec<Line<'static>>> {
+    let lines = codemode_raw_lines(input)?;
+    let mut in_block_comment = false;
+    Some(
+        lines
+            .into_iter()
+            .map(|line| {
+                let sanitized = sanitize_terminal_text(line);
+                text::line(markdown::highlight_tool_line(
+                    "js",
+                    &sanitized,
+                    &mut in_block_comment,
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// The collapsed `codemode` code preview: up to 5 JS-highlighted rows plus a fold notice.
+pub(super) fn collapsed_codemode_preview(
+    input: &Value,
+    tool_details_key: &str,
+) -> Option<(Vec<Line<'static>>, bool)> {
+    const MAX_PREVIEW_LINES: usize = 5;
+
+    let mut lines = codemode_code_lines(input)?;
+    let hidden = lines.len().saturating_sub(MAX_PREVIEW_LINES);
+    if hidden > 0 {
+        lines.truncate(MAX_PREVIEW_LINES);
+        lines.push(muted_row(format!(
+            "... ({hidden} more code lines, {tool_details_key} to expand)"
+        )));
+    }
+    Some((lines, hidden > 0))
+}
+
+fn first_non_empty_trimmed(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+fn has_multiple_non_empty_lines(text: &str) -> bool {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(2)
+        .count()
+        > 1
+}
+
+/// Whether an `agent` call carries a multi-line prompt that a collapsed single-line header hides.
+pub(super) fn agent_has_multiline_task(input: &Value) -> bool {
+    if input
+        .get("task")
+        .and_then(Value::as_str)
+        .is_some_and(has_multiple_non_empty_lines)
+    {
+        return true;
+    }
+    ["tasks", "chain"].into_iter().any(|key| {
+        input
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("task")
+                        .and_then(Value::as_str)
+                        .is_some_and(has_multiple_non_empty_lines)
+                })
+            })
+    })
+}
+
+/// Compact per-agent preview rows for collapsed batch (`tasks`) or chain (`chain`) `agent` cards.
+pub(super) fn collapsed_agent_steps_preview(input: &Value) -> Option<(Vec<Line<'static>>, bool)> {
+    const MAX_VISIBLE_STEPS: usize = 4;
+
+    let (items, is_chain) = if let Some(tasks) = input.get("tasks").and_then(Value::as_array) {
+        (tasks, false)
+    } else {
+        let chain = input.get("chain").and_then(Value::as_array)?;
+        (chain, true)
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let role_style = theme::fg("accent").add_modifier(Modifier::BOLD);
+    let task_style = theme::fg("toolTitle");
+    let mut rows = Vec::new();
+    for (index, item) in items.iter().take(MAX_VISIBLE_STEPS).enumerate() {
+        let role = item
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .unwrap_or("agent");
+        let label = if is_chain {
+            format!("{}. {}", index + 1, sanitize_single_line(role))
+        } else {
+            format!("▸ {}", sanitize_single_line(role))
+        };
+        let mut spans = vec![text::span(role_style, label)];
+        if let Some(first_line) = item
+            .get("task")
+            .and_then(Value::as_str)
+            .and_then(first_non_empty_trimmed)
+        {
+            spans.push(text::span(
+                task_style,
+                format!(": {}", sanitize_single_line(first_line)),
+            ));
+        }
+        rows.push(text::line(spans));
+    }
+    let hidden = items.len().saturating_sub(MAX_VISIBLE_STEPS);
+    if hidden > 0 {
+        rows.push(muted_row(format!("⋯ {hidden} more agents")));
+    }
+    Some((rows, hidden > 0))
+}
+
+/// Readable expanded assignment rows for single, batch, or chain `agent` calls.
+pub(super) fn expanded_agent_assignment_rows(
+    input: &Value,
+    workspace_root: Option<&Path>,
+) -> Vec<Line<'static>> {
+    let home = crate::home_dir();
+    let shorten = |path: &str| {
+        sanitize_single_line(&crate::shorten_display_path(
+            path,
+            workspace_root,
+            home.as_deref(),
+        ))
+    };
+    fn str_in<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+    let mut rows = Vec::new();
+    let group = input
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map(|items| (items, false))
+        .or_else(|| {
+            input
+                .get("chain")
+                .and_then(Value::as_array)
+                .map(|items| (items, true))
+        });
+    if let Some((items, is_chain)) = group {
+        let role_style = theme::fg("accent").add_modifier(Modifier::BOLD);
+        let task_style = theme::fg("toolTitle");
+        let indent_style = text::decoration(Style::default());
+        for (index, item) in items.iter().enumerate() {
+            let role = str_in(item, "agent").unwrap_or("agent");
+            let label = if is_chain {
+                format!("{}. {}", index + 1, sanitize_single_line(role))
+            } else {
+                format!("▸ {}", sanitize_single_line(role))
+            };
+            let mut header = vec![text::span(role_style, label)];
+            if let Some(cwd) = str_in(item, "cwd") {
+                header.push(text::span(
+                    theme::fg("muted"),
+                    format!(" ({})", shorten(cwd)),
+                ));
+            }
+            if let Some(model) = str_in(item, "model") {
+                header.push(text::span(
+                    theme::fg("muted"),
+                    format!(" · {}", sanitize_single_line(model)),
+                ));
+            }
+            rows.push(text::line(header));
+            if let Some(task) = item.get("task").and_then(Value::as_str) {
+                let mut task_lines: Vec<&str> = task.lines().collect();
+                while task_lines.last().is_some_and(|line| line.trim().is_empty()) {
+                    task_lines.pop();
+                }
+                for line in task_lines {
+                    rows.push(text::line(vec![
+                        text::span(indent_style, "  "),
+                        text::span(task_style, sanitize_terminal_text(line)),
+                    ]));
+                }
+            }
+        }
+        return rows;
+    }
+
+    let mut meta = Vec::new();
+    let mut has_extra_meta = false;
+    if let Some(agent) = str_in(input, "agent") {
+        meta.push(sanitize_single_line(agent));
+    }
+    if let Some(resume) = str_in(input, "resume") {
+        meta.push(format!("resume {}", sanitize_single_line(resume)));
+        has_extra_meta = true;
+    }
+    if let Some(model) = str_in(input, "model") {
+        meta.push(format!("model {}", sanitize_single_line(model)));
+        has_extra_meta = true;
+    }
+    if let Some(cwd) = str_in(input, "cwd") {
+        meta.push(format!("cwd {}", shorten(cwd)));
+        has_extra_meta = true;
+    }
+    if let Some(isolation) = str_in(input, "isolation") {
+        meta.push(format!("isolation {}", sanitize_single_line(isolation)));
+        has_extra_meta = true;
+    }
+    if has_extra_meta && !meta.is_empty() {
+        rows.push(muted_row(meta.join(" · ")));
+    }
+    if let Some(task) = input.get("task").and_then(Value::as_str) {
+        let mut task_lines: Vec<&str> = task.lines().collect();
+        while task_lines.last().is_some_and(|line| line.trim().is_empty()) {
+            task_lines.pop();
+        }
+        let task_style = theme::fg("toolTitle");
+        for line in task_lines {
+            rows.push(styled_row(task_style, sanitize_terminal_text(line)));
+        }
+    }
+    rows
 }
 
 /// The collapsed write card's body: one row naming how many lines and bytes the call wrote and the

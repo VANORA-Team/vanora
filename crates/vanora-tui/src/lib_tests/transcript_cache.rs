@@ -2002,7 +2002,7 @@ fn cached_tool_detail_lines_follow_transcript_order() {
     for (detail_id, line) in &tool_lines {
         // The card's top border carries its title.
         assert!(
-            expected[*line].contains(&format!("make target-{}", detail_id - 1)),
+            strip_ansi(&expected[*line]).contains(&format!("make target-{}", detail_id - 1)),
             "detail {detail_id} points at its card title"
         );
     }

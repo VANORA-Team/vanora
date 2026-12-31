@@ -201,6 +201,23 @@ fn expanded_write_card_shows_the_whole_file_body() {
     assert!(rows.iter().any(|row| row == "15"), "{rows:?}");
     assert!(!rows.iter().any(|row| row.contains("more lines")));
     assert!(!rows.iter().any(|row| row.contains("Input:")));
+
+    let rust_write = with_output(
+        tool_detail(
+            "write",
+            json!({"path": "src/new.rs", "content": "pub fn greet() -> &'static str {\n    \"hi\"\n}\n"}),
+        ),
+        "Successfully wrote to src/new.rs",
+    );
+    let rust_lines = render(&rust_write, true, false, 80, None, "Ctrl+O");
+    assert!(
+        rust_lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| span.content == "fn" && span.style.fg == theme::fg("syntaxKeyword").fg),
+        "expanded write highlights Rust files by extension: {:?}",
+        texts(&rust_lines)
+    );
 }
 
 /// The preview wraps only the rows it shows and counts the rest, so it has to show and count
@@ -457,4 +474,159 @@ fn background_bash_card_tracks_running_then_settled_state_and_write_stdin_title(
             output_preview: "test failed".to_owned(),
         }
     ]));
+}
+
+#[test]
+fn codemode_card_highlights_js_and_keeps_calls_after_completion() {
+    init_test_theme();
+    let code = [
+        "const a = 1;",
+        "const b = 2;",
+        "const c = 3;",
+        "const d = 4;",
+        "const e = 5;",
+        "const f = 6;",
+        "const g = 7;",
+        "return a + b + c + d + e + f + g;",
+    ]
+    .join("\n");
+    let mut detail = with_output(tool_detail("codemode", json!({"code": code})), "28");
+    detail.result_details = Some(json!({
+        "calls": [
+            {"name": "grep", "args": "foo", "status": "ok", "durationMs": 12}
+        ]
+    }));
+
+    let collapsed = render_card(&detail, CardView::default(), 80, None, "Ctrl+O");
+    assert!(
+        collapsed.scrollable,
+        "a folded codemode script marks the card scrollable"
+    );
+    let rows = card_texts(&collapsed.lines);
+    assert_eq!(rows[0], "codemode · 8 lines", "{rows:?}");
+    assert!(
+        rows.iter().any(|row| row.contains("3 more code lines")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("grep") && row.contains("12 ms")),
+        "completed codemode cards keep inner tool call traces visible: {rows:?}"
+    );
+    assert!(
+        collapsed
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| span.content == "const" && span.style.fg == theme::fg("syntaxKeyword").fg),
+        "codemode code lines are JS syntax-highlighted"
+    );
+
+    let expanded = render(&detail, true, false, 80, None, "Ctrl+O");
+    let expanded_rows = card_texts(&expanded);
+    assert!(
+        expanded_rows
+            .iter()
+            .any(|row| row.contains("return a + b + c + d + e + f + g;")),
+        "{expanded_rows:?}"
+    );
+    assert!(
+        expanded_rows.iter().any(|row| row == "28"),
+        "{expanded_rows:?}"
+    );
+    assert!(
+        !expanded_rows.iter().any(|row| row.contains("Input:")),
+        "expanded codemode renders JS instead of escaped JSON input: {expanded_rows:?}"
+    );
+}
+
+#[test]
+fn agent_card_previews_steps_and_expands_readable_assignment() {
+    init_test_theme();
+    let batch = with_output(
+        tool_detail(
+            "agent",
+            json!({
+                "tasks": [
+                    {"agent": "researcher", "task": "Inspect tool_card.rs\nCheck previews too"},
+                    {"agent": "reviewer", "task": "Audit contrast"},
+                    {"agent": "tester", "task": "Run vanora-tui tests"},
+                    {"agent": "verifier", "task": "Check clippy"},
+                    {"agent": "bench", "task": "Run perf_bench"}
+                ]
+            }),
+        ),
+        "All 5 agents completed.",
+    );
+    let collapsed = render_card(&batch, CardView::default(), 90, None, "Ctrl+O");
+    assert!(collapsed.scrollable);
+    let rows = card_texts(&collapsed.lines);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("▸ researcher: Inspect tool_card.rs")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("⋯ 1 more agents")),
+        "{rows:?}"
+    );
+
+    let expanded_batch = card_texts(&render(&batch, true, false, 90, None, "Ctrl+O"));
+    assert!(
+        expanded_batch
+            .iter()
+            .any(|row| row.contains("Check previews too")),
+        "{expanded_batch:?}"
+    );
+    assert!(
+        expanded_batch.iter().any(|row| row.contains("▸ bench")),
+        "{expanded_batch:?}"
+    );
+    assert!(
+        !expanded_batch.iter().any(|row| row.contains("Input:")),
+        "{expanded_batch:?}"
+    );
+
+    let single = with_output(
+        tool_detail(
+            "agent",
+            json!({
+                "agent": "fixer",
+                "model": "sonnet",
+                "cwd": "/work/crates/vanora-tui",
+                "task": "Fix card contrast\nPreserve OSC8 links"
+            }),
+        ),
+        "Done fixing cards.",
+    );
+    let expanded_single = card_texts(&render(
+        &single,
+        true,
+        false,
+        90,
+        Some(Path::new("/work")),
+        "Ctrl+O",
+    ));
+    assert!(
+        expanded_single
+            .iter()
+            .any(|row| row.contains("model sonnet") && row.contains("cwd crates/vanora-tui")),
+        "{expanded_single:?}"
+    );
+    assert!(
+        expanded_single
+            .iter()
+            .any(|row| row == "Preserve OSC8 links"),
+        "{expanded_single:?}"
+    );
+    assert!(
+        expanded_single
+            .iter()
+            .any(|row| row == "Done fixing cards."),
+        "{expanded_single:?}"
+    );
+    assert!(
+        !expanded_single.iter().any(|row| row.contains("Input:")),
+        "{expanded_single:?}"
+    );
 }

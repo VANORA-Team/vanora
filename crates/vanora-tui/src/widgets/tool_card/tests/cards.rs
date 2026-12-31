@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::{display_width, widgets::init_test_theme};
+use crate::{display_width, tool_call_title, widgets::init_test_theme};
 
 use super::super::*;
 use super::{card_texts, failed, running, texts, tool_detail, with_output};
@@ -9,7 +9,7 @@ use super::{card_texts, failed, running, texts, tool_detail, with_output};
 fn linked_path_titles_carry_a_file_url() {
     init_test_theme();
     let root = Path::new("/work");
-    for name in ["read", "edit", "write"] {
+    for name in ["read", "edit", "write", "image_generate"] {
         let detail = tool_detail(name, json!({"path": "src/lib.rs"}));
         let linked = link_title_path(
             tool_call_title(&detail, Some(root)),
@@ -28,6 +28,19 @@ fn linked_path_titles_carry_a_file_url() {
             "{name} leaves the tool name unlinked"
         );
     }
+
+    let fetch = tool_detail("web_fetch", json!({"url": "https://docs.rs/ratatui"}));
+    let linked_url = link_title_url(tool_call_title(&fetch, Some(root)), &fetch, true);
+    assert_eq!(linked_url.spans[1].content, " ");
+    assert_eq!(
+        linked_url.spans[2].content,
+        "\x1b]8;;https://docs.rs/ratatui\x1b\\https://docs.rs/ratatui\x1b]8;;\x1b\\"
+    );
+    let unsafe_fetch = tool_detail("web_fetch", json!({"url": "javascript:alert(1)"}));
+    assert!(
+        url_link_target(&unsafe_fetch, true).is_none(),
+        "only http(s) URLs become OSC8 links"
+    );
 
     let spaced = tool_detail("read", json!({"path": "a b/c.rs"}));
     let linked = link_title_path(
@@ -189,7 +202,106 @@ fn a_copy_of_an_expanded_card_leaves_out_its_hide_button() {
     let lines = render(&detail, true, false, 60, None, "Ctrl+O");
     let rows = lines.iter().map(text::copy_row_text).collect::<Vec<_>>();
     let copied = text::copied_text(rows.iter().map(|row| (row.as_str(), row.clone())));
-    assert_eq!(copied.trim_end(), "bash\na\nb", "{copied:?}");
+    assert_eq!(copied.trim_end(), "$ ls\na\nb", "{copied:?}");
+}
+
+#[test]
+fn long_and_multiline_bash_commands_wrap_in_the_card_body_and_stay_visible_when_expanded() {
+    init_test_theme();
+    let long_command = "export PATH=\"$PATH:/c/Users/dev/AppData/Local/Android/Sdk/platform-tools\"; S=10.27.19.137:1145; adb -s $S logcat -d -v brief | grep MkxpActivity";
+    let detail = with_output(
+        tool_detail("bash", json!({"command": long_command})),
+        "12-30 00:36:47.371 I/ActivityTaskManager(3139): START u0 result code=0",
+    );
+
+    for expanded in [false, true] {
+        let lines = render(&detail, expanded, false, 72, None, "Ctrl+O");
+        assert!(
+            lines.iter().all(|row| text::line_width(row) <= 72),
+            "every row stays inside the frame: {:?}",
+            texts(&lines)
+        );
+        let rows = card_texts(&lines);
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("MkxpActivity"),
+            "expanded={expanded} must not clip the tail of the command: {rows:?}"
+        );
+        assert!(
+            joined.contains("code=0"),
+            "expanded={expanded} keeps the output below the command: {rows:?}"
+        );
+
+        let prompt_span = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content == "$ ")
+            .expect("the bash command carries a styled prompt");
+        assert_eq!(prompt_span.style.fg, theme::fg("bashMode").fg);
+        assert!(prompt_span.style.add_modifier.contains(Modifier::BOLD));
+
+        let command_span = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("MkxpActivity"))
+            .expect("highlighted command token");
+        assert!(command_span.style.add_modifier.contains(Modifier::BOLD));
+
+        let copy_rows = lines.iter().map(text::copy_row_text).collect::<Vec<_>>();
+        let copied = text::copied_text(copy_rows.iter().map(|row| (row.as_str(), row.clone())));
+        assert!(
+            copied.contains(&format!("$ {long_command}")),
+            "copying rejoins the wrapped command cleanly: {copied:?}"
+        );
+        assert!(
+            copied.contains("result code=0"),
+            "copying rejoins the wrapped output cleanly: {copied:?}"
+        );
+        assert!(
+            !copied.contains("────────"),
+            "copying skips the decorative divider row: {copied:?}"
+        );
+    }
+
+    let multiline = with_output(
+        tool_detail("bash", json!({"command": "cd app &&\ncargo test --lib"})),
+        "test result: ok",
+    );
+    let multi_lines = render(&multiline, false, false, 80, None, "Ctrl+O");
+    let multi_copy_rows = multi_lines
+        .iter()
+        .map(text::copy_row_text)
+        .collect::<Vec<_>>();
+    let multi_copied = text::copied_text(
+        multi_copy_rows
+            .iter()
+            .map(|row| (row.as_str(), row.clone())),
+    );
+    assert_eq!(
+        multi_copied.trim_end(),
+        "bash\n$ cd app &&\ncargo test --lib\ntest result: ok"
+    );
+
+    let script = (1..=10)
+        .map(|index| format!("echo step-{index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tall = with_output(tool_detail("bash", json!({"command": script})), "done");
+    let collapsed = render_card(&tall, CardView::default(), 80, None, "Ctrl+O");
+    assert!(
+        collapsed.scrollable,
+        "a capped multi-line command marks the card scrollable"
+    );
+    let collapsed_rows = card_texts(&collapsed.lines).join("\n");
+    assert!(
+        collapsed_rows.contains("more command lines"),
+        "{collapsed_rows}"
+    );
+    assert!(!collapsed_rows.contains("step-10"), "{collapsed_rows}");
+
+    let expanded_rows = card_texts(&render(&tall, true, false, 80, None, "Ctrl+O")).join("\n");
+    assert!(expanded_rows.contains("step-10"), "{expanded_rows}");
+    assert!(expanded_rows.contains("done"), "{expanded_rows}");
 }
 
 #[test]
@@ -302,4 +414,187 @@ fn html_preview_card_hides_the_html_and_the_preview_id() {
         assert!(!rendered.contains("/preview"));
         assert!(!rendered.contains("settings-layout"));
     }
+}
+
+#[test]
+fn rich_titles_unwrap_tool_call_and_highlight_all_tool_types() {
+    init_test_theme();
+    let cases = [
+        (
+            "tool_call",
+            json!({"name": "web_search", "arguments": "{\"query\":\"rust async\",\"limit\":5}"}),
+            "web_search “rust async” (limit 5)",
+            Some("“rust async”"),
+        ),
+        (
+            "lsp",
+            json!({"operation": "definition", "filePath": "src/lib.rs", "line": 42, "character": 5}),
+            "lsp definition src/lib.rs:42:5",
+            Some("definition"),
+        ),
+        (
+            "lsp_diagnostics",
+            json!({"paths": ["src/a.rs", "src/b.rs"], "severity": "errors"}),
+            "lsp_diagnostics src/a.rs and 1 more (errors)",
+            Some("src/a.rs"),
+        ),
+        (
+            "web_fetch",
+            json!({"url": "https://docs.rs/ratatui"}),
+            "web_fetch https://docs.rs/ratatui",
+            Some("https://docs.rs/ratatui"),
+        ),
+        (
+            "send_message",
+            json!({"session": "reviewer", "delivery": "follow_up", "message": "check edge cases\nmore"}),
+            "send_message → reviewer (follow_up): check edge cases",
+            Some("→ reviewer"),
+        ),
+        (
+            "goal",
+            json!({"action": "update", "progress": "all tests passing"}),
+            "goal update: all tests passing",
+            Some("update"),
+        ),
+        (
+            "agent_workspaces",
+            json!({"action": "diff", "task": "fix-ui"}),
+            "agent_workspaces diff fix-ui",
+            Some("diff"),
+        ),
+        (
+            "browser_use",
+            json!({"action": "navigate", "url": "https://example.com"}),
+            "browser_use navigate https://example.com",
+            Some("navigate"),
+        ),
+        (
+            "mcp__github__get_issue",
+            json!({"repo": "org/vanora", "issue": 42, "api_token": "super-secret"}),
+            "mcp__github__get_issue org/vanora issue=42",
+            Some("org/vanora"),
+        ),
+    ];
+
+    for (name, input, expected, accent_piece) in cases {
+        let detail = with_output(tool_detail(name, input), "ok");
+        let lines = render(&detail, false, false, 100, None, "Ctrl+O");
+        let rows = card_texts(&lines);
+        assert_eq!(
+            crate::visible_span_text(&rows[0]),
+            expected,
+            "{name}: {rows:?}"
+        );
+        assert!(
+            !rows.join("\n").contains("super-secret"),
+            "sensitive keys must never surface in generic tool titles"
+        );
+        let name_span = lines[0]
+            .spans
+            .iter()
+            .find(|span| !text::is_decoration(span.style) && !span.content.trim().is_empty())
+            .expect("tool name span");
+        assert!(
+            name_span.style.add_modifier.contains(Modifier::BOLD),
+            "{name} title name must be bold: {:?}",
+            lines[0].spans
+        );
+        if let Some(piece) = accent_piece {
+            assert!(
+                lines[0].spans.iter().any(|span| {
+                    span.content.contains(piece)
+                        && span.style.fg == theme::fg("accent").fg
+                        && span.style.add_modifier.contains(Modifier::BOLD)
+                }),
+                "{name} primary argument {piece:?} must use bold accent: {:?}",
+                lines[0].spans
+            );
+        }
+        for line in &lines {
+            for span in &line.spans {
+                assert!(
+                    span.style
+                        .bg
+                        .is_none_or(|color| color == ratatui::style::Color::Reset),
+                    "{name} card must paint no cell background"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn overflowing_non_bash_headers_wrap_and_expanded_cards_keep_arguments() {
+    init_test_theme();
+    let long_path =
+        "crates/vanora-core/src/runtime/tools/very_long_directory_name/very_long_tool_module.rs";
+    let read_long = with_output(
+        tool_detail(
+            "read",
+            json!({"path": long_path, "offset": 10, "limit": 41}),
+        ),
+        "fn target() {}",
+    );
+    for expanded in [false, true] {
+        let lines = render(&read_long, expanded, false, 48, None, "Ctrl+O");
+        assert!(
+            lines.iter().all(|row| text::line_width(row) <= 48),
+            "expanded={expanded} stays inside width 48: {:?}",
+            texts(&lines)
+        );
+        let rows = card_texts(&lines);
+        assert!(
+            rows[0].starts_with("read"),
+            "top border keeps the tool name: {rows:?}"
+        );
+        let copy_rows = lines.iter().map(text::copy_row_text).collect::<Vec<_>>();
+        let copied = text::copied_text(copy_rows.iter().map(|row| (row.as_str(), row.clone())));
+        assert!(
+            copied.contains(&format!("read\n{long_path}:10-50")),
+            "expanded={expanded} rejoins wrapped path without repeating tool name: {copied:?}"
+        );
+        assert!(
+            !copied.contains("────────"),
+            "copy skips decorative divider: {copied:?}"
+        );
+    }
+
+    // Verify OSC 8 hyperlink spans wrap cleanly across rows without leaving broken escape codes.
+    let root = Path::new("/work");
+    let linked = link_title_path(
+        crate::approval_call_title(&read_long, Some(root)),
+        &read_long,
+        Some(root),
+        true,
+    );
+    let arg_line = text::line(trim_leading_separator(&linked.spans[1..]));
+    let wrapped = text::wrap_lines(&[arg_line], 36);
+    assert!(wrapped.len() >= 2, "long linked path wraps: {wrapped:?}");
+    for row in &wrapped {
+        for span in &row.spans {
+            if span.content.contains("\x1b]8;;file://") {
+                assert!(
+                    span.content.ends_with("\x1b]8;;\x1b\\"),
+                    "each wrapped hyperlink piece closes its OSC 8 link: {:?}",
+                    span.content
+                );
+            }
+        }
+    }
+
+    // Short read card keeps its path and range on the top border when expanded, and drops the hide
+    // control on copy.
+    let read_short = with_output(
+        tool_detail(
+            "read",
+            json!({"path": "src/lib.rs", "offset": 1, "limit": 10}),
+        ),
+        "fn main() {}",
+    );
+    let expanded = render(&read_short, true, false, 80, None, "Ctrl+O");
+    let rows = card_texts(&expanded);
+    assert_eq!(rows[0], "read src/lib.rs:1-10 · − Hide details");
+    let copy_rows = expanded.iter().map(text::copy_row_text).collect::<Vec<_>>();
+    let copied = text::copied_text(copy_rows.iter().map(|row| (row.as_str(), row.clone())));
+    assert_eq!(copied.trim_end(), "read src/lib.rs:1-10\nfn main() {}");
 }

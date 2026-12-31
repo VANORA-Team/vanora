@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[derive(Clone)]
 pub(crate) struct ToolCallDetails {
     pub(crate) name: String,
     pub(crate) input: Value,
@@ -141,9 +142,9 @@ pub(crate) fn tool_call_being_written(
     )
 }
 
-/// The rows of the `!` command still running: the command in the frame's top border, the live
-/// output tail inside it, and the spinner with the cancel key in its bottom border, the frame a
-/// finished command keeps.
+/// The rows of the `!` command still running: the command in the frame's top border when it fits
+/// on one line (or wrapped inside the top of the box otherwise), the live output tail inside it,
+/// and the spinner with the cancel key in its bottom border, the frame a finished command keeps.
 pub(crate) fn live_bash_rows(bash: &LiveBash, width: usize) -> Vec<Line<'static>> {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let color = if bash.exclude_from_context {
@@ -152,12 +153,14 @@ pub(crate) fn live_bash_rows(bash: &LiveBash, width: usize) -> Vec<Line<'static>
         "bashMode"
     };
     let inner = width.max(12) - text::FRAME_COLUMNS;
-    let header = text::span(
-        theme::fg(color).add_modifier(Modifier::BOLD),
-        format!("$ {}", sanitize_single_line(&bash.command)),
-    );
+    let command_style = theme::fg(color).add_modifier(Modifier::BOLD);
+    let normalized = bash.command.replace("\r\n", "\n").replace('\r', "\n");
+    let command = normalized.trim_end_matches('\n');
+    let inline_header = format!("$ {}", sanitize_single_line(command));
+    let fits_header =
+        !command.contains('\n') && display_width(&inline_header) <= inner.saturating_sub(2);
     let output = sanitize_terminal_text(&bash.output);
-    let rows = output
+    let output_rows = output
         .lines()
         .rev()
         .take(20)
@@ -166,6 +169,19 @@ pub(crate) fn live_bash_rows(bash: &LiveBash, width: usize) -> Vec<Line<'static>
         .rev()
         .map(|line| text::line(vec![text::span(theme::fg("muted"), line.to_owned())]))
         .collect::<Vec<_>>();
+    let (header, rows) = if fits_header {
+        (text::span(command_style, inline_header), output_rows)
+    } else {
+        let mut rows = user_bash_command_rows(command, command_style);
+        if !output_rows.is_empty() {
+            rows.push(text::line(vec![text::span(
+                text::frame_decoration(theme::fg(color)),
+                "─".repeat(inner),
+            )]));
+            rows.extend(output_rows);
+        }
+        (text::span(command_style, "bash"), rows)
+    };
     let spinner = SPINNER[bash.spinner_frame % SPINNER.len()];
     text::framed_box(
         vec![header],
@@ -178,6 +194,24 @@ pub(crate) fn live_bash_rows(bash: &LiveBash, width: usize) -> Vec<Line<'static>
         None,
         inner,
     )
+}
+
+fn user_bash_command_rows(command: &str, style: Style) -> Vec<Line<'static>> {
+    command
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let text = sanitize_terminal_text(line);
+            if index == 0 {
+                text::line(vec![text::span(style, format!("$ {text}"))])
+            } else {
+                text::line(vec![
+                    text::span(text::decoration(Style::default()), "  "),
+                    text::span(style, text),
+                ])
+            }
+        })
+        .collect()
 }
 
 impl ToolCallDetails {
@@ -340,17 +374,20 @@ pub(crate) fn bash_block_rows(
     expanded: bool,
     expand_key: &str,
 ) -> Vec<Line<'static>> {
+    const MAX_COLLAPSED_COMMAND_ROWS: usize = 6;
     let color = if block.exclude_from_context {
         "dim"
     } else {
         "bashMode"
     };
     let inner = width.max(12) - text::FRAME_COLUMNS;
-    let header = text::span(
-        theme::fg(color).add_modifier(Modifier::BOLD),
-        format!("$ {}", sanitize_single_line(&block.command)),
-    );
-    let mut rows = Vec::new();
+    let command_style = theme::fg(color).add_modifier(Modifier::BOLD);
+    let normalized = block.command.replace("\r\n", "\n").replace('\r', "\n");
+    let command = normalized.trim_end_matches('\n');
+    let inline_header = format!("$ {}", sanitize_single_line(command));
+    let fits_header =
+        !command.contains('\n') && display_width(&inline_header) <= inner.saturating_sub(2);
+    let mut output_rows = Vec::new();
     // The rows keep the colours the command asked for; every escape sequence stays out of them.
     let lines = block.output.lines().collect::<Vec<_>>();
     let hidden = lines.len().saturating_sub(20);
@@ -360,10 +397,10 @@ pub(crate) fn bash_block_rows(
         &lines[lines.len().saturating_sub(20)..]
     };
     for line in visible {
-        rows.push(text::ansi_line(line, theme::fg("muted")));
+        output_rows.push(text::ansi_line(line, theme::fg("muted")));
     }
     if hidden > 0 {
-        rows.push(text::line(vec![text::span(
+        output_rows.push(text::line(vec![text::span(
             theme::fg("dim"),
             if expanded {
                 format!("({expand_key} to collapse)")
@@ -383,8 +420,35 @@ pub(crate) fn bash_block_rows(
         } else {
             "Output truncated. Full output unavailable".to_owned()
         };
-        rows.push(text::line(vec![text::span(theme::fg("warning"), notice)]));
+        output_rows.push(text::line(vec![text::span(theme::fg("warning"), notice)]));
     }
+    let (header, rows) = if fits_header {
+        (text::span(command_style, inline_header), output_rows)
+    } else {
+        let wrapped = text::wrap_lines(&user_bash_command_rows(command, command_style), inner);
+        let mut rows = if !expanded && wrapped.len() > MAX_COLLAPSED_COMMAND_ROWS {
+            let hidden_cmd = wrapped.len() - MAX_COLLAPSED_COMMAND_ROWS;
+            let mut rows = wrapped
+                .into_iter()
+                .take(MAX_COLLAPSED_COMMAND_ROWS)
+                .collect::<Vec<_>>();
+            rows.push(text::line(vec![text::span(
+                theme::fg("dim"),
+                format!("... ({hidden_cmd} more command lines, {expand_key} to expand)"),
+            )]));
+            rows
+        } else {
+            wrapped
+        };
+        if !output_rows.is_empty() {
+            rows.push(text::line(vec![text::span(
+                text::frame_decoration(theme::fg(color)),
+                "─".repeat(inner),
+            )]));
+            rows.extend(output_rows);
+        }
+        (text::span(command_style, "bash"), rows)
+    };
     // The outcome rides on the bottom border, the way a card carries its timer.
     let meta = if block.cancelled {
         Some(text::span(theme::fg("warning"), "(cancelled)"))
@@ -398,6 +462,7 @@ pub(crate) fn bash_block_rows(
     text::framed_box(vec![header], &rows, meta, theme::fg(color), None, inner)
 }
 
+#[cfg(test)]
 fn compact_tool_summary(value: &str) -> String {
     const MAX_GRAPHEMES: usize = 160;
     let mut graphemes = value.graphemes(true);
@@ -525,6 +590,7 @@ pub(crate) struct ToolTitleSegment {
     pub(crate) text: String,
 }
 
+#[cfg(test)]
 pub(crate) fn tool_title_segments(
     detail: &ToolCallDetails,
     workspace_root: Option<&Path>,
@@ -537,6 +603,8 @@ fn tool_title_segments_with(
     workspace_root: Option<&Path>,
     render_value: fn(&str) -> String,
 ) -> Vec<ToolTitleSegment> {
+    let detail = crate::session_transcript::displayed_tool_detail(detail);
+    let detail = detail.as_ref();
     let home = home_dir();
     let shorten =
         |path: &str| render_value(&shorten_display_path(path, workspace_root, home.as_deref()));
@@ -547,7 +615,7 @@ fn tool_title_segments_with(
     };
     let path = || ToolTitleSegment {
         token: "accent",
-        bold: false,
+        bold: true,
         text: format!(
             " {}",
             detail
@@ -568,20 +636,39 @@ fn tool_title_segments_with(
     };
     let limit = |prefix: &str, suffix: &str| {
         tool_render_limit(&detail.input).map(|limit| ToolTitleSegment {
-            token: "toolOutput",
+            token: "muted",
             bold: false,
             text: format!("{prefix}{limit}{suffix}"),
         })
     };
-    let plain = |text: String| {
-        vec![ToolTitleSegment {
-            token: "toolTitle",
-            bold: false,
-            text,
-        }]
+    let str_field = |key: &str| {
+        detail
+            .input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     };
     match detail.name.as_str() {
-        "bash" => plain(bash_call_summary(detail, workspace_root, render_value)),
+        "bash" => match detail.input.get("command").and_then(Value::as_str) {
+            Some(command) => vec![
+                ToolTitleSegment {
+                    token: "bashMode",
+                    bold: true,
+                    text: "$ ".to_owned(),
+                },
+                ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: true,
+                    text: render_value(&shorten_paths_in_text(
+                        command,
+                        workspace_root,
+                        home.as_deref(),
+                    )),
+                },
+            ],
+            None => vec![name("bash")],
+        },
         "write_stdin" => {
             let terminate = detail
                 .input
@@ -608,28 +695,75 @@ fn tool_title_segments_with(
                 .filter(|command| !command.is_empty())
             {
                 segments.push(ToolTitleSegment {
-                    token: "toolOutput",
+                    token: "muted",
                     bold: false,
-                    text: format!(
-                        " · {}",
-                        render_value(&shorten_paths_in_text(
-                            command,
-                            workspace_root,
-                            home.as_deref()
-                        ))
-                    ),
+                    text: " · ".to_owned(),
+                });
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: true,
+                    text: render_value(&shorten_paths_in_text(
+                        command,
+                        workspace_root,
+                        home.as_deref(),
+                    )),
                 });
             }
             segments
         }
         "agent" => {
             let mut segments = vec![name("agent")];
-            if let Some(summary) = agent_call_summary(&detail.input) {
+            let collect_roles = |key: &str| {
+                detail
+                    .input
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map(|tasks| {
+                        tasks
+                            .iter()
+                            .filter_map(|task| task.get("agent").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                    })
+            };
+            if let Some(batch) = collect_roles("tasks") {
                 segments.push(ToolTitleSegment {
-                    token: "toolOutput",
-                    bold: false,
-                    text: format!(" {}", render_value(&summary)),
+                    token: "accent",
+                    bold: true,
+                    text: format!(" batch of {}", batch.len()),
                 });
+                if !batch.is_empty() {
+                    segments.push(ToolTitleSegment {
+                        token: "toolTitle",
+                        bold: false,
+                        text: format!(": {}", render_value(&batch.join(", "))),
+                    });
+                }
+            } else if let Some(chain) = collect_roles("chain") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" chain of {}", chain.len()),
+                });
+                if !chain.is_empty() {
+                    segments.push(ToolTitleSegment {
+                        token: "toolTitle",
+                        bold: false,
+                        text: format!(": {}", render_value(&chain.join(" → "))),
+                    });
+                }
+            } else if let Some(target) = str_field("agent").or_else(|| str_field("resume")) {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(target)),
+                });
+                if let Some(task) = str_field("task").and_then(first_non_empty_line) {
+                    segments.push(ToolTitleSegment {
+                        token: "toolTitle",
+                        bold: false,
+                        text: format!(": {}", render_value(task)),
+                    });
+                }
             }
             segments
         }
@@ -637,8 +771,8 @@ fn tool_title_segments_with(
             let mut segments = vec![name("workflow")];
             if let Some(summary) = workflow_call_summary(&detail.input) {
                 segments.push(ToolTitleSegment {
-                    token: "toolOutput",
-                    bold: false,
+                    token: "accent",
+                    bold: true,
                     text: format!(" {}", render_value(&summary)),
                 });
             }
@@ -650,13 +784,13 @@ fn tool_title_segments_with(
             match questions.as_slice() {
                 [] => {}
                 [question] => segments.push(ToolTitleSegment {
-                    token: "toolOutput",
+                    token: "toolTitle",
                     bold: false,
                     text: format!(" {}", render_value(&question.question)),
                 }),
                 many => segments.push(ToolTitleSegment {
-                    token: "toolOutput",
-                    bold: false,
+                    token: "accent",
+                    bold: true,
                     text: format!(" {} questions", many.len()),
                 }),
             }
@@ -668,41 +802,510 @@ fn tool_title_segments_with(
             if !range.is_empty() {
                 segments.push(ToolTitleSegment {
                     token: "warning",
-                    bold: false,
+                    bold: true,
                     text: range,
                 });
             }
             segments
         }
         "edit" | "write" => vec![name(&detail.name), path()],
-        "session_search" => {
+        "session_search" | "web_search" | "tool_search" => {
             let mut segments = vec![name(&detail.name)];
-            if let Some(query) = detail
-                .input
-                .get("query")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|query| !query.is_empty())
-            {
+            if let Some(query) = str_field("query") {
                 segments.push(ToolTitleSegment {
                     token: "accent",
-                    bold: false,
+                    bold: true,
                     text: format!(" “{}”", render_value(query)),
                 });
             }
-            segments.extend(limit(" (limit ", ")"));
+            if let Some(limit_val) = detail
+                .input
+                .get("limit")
+                .or_else(|| detail.input.get("max_results"))
+                .filter(|value| !value.is_null())
+                .and_then(parse_render_number)
+                .and_then(|limit| limit.is_finite().then(|| format!("{}", limit as u64)))
+            {
+                segments.push(ToolTitleSegment {
+                    token: "muted",
+                    bold: false,
+                    text: format!(" (limit {limit_val})"),
+                });
+            }
             segments
+        }
+        "web_fetch" => {
+            let mut segments = vec![name("web_fetch")];
+            if let Some(url) = str_field("url") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(url)),
+                });
+            }
+            segments
+        }
+        "lsp" => {
+            let mut segments = vec![name("lsp")];
+            if let Some(operation) = str_field("operation") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(operation)),
+                });
+            }
+            if let Some(file_path) = str_field("filePath").or_else(|| str_field("path")) {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: true,
+                    text: format!(" {}", shorten(file_path)),
+                });
+                if let Some(line) = detail
+                    .input
+                    .get("line")
+                    .and_then(parse_render_number)
+                    .filter(|n| n.is_finite())
+                {
+                    let mut pos = format!(":{}", line as u64);
+                    if let Some(character) = detail
+                        .input
+                        .get("character")
+                        .and_then(parse_render_number)
+                        .filter(|n| n.is_finite())
+                    {
+                        pos.push_str(&format!(":{}", character as u64));
+                    }
+                    segments.push(ToolTitleSegment {
+                        token: "warning",
+                        bold: false,
+                        text: pos,
+                    });
+                }
+            }
+            if let Some(query) = str_field("query") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" “{}”", render_value(query)),
+                });
+            }
+            segments
+        }
+        "lsp_diagnostics" => {
+            let mut segments = vec![name("lsp_diagnostics")];
+            let paths = detail
+                .input
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|paths| !paths.is_empty());
+            if let Some(paths) = paths {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", shorten(paths[0])),
+                });
+                if paths.len() > 1 {
+                    segments.push(ToolTitleSegment {
+                        token: "muted",
+                        bold: false,
+                        text: format!(" and {} more", paths.len() - 1),
+                    });
+                }
+            } else if let Some(file_path) = str_field("path") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", shorten(file_path)),
+                });
+            }
+            if let Some(severity) = str_field("severity").filter(|severity| *severity != "all") {
+                segments.push(ToolTitleSegment {
+                    token: if severity == "errors" {
+                        "warning"
+                    } else {
+                        "muted"
+                    },
+                    bold: false,
+                    text: format!(" ({})", render_value(severity)),
+                });
+            }
+            segments
+        }
+        "codemode" => {
+            let mut segments = vec![name("codemode")];
+            if let Some((first_line, count)) = codemode_title_summary(&detail.input) {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(first_line)),
+                });
+                if count > 1 {
+                    segments.push(ToolTitleSegment {
+                        token: "muted",
+                        bold: false,
+                        text: format!(" (+{} lines)", count - 1),
+                    });
+                }
+            }
+            segments
+        }
+        "image_generate" => {
+            let mut segments = vec![name("image_generate"), path()];
+            if let Some(size) = str_field("size") {
+                segments.push(ToolTitleSegment {
+                    token: "muted",
+                    bold: false,
+                    text: format!(" ({})", render_value(size)),
+                });
+            }
+            if let Some(prompt) = str_field("prompt").and_then(first_non_empty_line) {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(" “{}”", render_value(prompt)),
+                });
+            }
+            segments
+        }
+        "todo" => {
+            let mut segments = vec![name("todo")];
+            if let Some(todos) = detail.input.get("todos").and_then(Value::as_array) {
+                if todos.is_empty() {
+                    segments.push(ToolTitleSegment {
+                        token: "muted",
+                        bold: false,
+                        text: " cleared".to_owned(),
+                    });
+                } else {
+                    let completed = todos
+                        .iter()
+                        .filter(|item| {
+                            item.get("status").and_then(Value::as_str) == Some("completed")
+                        })
+                        .count();
+                    segments.push(ToolTitleSegment {
+                        token: "accent",
+                        bold: true,
+                        text: format!(" {completed}/{} completed", todos.len()),
+                    });
+                    if let Some(active) = todos
+                        .iter()
+                        .find(|item| {
+                            item.get("status").and_then(Value::as_str) == Some("in_progress")
+                        })
+                        .and_then(|item| {
+                            item.get("activeForm")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .or_else(|| {
+                                    item.get("title")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|text| !text.is_empty())
+                                })
+                        })
+                    {
+                        segments.push(ToolTitleSegment {
+                            token: "toolTitle",
+                            bold: false,
+                            text: format!(" · {}", render_value(active)),
+                        });
+                    }
+                }
+            }
+            segments
+        }
+        "goal" => {
+            let mut segments = vec![name("goal")];
+            if let Some(action) = str_field("action") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(action)),
+                });
+            }
+            if let Some(summary) = ["title", "progress", "summary", "reason"]
+                .into_iter()
+                .find_map(str_field)
+                .and_then(first_non_empty_line)
+            {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(": {}", render_value(summary)),
+                });
+            }
+            segments
+        }
+        "exit_plan_mode" => {
+            let mut segments = vec![name("exit_plan_mode")];
+            if let Some(heading) = str_field("plan")
+                .and_then(first_non_empty_line)
+                .map(|line| line.trim_start_matches('#').trim())
+                .filter(|line| !line.is_empty())
+            {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(": {}", render_value(heading)),
+                });
+            }
+            segments
+        }
+        "send_message" => {
+            let mut segments = vec![name("send_message")];
+            if let Some(target) = str_field("session").or_else(|| str_field("taskId")) {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" → {}", render_value(target)),
+                });
+            }
+            if str_field("delivery") == Some("follow_up") {
+                segments.push(ToolTitleSegment {
+                    token: "muted",
+                    bold: false,
+                    text: " (follow_up)".to_owned(),
+                });
+            }
+            if let Some(message) = str_field("message").and_then(first_non_empty_line) {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(": {}", render_value(message)),
+                });
+            }
+            segments
+        }
+        "task_get" | "task_stop" => {
+            let mut segments = vec![name(&detail.name)];
+            if let Some(task_id) = str_field("taskId").or_else(|| str_field("id")) {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(task_id)),
+                });
+            }
+            segments
+        }
+        "list_agents" => {
+            let mut segments = vec![name("list_agents")];
+            if let Some(scope) = str_field("agentScope") {
+                segments.push(ToolTitleSegment {
+                    token: "muted",
+                    bold: false,
+                    text: format!(" ({})", render_value(scope)),
+                });
+            }
+            segments
+        }
+        "agent_workspaces" => {
+            let mut segments = vec![name("agent_workspaces")];
+            if let Some(action) = str_field("action") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(action)),
+                });
+            }
+            if let Some(task) = str_field("task") {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: true,
+                    text: format!(" {}", render_value(task)),
+                });
+            }
+            segments
+        }
+        "team_session_create" => {
+            let mut segments = vec![name("team_session_create")];
+            if let Some(session_name) = str_field("name") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(session_name)),
+                });
+            }
+            if let Some(task) = str_field("task").and_then(first_non_empty_line) {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(": {}", render_value(task)),
+                });
+            }
+            segments
+        }
+        "team_task_create" => {
+            let mut segments = vec![name("team_task_create")];
+            if let Some(title) = str_field("title") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" “{}”", render_value(title)),
+                });
+            }
+            segments
+        }
+        "team_task_update" => {
+            let mut segments = vec![name("team_task_update")];
+            if let Some(id) = str_field("id") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" #{}", render_value(id)),
+                });
+            }
+            if let Some(status) = str_field("status") {
+                segments.push(ToolTitleSegment {
+                    token: "warning",
+                    bold: false,
+                    text: format!(" → {}", render_value(status)),
+                });
+            }
+            segments
+        }
+        "team_task_claim" => {
+            let mut segments = vec![name("team_task_claim")];
+            if let Some(id) = str_field("id") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" #{}", render_value(id)),
+                });
+            }
+            segments
+        }
+        "browser_use" | "browser" => {
+            let mut segments = vec![name(&detail.name)];
+            if let Some(action) = str_field("action") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(action)),
+                });
+            }
+            if let Some(url) = str_field("url") {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(" {}", render_value(url)),
+                });
+            } else if let Some(element_ref) = str_field("element_ref") {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(" {}", render_value(element_ref)),
+                });
+            } else if let Some(key) = str_field("key") {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(" [{}]", render_value(key)),
+                });
+            } else if let Some(text) = str_field("text").and_then(first_non_empty_line) {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(" “{}”", render_value(text)),
+                });
+            }
+            segments
+        }
+        "computer_use" => {
+            let mut segments = vec![name("computer_use")];
+            if let Some(action) = str_field("action") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(action)),
+                });
+            }
+            if let Some(target) = detail
+                .input
+                .pointer("/input/type")
+                .or_else(|| detail.input.pointer("/source/environmentId"))
+                .or_else(|| detail.input.pointer("/source/kind"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(" {}", render_value(target)),
+                });
+            }
+            segments
+        }
+        "host_tasks" => {
+            let mut segments = vec![name("host_tasks")];
+            if let Some(operation) = str_field("operation") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(operation)),
+                });
+            }
+            if let Some(host_or_id) = str_field("host").or_else(|| str_field("id")) {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: true,
+                    text: format!(" {}", render_value(host_or_id)),
+                });
+            }
+            if let Some(task) = str_field("task").and_then(first_non_empty_line) {
+                segments.push(ToolTitleSegment {
+                    token: "toolTitle",
+                    bold: false,
+                    text: format!(": {}", render_value(task)),
+                });
+            }
+            segments
+        }
+        "action_review" => {
+            let mut segments = vec![name("action_review")];
+            if let Some(tool) = str_field("tool") {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(tool)),
+                });
+            }
+            segments
+        }
+        "create_preview" | "publish_preview" => {
+            let mut segments = vec![name(&detail.name)];
+            if let Some(target) = str_field("title").or_else(|| str_field("id")) {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: true,
+                    text: format!(" {}", render_value(target)),
+                });
+            }
+            segments
+        }
+        "ps" | "task_list" | "team_session_list" | "team_task_list" => {
+            vec![name(&detail.name)]
         }
         "find" => {
             let mut segments = vec![
                 name("find"),
                 ToolTitleSegment {
                     token: "accent",
-                    bold: false,
+                    bold: true,
                     text: format!(" {}", pattern()),
                 },
                 ToolTitleSegment {
-                    token: "toolOutput",
+                    token: "toolTitle",
                     bold: false,
                     text: format!(
                         " in {}",
@@ -718,11 +1321,11 @@ fn tool_title_segments_with(
                 name("grep"),
                 ToolTitleSegment {
                     token: "accent",
-                    bold: false,
+                    bold: true,
                     text: format!(" /{}/", pattern()),
                 },
                 ToolTitleSegment {
-                    token: "toolOutput",
+                    token: "toolTitle",
                     bold: false,
                     text: format!(
                         " in {}",
@@ -737,7 +1340,7 @@ fn tool_title_segments_with(
                 .filter(|glob| !glob.is_empty())
             {
                 segments.push(ToolTitleSegment {
-                    token: "toolOutput",
+                    token: "warning",
                     bold: false,
                     text: format!(" ({})", render_value(glob)),
                 });
@@ -750,7 +1353,7 @@ fn tool_title_segments_with(
                 name("ls"),
                 ToolTitleSegment {
                     token: "accent",
-                    bold: false,
+                    bold: true,
                     text: format!(
                         " {}",
                         tool_render_path(&detail.input, workspace_root, render_value)
@@ -762,7 +1365,8 @@ fn tool_title_segments_with(
         }
         "apply_patch" => {
             // The paths live inside the patch text, so the title reads the
-            // resolved file list the preview or result recorded instead.
+            // resolved file list the preview or result recorded, falling back
+            // to the patch headers while the call is still running or awaiting approval.
             let files = detail
                 .preview_details
                 .as_ref()
@@ -780,7 +1384,7 @@ fn tool_title_segments_with(
                     let path = first.get("path").and_then(Value::as_str).unwrap_or("?");
                     segments.push(ToolTitleSegment {
                         token: "accent",
-                        bold: false,
+                        bold: true,
                         text: format!(" {}", shorten(path)),
                     });
                     if count > 1 {
@@ -791,16 +1395,191 @@ fn tool_title_segments_with(
                         });
                     }
                 }
-                None => segments.push(ToolTitleSegment {
-                    token: "muted",
-                    bold: false,
-                    text: " patch".to_owned(),
-                }),
+                None => {
+                    let header_paths = patch_input_files(&detail.input);
+                    if let Some((first, rest)) = header_paths.split_first() {
+                        segments.push(ToolTitleSegment {
+                            token: "accent",
+                            bold: true,
+                            text: format!(" {}", shorten(first)),
+                        });
+                        if !rest.is_empty() {
+                            segments.push(ToolTitleSegment {
+                                token: "muted",
+                                bold: false,
+                                text: format!(" and {} more", rest.len()),
+                            });
+                        }
+                    } else {
+                        segments.push(ToolTitleSegment {
+                            token: "muted",
+                            bold: false,
+                            text: " patch".to_owned(),
+                        });
+                    }
+                }
             }
             segments
         }
-        _ => plain(sanitize_single_line(&detail.name)),
+        _ => generic_tool_title_segments(
+            &detail.name,
+            &detail.input,
+            workspace_root,
+            home.as_deref(),
+            render_value,
+        ),
     }
+}
+
+fn first_non_empty_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+fn patch_input_files(input: &Value) -> Vec<&str> {
+    let Some(patch) = input.get("input").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    patch
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("*** Update File: ")
+                .or_else(|| line.strip_prefix("*** Add File: "))
+                .or_else(|| line.strip_prefix("*** Delete File: "))
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+        })
+        .collect()
+}
+
+fn codemode_title_summary(input: &Value) -> Option<(&str, usize)> {
+    let code = input.get("code").and_then(Value::as_str)?;
+    let non_empty: Vec<&str> = code
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let first = non_empty
+        .iter()
+        .copied()
+        .find(|line| !line.starts_with("//"))
+        .or_else(|| non_empty.first().copied())?;
+    Some((first, non_empty.len()))
+}
+
+fn generic_tool_title_segments(
+    tool_name: &str,
+    input: &Value,
+    workspace_root: Option<&Path>,
+    home: Option<&Path>,
+    render_value: fn(&str) -> String,
+) -> Vec<ToolTitleSegment> {
+    const PRIORITY_KEYS: &[&str] = &[
+        "path",
+        "file",
+        "filePath",
+        "url",
+        "uri",
+        "query",
+        "pattern",
+        "command",
+        "action",
+        "operation",
+        "title",
+        "name",
+        "id",
+        "repo",
+        "issue",
+        "prompt",
+        "message",
+        "question",
+        "text",
+    ];
+    const SKIP_BODY_KEYS: &[&str] = &["content", "html", "code", "patch", "oldText", "newText"];
+    const SENSITIVE_SUBSTRINGS: &[&str] = &[
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "apikey",
+        "api_key",
+        "auth",
+        "credential",
+        "cookie",
+    ];
+
+    let mut segments = vec![ToolTitleSegment {
+        token: "toolTitle",
+        bold: true,
+        text: sanitize_single_line(tool_name),
+    }];
+    let Some(map) = input.as_object() else {
+        return segments;
+    };
+    let is_skipped_key = |key: &str| {
+        if SKIP_BODY_KEYS.contains(&key) {
+            return true;
+        }
+        let lower = key.to_ascii_lowercase();
+        SENSITIVE_SUBSTRINGS
+            .iter()
+            .any(|needle| lower.contains(needle))
+    };
+    let format_scalar = |key: &str, value: &Value| -> Option<String> {
+        let raw = match value {
+            Value::String(text) => first_non_empty_line(text)?.to_owned(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            _ => return None,
+        };
+        let rendered = if matches!(key, "path" | "file" | "filePath") {
+            render_value(&shorten_display_path(&raw, workspace_root, home))
+        } else {
+            render_value(&raw)
+        };
+        (!rendered.is_empty()).then_some(rendered)
+    };
+
+    let mut picked: Vec<(&str, String)> = Vec::with_capacity(2);
+    for &key in PRIORITY_KEYS {
+        if picked.len() >= 2 {
+            break;
+        }
+        if let Some(value) = map.get(key)
+            && !is_skipped_key(key)
+            && let Some(rendered) = format_scalar(key, value)
+        {
+            picked.push((key, rendered));
+        }
+    }
+    if picked.len() < 2 {
+        for (key, value) in map {
+            if picked.len() >= 2 {
+                break;
+            }
+            if is_skipped_key(key) || picked.iter().any(|(seen, _)| *seen == key.as_str()) {
+                continue;
+            }
+            if let Some(rendered) = format_scalar(key, value) {
+                picked.push((key.as_str(), rendered));
+            }
+        }
+    }
+
+    if let Some((_, primary)) = picked.first() {
+        segments.push(ToolTitleSegment {
+            token: "accent",
+            bold: true,
+            text: format!(" {primary}"),
+        });
+    }
+    if let Some((key, secondary)) = picked.get(1) {
+        segments.push(ToolTitleSegment {
+            token: "muted",
+            bold: false,
+            text: format!(" {key}={secondary}"),
+        });
+    }
+    segments
 }
 
 /// What a `workflow` call shows in its card title: its human title on start, or its action on
@@ -820,35 +1599,6 @@ fn workflow_call_summary(input: &Value) -> Option<String> {
         other if !other.trim().is_empty() => Some(other.trim().to_owned()),
         _ => None,
     }
-}
-
-/// What an `agent` call delegates: one agent and its task, or a batch or chain by its agents.
-fn agent_call_summary(input: &Value) -> Option<String> {
-    let agents = |key: &str| {
-        input.get(key).and_then(Value::as_array).map(|tasks| {
-            tasks
-                .iter()
-                .filter_map(|task| task.get("agent").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-        })
-    };
-    if let Some(batch) = agents("tasks") {
-        return Some(format!("batch of {}: {}", batch.len(), batch.join(", ")));
-    }
-    if let Some(chain) = agents("chain") {
-        return Some(format!("chain of {}: {}", chain.len(), chain.join(" → ")));
-    }
-    let agent = input.get("agent").and_then(Value::as_str)?;
-    let task = input
-        .get("task")
-        .and_then(Value::as_str)
-        .and_then(|task| task.lines().find(|line| !line.trim().is_empty()))
-        .unwrap_or_default();
-    Some(if task.is_empty() {
-        agent.to_owned()
-    } else {
-        format!("{agent}: {}", task.trim())
-    })
 }
 
 /// The questions an `ask` call put to the user, read from its input. A call recorded before forms
@@ -881,6 +1631,7 @@ pub(crate) fn ask_questions(input: &Value) -> Vec<vanora_core::runtime::AskQuest
 
 /// The tool card title line in pi's segmented call style: the tool name bold, paths and patterns
 /// in `accent`, and a read line range in `warning`.
+#[cfg(test)]
 pub(crate) fn tool_call_title(
     detail: &ToolCallDetails,
     workspace_root: Option<&Path>,
@@ -925,27 +1676,16 @@ pub(crate) fn tool_call_summary(detail: &ToolCallDetails, workspace_root: Option
         .collect()
 }
 
-fn bash_call_summary(
+/// The full `bash` command text normalized for display with workspace and home paths shortened.
+pub(crate) fn bash_display_command(
     detail: &ToolCallDetails,
     workspace_root: Option<&Path>,
-    render_value: fn(&str) -> String,
-) -> String {
-    let home = home_dir();
-    detail
-        .input
-        .get("command")
-        .and_then(Value::as_str)
-        .map(|command| {
-            format!(
-                "$ {}",
-                render_value(&shorten_paths_in_text(
-                    command,
-                    workspace_root,
-                    home.as_deref()
-                ))
-            )
-        })
-        .unwrap_or_else(|| sanitize_single_line(&detail.name))
+) -> Option<String> {
+    let raw = detail.input.get("command").and_then(Value::as_str)?;
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    let shortened = shorten_paths_in_text(trimmed, workspace_root, home_dir().as_deref());
+    (!shortened.trim().is_empty()).then_some(shortened)
 }
 
 /// The `lines()` count of an output whose `\n` bytes are already counted.
