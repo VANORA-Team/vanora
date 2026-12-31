@@ -186,7 +186,7 @@ conversation at once.
 | `crates/vanora-core/src/local_socket` | Native `AF_UNIX` sockets and private access control on Windows |
 | `crates/vanora-core/src/remote` | The client: `RemotePeer`, session streams |
 | `crates/vanora-core/src/remote/shared.rs` | The client's side of that connection |
-| `crates/vanora-datachannel` | WebRTC data channels for direct P2P remote paths |
+| `crates/vanora-core/src/remote/p2p.rs` | WebRTC data channels for direct P2P remote paths |
 | `crates/vanora-core/src/secret_vault.rs` | AES-256-GCM envelope encryption for stored credentials (`auth.json`, `im.json`, `paired_hosts`), backed by OS credential stores or explicit server keys |
 | `crates/vanora/src/cli/serve.rs` | `vanora serve` and the private Core (`start_embedded`) |
 | `crates/vanora/src/cli/daemon.rs` | `vanora daemon` and the lifecycle lock |

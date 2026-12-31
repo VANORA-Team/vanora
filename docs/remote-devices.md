@@ -183,7 +183,7 @@ the ones the Relay tunnel uses. Relay stays on for signaling and fallback.
 The path is a [WebRTC](https://www.rfc-editor.org/rfc/rfc8825) peer connection
 with data channels and nothing else: ICE finds the route, DTLS encrypts it and
 SCTP carries the streams. Any standard WebRTC library can implement the
-controller. Core uses [libdatachannel](https://github.com/paullouisageneau/libdatachannel).
+controller. Core uses [webrtc-rs](https://github.com/webrtc-rs/webrtc).
 
 1. The controller creates a peer connection with a new certificate for every
    negotiation and opens a reliable, ordered data channel labeled

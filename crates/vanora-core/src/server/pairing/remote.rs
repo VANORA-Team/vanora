@@ -1121,8 +1121,9 @@ async fn peer_offer(
     let mut route = discovery.remote.peer_activity.negotiate();
     let negotiation = async {
         let stun = stun::first_available(&stun_servers).await;
-        let mut prepared =
-            p2p::Prepared::answer(&offer, stun).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let mut prepared = p2p::Prepared::answer(&offer, stun)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
         // The local addresses may still connect without STUN. If they do
         // not, the missing public address is the likely reason.
         let unreachable = if stun.is_some() {

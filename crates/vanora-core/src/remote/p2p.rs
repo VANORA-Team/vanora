@@ -19,7 +19,10 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use vanora_datachannel::{Config, DataChannel, Event, Events, Kind, MAX_MESSAGE, PeerConnection};
+#[path = "webrtc.rs"]
+mod webrtc;
+
+use self::webrtc::{Config, DataChannel, Event, Events, MAX_MESSAGE, PeerConnection};
 
 use crate::protocol::remote::{P2P_CONTROL_CHANNEL, P2P_READY};
 
@@ -148,45 +151,58 @@ impl Drop for PeerRoute {
 pub(crate) struct Prepared {
     peer: PeerConnection,
     events: Events,
+    gather_complete: Option<tokio::sync::mpsc::Receiver<()>>,
 }
 
 impl Prepared {
-    fn new(stun_server: Option<&str>) -> Result<Self> {
+    async fn new(stun_server: Option<&str>) -> Result<Self> {
         let (peer, events) = PeerConnection::new(Config {
             stun_server,
             bind_address: BIND_ADDRESS,
-        })?;
-        Ok(Self { peer, events })
+        })
+        .await?;
+        Ok(Self {
+            peer,
+            events,
+            gather_complete: None,
+        })
     }
 
     /// Start to answer a controller's offer, which fails if it is malformed.
-    pub(crate) fn answer(offer: &Description, stun_server: Option<&str>) -> Result<Self> {
-        let prepared = Self::new(stun_server)?;
-        prepared
-            .peer
-            .set_remote_description(Kind::Offer, &offer.sdp)?;
+    pub(crate) async fn answer(offer: &Description, stun_server: Option<&str>) -> Result<Self> {
+        let mut prepared = Self::new(stun_server).await?;
+        let gather_complete = prepared.peer.start_answer(&offer.sdp).await?;
+        prepared.gather_complete = Some(gather_complete);
         Ok(prepared)
     }
 
-    async fn describe(&mut self, kind: DescriptionType) -> Result<Description> {
+    #[cfg(test)]
+    async fn describe_offer(&self) -> Result<Description> {
         // Without an answer from STUN the local addresses remain, which are
         // enough inside one network or VPN.
-        let _ = timeout(GATHERING_TIMEOUT, async {
-            while let Some(event) = self.events.recv().await {
-                if matches!(event, Event::Gathered) {
-                    break;
-                }
-            }
-        })
-        .await;
-        let sdp = self.peer.local_description()?;
+        let sdp = self.peer.create_offer_and_gather(GATHERING_TIMEOUT).await?;
         ensure!(sdp.contains("\na=candidate:"), "no UDP candidate");
-        Ok(Description { kind, sdp })
+        Ok(Description {
+            kind: DescriptionType::Offer,
+            sdp,
+        })
     }
 
     /// The answer to send back, once this computer's addresses are known.
     pub(crate) async fn description(&mut self) -> Result<Description> {
-        self.describe(DescriptionType::Answer).await
+        let mut gather_complete = self
+            .gather_complete
+            .take()
+            .context("answer negotiation not started")?;
+        let sdp = self
+            .peer
+            .finish_answer(&mut gather_complete, GATHERING_TIMEOUT)
+            .await?;
+        ensure!(sdp.contains("\na=candidate:"), "no UDP candidate");
+        Ok(Description {
+            kind: DescriptionType::Answer,
+            sdp,
+        })
     }
 
     /// Wait for the controller. Its control channel opens first, over a path
@@ -204,7 +220,7 @@ impl Prepared {
                         channel.send(P2P_READY).await?;
                         return Ok(channel);
                     }
-                    Some(Event::Gathered | Event::Connected) => {}
+                    Some(Event::Connected) => {}
                     Some(Event::Ended) | None => bail!("no authenticated peer path"),
                 }
             }
@@ -235,7 +251,7 @@ impl Connection {
             tokio::select! {
                 event = self.events.recv() => match event {
                     Some(Event::Channel(channel)) => return Some(channel),
-                    Some(Event::Gathered | Event::Connected) => {}
+                    Some(Event::Connected) => {}
                     Some(Event::Ended) | None => return None,
                 },
                 message = self.control.recv() => if !matches!(message, Ok(Some(_))) {
@@ -392,9 +408,9 @@ pub(crate) mod controller {
 
     impl Offered {
         pub(crate) async fn new(stun_server: Option<&str>) -> Result<Self> {
-            let mut prepared = Prepared::new(stun_server)?;
-            let control = prepared.peer.open_channel(P2P_CONTROL_CHANNEL)?;
-            let offer = prepared.describe(DescriptionType::Offer).await?;
+            let prepared = Prepared::new(stun_server).await?;
+            let control = prepared.peer.open_channel(P2P_CONTROL_CHANNEL).await?;
+            let offer = prepared.describe_offer().await?;
             Ok(Self {
                 control,
                 prepared,
@@ -412,9 +428,7 @@ pub(crate) mod controller {
                 control, prepared, ..
             } = self;
             ensure!(answer.kind == DescriptionType::Answer, "not an answer");
-            prepared
-                .peer
-                .set_remote_description(Kind::Answer, &answer.sdp)?;
+            prepared.peer.set_remote_answer(&answer.sdp).await?;
             let mut connection = Connection {
                 control,
                 events: prepared.events,
@@ -455,7 +469,7 @@ pub(crate) mod controller {
                 _ = streams.join_next(), if !streams.is_empty() => {}
                 incoming = listener.accept(), if streams.len() < MAX_STREAMS => {
                     let (tcp, _) = incoming?;
-                    let channel = connection._peer.open_channel(&format!("s-{opened}"))?;
+                    let channel = connection._peer.open_channel(&format!("s-{opened}")).await?;
                     opened += 1;
                     streams.spawn(bridge(tcp, channel, Vec::new()));
                 }
@@ -477,7 +491,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_streams_preserve_bytes_and_half_close() -> Result<()> {
         let phone = Offered::new(None).await?;
-        let mut pc = Prepared::answer(phone.description(), None)?;
+        let mut pc = Prepared::answer(phone.description(), None).await?;
         let answer = pc.description().await?;
         let (server, client) = tokio::try_join!(pc.accept(), phone.connect(&answer))?;
         let target = TcpListener::bind("127.0.0.1:0").await?;
@@ -567,7 +581,7 @@ mod tests {
     #[tokio::test]
     async fn a_waiting_stream_keeps_its_first_message_and_cannot_stop_the_others() -> Result<()> {
         let phone = Offered::new(None).await?;
-        let mut pc = Prepared::answer(phone.description(), None)?;
+        let mut pc = Prepared::answer(phone.description(), None).await?;
         let answer = pc.description().await?;
         let (server, client) = tokio::try_join!(pc.accept(), phone.connect(&answer))?;
         let target = TcpListener::bind("127.0.0.1:0").await?;
@@ -575,17 +589,17 @@ mod tests {
         timeout(Duration::from_secs(20), async {
             let mut running = Vec::new();
             for number in 0..MAX_STREAMS as u8 {
-                let channel = client._peer.open_channel("running")?;
+                let channel = client._peer.open_channel("running").await?;
                 channel.send(&[number]).await?;
                 let (mut stream, _) = target.accept().await?;
                 assert_eq!(stream.read_u8().await?, number);
                 running.push((channel, stream));
             }
-            let patient = client._peer.open_channel("patient")?;
+            let patient = client._peer.open_channel("patient").await?;
             patient.send(b"hello").await?;
 
             // More than the queue of an unread channel holds.
-            let hasty = client._peer.open_channel("hasty")?;
+            let hasty = client._peer.open_channel("hasty").await?;
             for _ in 0..2048 {
                 if hasty.send(b"x").await.is_err() {
                     break;
@@ -614,7 +628,7 @@ mod tests {
     async fn a_different_controller_cannot_use_an_offer() -> Result<()> {
         let phone = Offered::new(None).await?;
         let stolen = phone.description().with_another_certificate();
-        let mut pc = Prepared::answer(&stolen, None)?;
+        let mut pc = Prepared::answer(&stolen, None).await?;
         let answer = pc.description().await?;
         let (served, connected) = tokio::join!(pc.accept(), phone.connect(&answer));
         assert!(served.is_err());

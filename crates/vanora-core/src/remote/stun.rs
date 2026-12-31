@@ -1,8 +1,7 @@
 //! RFC 8489 Binding requests that find a STUN server which answers.
 //!
-//! libdatachannel asks a single server while it gathers candidates, picked at
-//! random. Asking the user's servers here first keeps their order and leaves
-//! out the ones that are down.
+//! Asking the user's STUN servers in order here keeps their priority and
+//! skips servers that are unreachable before ICE gathering starts.
 
 use std::time::Duration;
 

@@ -151,7 +151,7 @@ _[Wasm 插件](docs/plugins.md) · [TUI 插件](docs/tui-plugins.md) · [Teahous
 
 ## 一套共享 Rust 运行时，_驱动所有入口_。
 
-根 Cargo 工作区包含五个成员：`vanora`（CLI 主程序，默认启用 `vanora-tui`）、`vanora-core`（共享运行时、Session Service、HTTP/WebSocket 服务端、凭据加密保险库与 IM 桥接）、`vanora-datachannel`（P2P 远程路径的 WebRTC 数据通道）、`vanora-tui` 与 `vanora-plugin-sdk`。每一场对话都运行在 **Core** 中，终端、编辑器、手机和聊天机器人统一以客户端身份接入，实时同步同一状态（[架构设计](docs/architecture.md)）。产品构建使用根目录 `Cargo.lock`、精确锁定的直接依赖版本、全链路 `ring` HTTPS/WSS TLS（仅 `vanora-datachannel` 使用内嵌 Mbed TLS 加密 P2P 路径的 DTLS 层）以及三个固定版本的 Git 子模块。[插件与适配器示例](examples/Cargo.toml) 拥有独立的工作区与锁文件。
+根 Cargo 工作区包含四个成员：`vanora`（CLI 主程序，默认启用 `vanora-tui`）、`vanora-core`（共享运行时、Session Service、HTTP/WebSocket 服务端、WebRTC P2P 传输、凭据加密保险库与 IM 桥接）、`vanora-tui` 与 `vanora-plugin-sdk`。每一场对话都运行在 **Core** 中，终端、编辑器、手机和聊天机器人统一以客户端身份接入，实时同步同一状态（[架构设计](docs/architecture.md)）。产品构建使用根目录 `Cargo.lock`、精确锁定的直接依赖版本、全链路 `ring` TLS/DTLS 以及三个固定版本的 Git 子模块。[插件与适配器示例](examples/Cargo.toml) 拥有独立的工作区与锁文件。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -164,7 +164,7 @@ _[Wasm 插件](docs/plugins.md) · [TUI 插件](docs/tui-plugins.md) · [Teahous
 | **核心运行时、保险库与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON/RPC、ACP、MCP、daemon） · [`vanora-core` 共享运行时](crates/vanora-core/src/runtime)，包含[会话记录与持久任务存储](crates/vanora-core/src/runtime/storage) · [`secret_vault.rs`](crates/vanora-core/src/secret_vault.rs) · [`protocol`](crates/vanora-core/src/protocol) |
 | **终端界面** | [`vanora-tui`](crates/vanora-tui) · [Teahouse](crates/teahouse) *（子模块）* |
 | **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`browser_use`](crates/vanora-core/src/browser_use) · [`computer_use`](crates/vanora-core/src/computer_use) |
-| **Core、远程 P2P 与 IM** | [`service`](crates/vanora-core/src/service) · [`server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`vanora-datachannel`](crates/vanora-datachannel) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im-chat-behavior/`](examples/plugins/im-chat-behavior/README.md) · [`examples/channel-adapters/`](examples/channel-adapters/README.md) |
+| **Core、远程 P2P 与 IM** | [`service`](crates/vanora-core/src/service) · [`server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im-chat-behavior/`](examples/plugins/im-chat-behavior/README.md) · [`examples/channel-adapters/`](examples/channel-adapters/README.md) |
 | **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora-core/src/wasm_host) · `tenon` *（子模块）* |
 
 ## 文档与开源协议

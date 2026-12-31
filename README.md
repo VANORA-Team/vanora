@@ -152,7 +152,7 @@ _[Wasm plugins](docs/plugins.md) · [TUI plugins](docs/tui-plugins.md) · [Teaho
 
 ## One shared Rust runtime, _every surface_.
 
-The root Cargo workspace has five members: `vanora` (the CLI binary, enabling `vanora-tui` by default), `vanora-core` (shared runtime, Session Service, HTTP/WebSocket server, credential vault, and IM bridge), `vanora-datachannel` (WebRTC data channels for P2P remote paths), `vanora-tui`, and `vanora-plugin-sdk`. Every conversation runs in a **Core** that terminals, editors, phones, and IM bots reach as clients, so every surface shows the same live state ([architecture](docs/architecture.md)). Product builds use the root `Cargo.lock`, exact direct dependency pins, `ring`-only TLS for all HTTPS/WSS traffic (with `vanora-datachannel`'s vendored Mbed TLS encrypting only the DTLS layer of P2P paths), and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
+The root Cargo workspace has four members: `vanora` (the CLI binary, enabling `vanora-tui` by default), `vanora-core` (shared runtime, Session Service, HTTP/WebSocket server, WebRTC P2P transport, credential vault, and IM bridge), `vanora-tui`, and `vanora-plugin-sdk`. Every conversation runs in a **Core** that terminals, editors, phones, and IM bots reach as clients, so every surface shows the same live state ([architecture](docs/architecture.md)). Product builds use the root `Cargo.lock`, exact direct dependency pins, `ring`-only TLS/DTLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -165,7 +165,7 @@ The root Cargo workspace has five members: `vanora` (the CLI binary, enabling `v
 | **Runtime, Vault & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON/RPC, ACP, MCP, daemon) · [`vanora-core` runtime](crates/vanora-core/src/runtime), including [transcript & durable storage](crates/vanora-core/src/runtime/storage) · [`secret_vault.rs`](crates/vanora-core/src/secret_vault.rs) · [`protocol`](crates/vanora-core/src/protocol) |
 | **Terminal UI** | [`vanora-tui`](crates/vanora-tui) · [Teahouse](crates/teahouse) *(submodule)* |
 | **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`browser_use`](crates/vanora-core/src/browser_use) · [`computer_use`](crates/vanora-core/src/computer_use) |
-| **Core, Remote P2P & IM** | [`service`](crates/vanora-core/src/service) · [`server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`vanora-datachannel`](crates/vanora-datachannel) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im-chat-behavior/`](examples/plugins/im-chat-behavior/README.md) · [`examples/channel-adapters/`](examples/channel-adapters/README.md) |
+| **Core, Remote P2P & IM** | [`service`](crates/vanora-core/src/service) · [`server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im-chat-behavior/`](examples/plugins/im-chat-behavior/README.md) · [`examples/channel-adapters/`](examples/channel-adapters/README.md) |
 | **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora-core/src/wasm_host) · `tenon` *(submodule)* |
 
 ## Docs & License
