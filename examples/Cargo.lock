@@ -2119,7 +2119,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vanora-channel-discord"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "vanora-channel-feishu"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "vanora-channel-telegram"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "vanora-plugin-im-chat-behavior"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "serde_json",
  "vanora-plugin-sdk",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "vanora-plugin-sdk"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "rusqlite",

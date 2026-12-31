@@ -5603,7 +5603,7 @@ dependencies = [
 
 [[package]]
 name = "vanora"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "agent-client-protocol",
  "agent-sandbox",
@@ -5645,7 +5645,7 @@ dependencies = [
 
 [[package]]
 name = "vanora-core"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "aes",
  "agent-sandbox",
@@ -5731,7 +5731,7 @@ dependencies = [
 
 [[package]]
 name = "vanora-datachannel"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "cc",
  "thiserror 2.0.21",
@@ -5740,7 +5740,7 @@ dependencies = [
 
 [[package]]
 name = "vanora-plugin-sdk"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -5753,7 +5753,7 @@ dependencies = [
 
 [[package]]
 name = "vanora-tui"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "arboard",

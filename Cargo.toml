@@ -7,7 +7,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 license = "GPL-3.0-or-later"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 
 [workspace.dependencies]
 aes = "=0.9.3"
@@ -104,9 +104,9 @@ thiserror = "=2.0.21"
 tokio-tungstenite = "=0.29.0"
 webpki-roots = "=0.26.11"
 toml = "=0.8.23"
-vanora-core = { version = "=0.1.0", path = "crates/vanora-core" }
-vanora-datachannel = { version = "=0.1.0", path = "crates/vanora-datachannel" }
-vanora-tui = { version = "=0.1.0", path = "crates/vanora-tui" }
+vanora-core = { version = "=0.1.0-rc.1", path = "crates/vanora-core" }
+vanora-datachannel = { version = "=0.1.0-rc.1", path = "crates/vanora-datachannel" }
+vanora-tui = { version = "=0.1.0-rc.1", path = "crates/vanora-tui" }
 vanora-tui-sdk = { package = "teahouse", version = "=0.2.0", path = "crates/teahouse" }
 wasm-encoder = "=0.263.0"
 wasmtime = { version = "=51.0.2", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "anyhow", "wat", "wit-parser"] }
