@@ -63,9 +63,9 @@ pub(crate) use crate::service::{
 pub(crate) use access::authenticate;
 pub(crate) use http::{
     ServerState, SessionHttpError, authorize_http_session_id, created_session_response,
-    fork_session_http_error, forked_session_response, read_http_session_snapshot,
-    read_saved_http_session, read_saved_http_session_indexed, saved_session_access_error,
-    session_http_error_response,
+    fork_session_http_error, forked_session_response, read_exportable_http_session,
+    read_http_session_snapshot, read_saved_http_session, read_saved_http_session_indexed,
+    saved_session_access_error, session_http_error_response,
 };
 pub(crate) use sessions::{SessionAccessError, select_fork_target};
 

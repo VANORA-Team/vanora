@@ -706,6 +706,41 @@ impl SessionSnapshot {
             .clone())
     }
 
+    /// Serialize this snapshot into the same JSONL record sequence stored on
+    /// disk so active unsaved sessions can be exported and re-imported.
+    pub(crate) fn write_jsonl(&self, writer: &mut impl Write) -> Result<(), SessionError> {
+        let mut metadata = self.metadata.clone();
+        nesting::limit(&mut metadata.0);
+        serde_json::to_writer(
+            &mut *writer,
+            &DiskRecord::Header {
+                version: SESSION_SCHEMA_VERSION,
+                id: self.id,
+                created_at_ms: self.created_at_ms,
+                metadata,
+            },
+        )
+        .map_err(SessionError::Serialize)?;
+        writer.write_all(b"\n").map_err(SessionError::Export)?;
+
+        for entry in &self.entries {
+            serde_json::to_writer(&mut *writer, &DiskRecord::entry(entry))
+                .map_err(SessionError::Serialize)?;
+            writer.write_all(b"\n").map_err(SessionError::Export)?;
+        }
+
+        serde_json::to_writer(
+            &mut *writer,
+            &DiskRecord::ActiveLeaf {
+                version: SESSION_SCHEMA_VERSION,
+                entry_id: self.active_leaf,
+            },
+        )
+        .map_err(SessionError::Serialize)?;
+        writer.write_all(b"\n").map_err(SessionError::Export)?;
+        Ok(())
+    }
+
     /// Disarm the permissions, plan mode and additional folders recorded in a
     /// file that may not be the user's own. Returns whether there were any.
     ///
@@ -2192,38 +2227,12 @@ impl SessionStore {
         let mut temp = NamedTempFile::new_in(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
 
-        let mut metadata = snapshot.metadata.clone();
-        nesting::limit(&mut metadata.0);
-        serde_json::to_writer(
-            &mut temp,
-            &DiskRecord::Header {
-                version: SESSION_SCHEMA_VERSION,
-                id: snapshot.id,
-                created_at_ms: snapshot.created_at_ms,
-                metadata,
-            },
-        )
-        .map_err(SessionError::Serialize)?;
-        temp.write_all(b"\n")
-            .map_err(|source| SessionError::io(path.clone(), source))?;
-
-        for entry in &snapshot.entries {
-            serde_json::to_writer(&mut temp, &DiskRecord::entry(entry))
-                .map_err(SessionError::Serialize)?;
-            temp.write_all(b"\n")
-                .map_err(|source| SessionError::io(path.clone(), source))?;
-        }
-
-        serde_json::to_writer(
-            &mut temp,
-            &DiskRecord::ActiveLeaf {
-                version: SESSION_SCHEMA_VERSION,
-                entry_id: snapshot.active_leaf,
-            },
-        )
-        .map_err(SessionError::Serialize)?;
-        temp.write_all(b"\n")
-            .map_err(|source| SessionError::io(path.clone(), source))?;
+        snapshot
+            .write_jsonl(&mut temp)
+            .map_err(|error| match error {
+                SessionError::Export(source) => SessionError::io(path.clone(), source),
+                other => other,
+            })?;
         temp.as_file()
             .sync_all()
             .map_err(|source| SessionError::io(path.clone(), source))?;

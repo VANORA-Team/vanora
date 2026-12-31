@@ -28,7 +28,7 @@ use crate::service::access::recheck_session_access;
 
 use super::{
     ServerState, SessionHttpError, authenticate, authorize_http_session_id,
-    read_saved_http_session, saved_session_access_error,
+    read_exportable_http_session, saved_session_access_error,
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -109,7 +109,9 @@ pub(super) async fn download_html(
     let session_id = authorize_http_session_id(&principal, &raw_session_id)?;
 
     let slot = state.downloads.acquire(&principal).await;
-    let snapshot = read_saved_http_session(&state, &principal, session_id, Ok).await?;
+    let snapshot =
+        read_exportable_http_session(&state, &principal, session_id, |snapshot, _| Ok(snapshot))
+            .await?;
 
     let client = DownloadClient {
         principal,
@@ -136,17 +138,28 @@ pub(super) async fn download_jsonl(
     let session_id = authorize_http_session_id(&principal, &raw_session_id)?;
     let slot = state.downloads.acquire(&principal).await;
     let store = state.sessions.store.clone();
-    let mut file = read_saved_http_session(&state, &principal, session_id, move |_| {
-        // Release the session file lock before streaming to a peer.
-        let prepare = || -> anyhow::Result<_> {
-            let mut file = tempfile::tempfile()?;
-            store.export_jsonl(session_id, &mut file)?;
-            file.rewind()?;
-            Ok(file)
-        };
-        prepare().map_err(|error| saved_session_access_error(SessionAccessError::Failed(error)))
-    })
-    .await?;
+    let mut file =
+        read_exportable_http_session(&state, &principal, session_id, move |snapshot, on_disk| {
+            // Release the session file lock before streaming to a peer.
+            let prepare = || -> anyhow::Result<_> {
+                let mut file = tempfile::tempfile()?;
+                if on_disk {
+                    match store.export_jsonl(session_id, &mut file) {
+                        Ok(_) => {}
+                        Err(crate::runtime::SessionError::SessionNotFound(_)) => {
+                            snapshot.write_jsonl(&mut file)?;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    snapshot.write_jsonl(&mut file)?;
+                }
+                file.rewind()?;
+                Ok(file)
+            };
+            prepare().map_err(|error| saved_session_access_error(SessionAccessError::Failed(error)))
+        })
+        .await?;
 
     let client = DownloadClient {
         principal,
@@ -203,7 +216,7 @@ pub(super) async fn download_preview(
     if !crate::runtime::valid_html_preview_id(&preview_id) {
         return Err(StatusCode::BAD_REQUEST.into());
     }
-    let html = read_saved_http_session(&state, &principal, session_id, move |snapshot| {
+    let html = read_exportable_http_session(&state, &principal, session_id, move |snapshot, _| {
         crate::runtime::session_html_preview(&snapshot, &preview_id)
             .map_err(|error| saved_session_access_error(SessionAccessError::Failed(error)))?
             .map(str::to_owned)

@@ -24,7 +24,9 @@ use vanora_core::remote::{
     RemoteGrantPermission, RemotePeer, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionReader,
 };
-use vanora_core::runtime::{SessionId, SessionMetadata, SessionStore, ThinkingSelection};
+use vanora_core::runtime::{
+    SessionId, SessionImport, SessionMetadata, SessionStore, ThinkingSelection,
+};
 use vanora_core::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-session-export-test-token";
@@ -466,6 +468,35 @@ async fn export_html_rpc_requires_owner_writable_permissions_and_html_extension(
     let reply = next_response_with_id(&mut owner_reader, "custom-ro-export").await;
     assert!(!reply.success, "ReadOnly sandbox must block export_html");
     assert!(!ro_target.exists());
+
+    // 5. Newly created unsaved workers can still be exported as HTML and JSONL
+    // before their first persisted message is written to disk.
+    let unsaved = owner
+        .create_session()
+        .await
+        .expect("create unsaved workspace session");
+    let unsaved_id: SessionId = unsaved.parse().expect("valid session ID");
+    assert!(
+        !store
+            .sessions_dir()
+            .join(format!("{unsaved}.jsonl"))
+            .exists(),
+        "fresh workspace session should stay unsaved until its first entry"
+    );
+    let unsaved_html = download(&owner, &unsaved).await;
+    assert!(unsaved_html.starts_with("<!doctype html>"));
+    assert!(unsaved_html.ends_with("</html>\n"));
+    let mut unsaved_jsonl = Vec::new();
+    timeout(
+        WAIT,
+        owner.download_session_jsonl(&unsaved, &mut unsaved_jsonl),
+    )
+    .await
+    .expect("unsaved JSONL download timeout")
+    .expect("download unsaved session JSONL");
+    let imported =
+        SessionImport::read_jsonl(unsaved_jsonl.as_slice()).expect("parse unsaved session JSONL");
+    assert_eq!(imported.session_id(), unsaved_id);
 
     owner_writer.close().await.expect("close owner socket");
     server.stop().await;

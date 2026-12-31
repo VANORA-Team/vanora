@@ -1672,6 +1672,67 @@ pub(crate) async fn read_saved_http_session<T: Send + 'static>(
     result.map_err(|error| saved_session_access_error(SessionAccessError::Failed(error.into())))?
 }
 
+/// Read a session snapshot for export or preview, falling back to an active
+/// unsaved worker's in-memory snapshot when its JSONL file has not been
+/// written to disk yet.
+pub(crate) async fn read_exportable_http_session<T: Send + 'static>(
+    state: &ServerState,
+    principal: &AuthenticatedPrincipal,
+    session_id: SessionId,
+    read: impl FnOnce(Arc<SessionSnapshot>, bool) -> Result<T, SessionHttpError> + Send + 'static,
+) -> Result<T, SessionHttpError> {
+    authorized_task_session(state, principal, session_id).await?;
+    let sessions = state.sessions.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        ensure_active_saved_session(&sessions, session_id)?;
+        let (snapshot, on_disk) = match sessions.store.load_shared(session_id) {
+            Ok(snapshot) => (snapshot, true),
+            Err(crate::runtime::SessionError::SessionNotFound(_)) => {
+                match sessions
+                    .supervisor
+                    .get(session_id)
+                    .filter(|session| session.session_reader.session_file().is_none())
+                {
+                    Some(session) => {
+                        let mut snapshot = session
+                            .session_reader
+                            .share_snapshot()
+                            .map_err(SessionAccessError::Failed)
+                            .map_err(saved_session_access_error)?;
+                        if snapshot.id != session_id {
+                            Arc::make_mut(&mut snapshot).id = session_id;
+                        }
+                        (snapshot, false)
+                    }
+                    None => {
+                        return Err(saved_session_access_error(SessionAccessError::NotFound(
+                            session_id,
+                        )));
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(saved_session_access_error(SessionAccessError::from(error)));
+            }
+        };
+        read(snapshot, on_disk)
+    })
+    .await;
+    recheck_session_grant(principal, session_id, &state.grants)?;
+    authorized_task_session(state, principal, session_id).await?;
+    ensure_active_saved_session(&state.sessions, session_id)?;
+    let value = result
+        .map_err(|error| saved_session_access_error(SessionAccessError::Failed(error.into())))??;
+    ensure_session_exists(&state.sessions, session_id).map_err(|status| {
+        if status == StatusCode::NOT_FOUND {
+            saved_session_access_error(SessionAccessError::NotFound(session_id))
+        } else {
+            status.into()
+        }
+    })?;
+    Ok(value)
+}
+
 /// Run a saved-session read using the store's compact byte-offset index rather
 /// than materializing a full [`SessionSnapshot`] JSON DOM.
 pub(crate) async fn read_saved_http_session_indexed<T: Send + 'static>(
