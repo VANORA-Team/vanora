@@ -5,8 +5,6 @@
 Vanora ships code from [vanora-sandbox](https://github.com/VANORA-Team/vanora-sandbox),
 [Teahouse](https://github.com/VANORA-Team/teahouse), and
 [Tenon](https://github.com/VANORA-Team/tenon). All three declare GPL-3.0-or-later.
-Release packages include the GPL text for each dependency and list its exact
-source revision in `SOURCE.txt`.
 
 ## Microsoft MXC on Windows
 

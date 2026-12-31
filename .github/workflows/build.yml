@@ -56,9 +56,9 @@ jobs:
         run: python3 scripts/build-release.py --target "$TARGET"
       - name: Package archive
         run: |
-          python3 scripts/release-metadata.py dist
+          mkdir -p dist
           install -m 755 "target/$TARGET/release/vanora" dist/vanora
-          tar -czf "target/vanora-$TARGET.tar.gz" -C dist vanora LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt third-party-licenses
+          tar -czf "target/vanora-$TARGET.tar.gz" -C dist vanora
       - uses: actions/upload-artifact@v7
         with:
           name: vanora-${{ matrix.target }}
@@ -102,9 +102,9 @@ jobs:
         run: |
           bash crates/vanora-core/src/computer_use/macos/build-installer.sh \
             "target/$TARGET/release/vanora" "target/vanora-$TARGET.pkg"
-          python3 scripts/release-metadata.py dist
+          mkdir -p dist
           install -m 755 "target/$TARGET/release/vanora" dist/vanora
-          tar -czf "target/vanora-$TARGET.tar.gz" -C dist vanora LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt third-party-licenses
+          tar -czf "target/vanora-$TARGET.tar.gz" -C dist vanora
       - uses: actions/upload-artifact@v7
         with:
           name: vanora-${{ matrix.target }}
@@ -144,10 +144,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          python scripts/release-metadata.py dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "target/$env:TARGET/release/vanora.exe" -Destination dist/
-          Compress-Archive -Path dist/* -DestinationPath "target/vanora-$env:TARGET.zip" -Force
+          Compress-Archive -Path "target/$env:TARGET/release/vanora.exe" -DestinationPath "target/vanora-$env:TARGET.zip" -Force
           Get-Item "target/vanora-$env:TARGET.zip"
       - uses: actions/upload-artifact@v7
         with:
@@ -207,7 +204,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: recursive
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:

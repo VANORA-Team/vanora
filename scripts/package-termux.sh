@@ -33,7 +33,6 @@ case "$target" in
     ;;
   *) echo "Unsupported Termux target: $target" >&2; exit 2 ;;
 esac
-python3 scripts/release-metadata.py "$staging" --termux "$target"
 if [[ "$target" == universal ]]; then
   target=universal-linux-android
 fi
