@@ -77,6 +77,10 @@ zstd.workspace = true
 # QuickJS ships no generated Rust bindings for Android.
 rquickjs = { workspace = true, features = ["bindgen"] }
 
+[target.'cfg(all(target_arch = "powerpc64", target_endian = "little"))'.dependencies]
+# QuickJS ships pre-generated Rust bindings only for big-endian powerpc64.
+rquickjs = { workspace = true, features = ["bindgen"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client.workspace = true
 wayland-protocols.workspace = true
