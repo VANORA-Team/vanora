@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-
 //! Session summaries read from the record stream without building entry payloads.
 //!
 //! A listing needs the header, the entry tree, and a few message fields, while

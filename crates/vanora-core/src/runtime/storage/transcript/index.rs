@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-
 //! Compact byte-offset index for persisted session JSONL files.
 //!
 //! Building an [`IndexedSession`] validates the record sequence identically to

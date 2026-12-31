@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-
 //! Versioned JSONL session storage for the Vanora implementation.
 //!
 //! Project sessions live below `<project>/.vanora/sessions/`; user sessions live
