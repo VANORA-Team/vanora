@@ -536,6 +536,25 @@ pub async fn serve_inner(
             "/v2/sessions/{session_id}/workspace",
             get(crate::server::workspace::session_workspace),
         )
+        .route(
+            "/v2/projects",
+            get(crate::server::projects::list_projects)
+                .post(crate::server::projects::create_project),
+        )
+        .route(
+            "/v2/projects/{project_id}",
+            get(crate::server::projects::get_project)
+                .patch(crate::server::projects::update_project)
+                .delete(crate::server::projects::delete_project),
+        )
+        .route(
+            "/v2/projects/{project_id}/trust",
+            get(crate::server::projects::project_trust),
+        )
+        .route(
+            "/v2/projects/{project_id}/sessions",
+            post(crate::server::projects::create_project_session),
+        )
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route(
             "/v2/sessions/search",

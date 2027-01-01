@@ -22,6 +22,7 @@ mod local_plugin;
 mod multiplex;
 mod pairing;
 mod plugins_http;
+mod projects;
 mod provider_auth;
 mod remote;
 mod session_export;

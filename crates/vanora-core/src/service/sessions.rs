@@ -1649,6 +1649,36 @@ impl SessionManager {
             .await
     }
 
+    /// Start a session in one of `project`'s directories. The session binds
+    /// the Project: its file tools and shell reach every Project directory
+    /// that exists, and its shell commands start with the Project's
+    /// environment. The named directory is where commands start and relative
+    /// paths resolve; the other directories keep their own session stores.
+    pub(crate) async fn create_project_session(
+        &self,
+        session_id: SessionId,
+        project: &crate::runtime::projects::Project,
+        directory: &Path,
+    ) -> Result<SessionHandle> {
+        anyhow::ensure!(
+            project.directories.iter().any(|member| member == directory),
+            "directory {} does not belong to project {}",
+            directory.display(),
+            project.name
+        );
+        let _change = self.workspace_gate.read().await;
+        let resources = self.workspace_resources(directory).await?;
+        let mut start = self
+            .start_config(self.workspace_run_config(directory), resources.as_ref())
+            .await?;
+        start.runtime.project = Some(project.clone());
+        let agent =
+            AgentSession::create_with_parent_and_id(start, self.store.clone(), None, session_id)?;
+        match resources {
+            Some(resources) => self.register_worker(agent, true, Some(resources)),
+            None => self.register(agent),
+        }
+    }
     /// Start a session in `workspace`. `save_now` writes its file before the worker starts, for
     /// a session that has to be found again before it has its first message; a start that then
     /// fails takes the file with it.

@@ -51,6 +51,7 @@ pub use participants::{
     validate_participant_name,
 };
 pub use subagent_catalog::{ResolvedSubagentModelInfo, SubagentRoleInfo, SubagentsCatalog};
+pub mod projects;
 pub mod provider_auth;
 pub mod remote;
 pub mod session_search;

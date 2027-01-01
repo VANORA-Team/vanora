@@ -125,4 +125,109 @@ impl RemotePeer {
             .await?;
         response.into_session_id()
     }
+
+    /// List the Projects of the Core's host.
+    pub async fn list_projects(&self) -> Result<Vec<crate::protocol::projects::Project>> {
+        let url = self.endpoint(&["v2", "projects"])?;
+        #[derive(serde::Deserialize)]
+        struct Projects {
+            projects: Vec<crate::protocol::projects::Project>,
+        }
+        let projects: Projects = self
+            .get_json(self.http.get(url))
+            .await
+            .context("list projects on the Vanora Core host")?;
+        Ok(projects.projects)
+    }
+
+    /// Create a Project on the Core's host. Owner only.
+    pub async fn create_project(
+        &self,
+        edit: &crate::protocol::projects::ProjectEdit,
+    ) -> Result<crate::protocol::projects::Project> {
+        let url = self.endpoint(&["v2", "projects"])?;
+        #[derive(serde::Deserialize)]
+        struct Created {
+            projects: Vec<crate::protocol::projects::Project>,
+        }
+        let created: Created = self
+            .get_json(self.http.post(url).json(edit))
+            .await
+            .context("create a project on the Vanora Core host")?;
+        created
+            .projects
+            .into_iter()
+            .next()
+            .context("the Core returned no project")
+    }
+
+    /// Update a Project's name, directories, or variables. Owner only. A
+    /// masked variable value keeps the stored secret.
+    pub async fn update_project(
+        &self,
+        id: &str,
+        edit: &crate::protocol::projects::ProjectEdit,
+    ) -> Result<crate::protocol::projects::Project> {
+        let url = self.endpoint(&["v2", "projects", id])?;
+        #[derive(serde::Deserialize)]
+        struct Updated {
+            projects: Vec<crate::protocol::projects::Project>,
+        }
+        let updated: Updated = self
+            .get_json(self.http.patch(url).json(edit))
+            .await
+            .context("update the project on the Vanora Core host")?;
+        updated
+            .projects
+            .into_iter()
+            .next()
+            .context("the Core returned no project")
+    }
+
+    /// Delete a Project. Its directories, files and sessions stay.
+    pub async fn delete_project(&self, id: &str) -> Result<()> {
+        let url = self.endpoint(&["v2", "projects", id])?;
+        self.send_request(self.http.delete(url))
+            .await
+            .context("delete the project on the Vanora Core host")?;
+        Ok(())
+    }
+
+    /// Read the trust status of every directory of a Project.
+    pub async fn project_trust(
+        &self,
+        id: &str,
+    ) -> Result<Vec<crate::protocol::projects::ProjectDirectoryStatus>> {
+        let url = self.endpoint(&["v2", "projects", id, "trust"])?;
+        self.get_json(self.http.get(url))
+            .await
+            .context("read project trust on the Vanora Core host")
+    }
+
+    /// Open a conversation in one directory of a Project. The session's file
+    /// tools and shell reach the Project's other directories, and its shell
+    /// commands start with the Project's environment.
+    pub async fn create_project_session(
+        &self,
+        project_id: &str,
+        directory: &str,
+    ) -> Result<String> {
+        let url = self.endpoint(&["v2", "projects", project_id, "sessions"])?;
+        let response: CreatedSessionResponse = self
+            .request_with(
+                self.http
+                    .post(url)
+                    .json(&crate::protocol::projects::ProjectSessionRequest {
+                        directory: directory.to_owned(),
+                        launch: Vec::new(),
+                        request_id: None,
+                    }),
+                async |response| {
+                    let response = Self::check_response_with_reason(response).await?;
+                    read_json_with_limit(response, MAX_JSON_RESPONSE_BYTES).await
+                },
+            )
+            .await?;
+        response.into_session_id()
+    }
 }
