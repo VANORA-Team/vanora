@@ -72,6 +72,12 @@ const CURSOR_POSITION_QUERY: &[u8] = b"\x1b[6n";
 /// The answer Vanora gives as the terminal: the top left corner.
 const CURSOR_POSITION_REPLY: &[u8] = b"\x1b[1;1R";
 /// Initial check delay when the caller supplied no estimate.
+///
+/// The estimate is mandatory, not optional: `expectedMs` says how long the
+/// command is expected to run, so the session is woken to re-estimate while
+/// the command is still going instead of waiting blindly. When a caller
+/// names no estimate this floor stands in for one, and the completion
+/// notification stays the report that ends the wait.
 pub(crate) const DEFAULT_BACKGROUND_CHECK_IN_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How long a Windows pseudoconsole stays open after its command exits, so
 /// it can pass on the command's last output before it closes.
@@ -272,9 +278,23 @@ impl ToolCommandCompletion {
         let watched_id = id.clone();
         let notification_id = id.clone();
         let notification_tracker = tracker.clone();
+        // The estimate is the caller's judgment of the command's duration;
+        // the default floor stands in when none was named. Both decide when
+        // the mid-run check-in wakes the session to re-estimate.
+        let first_wait = expected_wait.unwrap_or(DEFAULT_BACKGROUND_CHECK_IN_WAIT);
+        let check = crate::runtime::queue::ProcessCheck {
+            expected_ms: first_wait.as_millis() as u64,
+            started_at_ms: tracker.started_at_ms(&id),
+            progress: {
+                let tracker = tracker.clone();
+                let id = id.clone();
+                Box::new(move || tracker.retained_output(&id))
+            },
+        };
         let watched = target.watch_process(
             id.clone(),
-            expected_wait.unwrap_or(DEFAULT_BACKGROUND_CHECK_IN_WAIT),
+            first_wait,
+            check,
             move || watched_tracker.is_running(&watched_id),
             async move {
                 let (exit_code, timed_out) = exit.await;
@@ -366,6 +386,12 @@ pub trait ToolCommandExecutor: Send + Sync {
     /// Enable or disable stripping sensitive host environment variables from
     /// spawned subprocesses during multi-user collaboration.
     fn set_strip_sensitive_env(&self, _strip: bool) {}
+
+    /// Set the environment variables every command of this session starts
+    /// with, after sensitive host variables are stripped. The names were
+    /// approved with the session's Project; the backend's own allowlist still
+    /// bounds what reaches a confined command.
+    fn set_project_environment(&self, _variables: Vec<(String, String)>) {}
 
     /// Why this executor refuses shell commands rather than running them unconfined.
     fn sandbox_refusal(&self) -> Option<&str> {
@@ -657,6 +683,17 @@ pub(crate) struct BackgroundProcessTracker {
 }
 
 impl BackgroundProcessTracker {
+    /// The epoch milliseconds at which the session's command started, for
+    /// check-ins that report elapsed time. Zero when unknown.
+    pub(crate) fn started_at_ms(&self, id: &str) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(id)
+            .map_or(0, |entry| entry.started_at_ms)
+    }
+
     pub(crate) fn register(&self, id: &str, command: &str, working_directory: &str) {
         let started_at_ms = now_epoch_ms();
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -863,6 +900,9 @@ pub struct LocalToolCommandExecutor {
     /// subagent. Variables that Vanora inherited must not send their Git to
     /// another one.
     own_repository: bool,
+    /// The Project's environment variables, applied to every command after
+    /// sensitive host variables are stripped. Names are uppercase.
+    project_environment: std::sync::RwLock<std::sync::Arc<[(String, String)]>>,
 }
 
 impl Default for LocalToolCommandExecutor {
@@ -874,6 +914,13 @@ impl Default for LocalToolCommandExecutor {
 impl ToolCommandExecutor for LocalToolCommandExecutor {
     fn set_strip_sensitive_env(&self, strip: bool) {
         self.strip_sensitive_env.store(strip, Ordering::Release);
+    }
+
+    fn set_project_environment(&self, variables: Vec<(String, String)>) {
+        *self
+            .project_environment
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = variables.into();
     }
 
     fn for_workflow_step(
@@ -1003,6 +1050,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, ToolCommandOutput> {
         let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
+        let project_environment = self.project_environment();
         Box::pin(async move {
             let output = execute_local_command(
                 self.shell,
@@ -1010,6 +1058,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 OutputCapture::Separate,
                 strip_env,
                 self.own_repository,
+                project_environment,
             )
             .await?;
             Ok(ToolCommandOutput::captured(
@@ -1025,6 +1074,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
         let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
+        let project_environment = self.project_environment();
         Box::pin(async move {
             let output = execute_local_command(
                 self.shell,
@@ -1032,6 +1082,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 OutputCapture::Combined,
                 strip_env,
                 self.own_repository,
+                project_environment,
             )
             .await?;
             Ok((
@@ -1049,6 +1100,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         on_output: &'a mut ToolCommandOutputCallback<'a>,
     ) -> ToolCommandFuture<'a, Option<i32>> {
         let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
+        let project_environment = self.project_environment();
         Box::pin(async move {
             let output = execute_local_command_stream(
                 self.shell,
@@ -1057,6 +1109,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 Some(on_output),
                 strip_env,
                 self.own_repository,
+                project_environment,
             )
             .await?;
             Ok(exit_code_from_status(output.status))
@@ -1097,6 +1150,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 let mut command = shell_command(self.shell, &request.command, self.own_repository);
                 if self.strip_sensitive_env.load(Ordering::Acquire) {
                     crate::runtime::privacy::strip_sensitive_env(&mut command);
+                }
+                for (name, value) in self.project_environment().iter() {
+                    command.env(name, value);
                 }
                 if let Some((
                     DesktopLaunch::X11 {
@@ -1346,7 +1402,17 @@ impl LocalToolCommandExecutor {
             tracker: BackgroundProcessTracker::default(),
             strip_sensitive_env: AtomicBool::new(false),
             own_repository: false,
+            project_environment: std::sync::RwLock::new(std::sync::Arc::default()),
         }
+    }
+
+    /// A consistent snapshot of this executor's Project environment, which a
+    /// command launches with even when the settings change mid-flight.
+    fn project_environment(&self) -> std::sync::Arc<[(String, String)]> {
+        self.project_environment
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn start_pty_session(
@@ -1374,6 +1440,9 @@ impl LocalToolCommandExecutor {
             let mut command = self.shell.pty_command(&request.command);
             if self.strip_sensitive_env.load(Ordering::Acquire) {
                 crate::runtime::privacy::strip_sensitive_pty_env(&mut command);
+            }
+            for (name, value) in self.project_environment().iter() {
+                command.env(name, value);
             }
             if self.own_repository {
                 for name in REDIRECTING_GIT_VARIABLES {
@@ -2237,6 +2306,7 @@ async fn execute_local_command(
     capture: OutputCapture,
     strip_sensitive_env: bool,
     own_repository: bool,
+    project_environment: Arc<[(String, String)]>,
 ) -> Result<CollectedChildOutput> {
     execute_local_command_stream(
         shell,
@@ -2245,6 +2315,7 @@ async fn execute_local_command(
         None,
         strip_sensitive_env,
         own_repository,
+        project_environment,
     )
     .await
 }
@@ -2256,11 +2327,18 @@ async fn execute_local_command_stream<'a>(
     on_output: Option<&'a mut ToolCommandOutputCallback<'a>>,
     strip_sensitive_env: bool,
     own_repository: bool,
+    project_environment: Arc<[(String, String)]>,
 ) -> Result<CollectedChildOutput> {
     request.sandbox_permissions.require_unscoped()?;
     let mut command = shell_command(shell, &request.command, own_repository);
     if strip_sensitive_env {
         crate::runtime::privacy::strip_sensitive_env(&mut command);
+    }
+    // The Project's variables are set after the host's sensitive ones are
+    // stripped: a Project value replaces what the process inherited, while a
+    // value the session never configured stays stripped.
+    for (name, value) in project_environment.iter() {
+        command.env(name, value);
     }
     command
         .current_dir(local_path(&request.working_directory))

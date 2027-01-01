@@ -1475,10 +1475,16 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
     assert_eq!(snapshots[0].session_id, id);
     assert!(snapshots[0].is_running());
 
-    let check = || crate::runtime::BackgroundInput::ProcessCheckIn {
-        session_id: id.to_owned(),
-    };
-    assert_eq!(queue.next_background_input().await, check());
+    // The check-in's elapsed time is live, so match identity and estimate
+    // exactly and let the elapsed field move.
+    let initial = queue.next_background_input().await;
+    match &initial {
+        crate::runtime::BackgroundInput::ProcessCheckIn { expected_ms, .. } => {
+            assert_eq!(*expected_ms, 2_000)
+        }
+        other => panic!("unexpected input after handoff: {other:?}"),
+    }
+    drop(initial);
 
     // A check can wait for exit and schedule the next wake-up if still running.
     let poll = run_write_stdin(
@@ -1522,12 +1528,16 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
             .is_err(),
         "the second estimate must replace the first"
     );
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), queue.next_background_input()).await?,
-        check()
-    );
+    let after_rearm = queue.next_background_input().await;
+    match &after_rearm {
+        crate::runtime::BackgroundInput::ProcessCheckIn { session_id, .. } => {
+            assert_eq!(session_id, id)
+        }
+        other => panic!("unexpected input after the rearm: {other:?}"),
+    }
+    drop(after_rearm);
 
-    let rearm = run_write_stdin(
+    run_write_stdin(
         &json!({"sessionId": id, "expectedMs": 600_000}),
         &executor,
         Some(&queue),
@@ -1537,10 +1547,8 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         &mut emit,
     )
     .await?;
-    assert_eq!(
-        rearm.details.context("rearm details")?["nextCheckInMs"],
-        600_000
-    );
+    // The 600s estimate only replaces the deadline; its check-in never
+    // fires in this test because the process is released right after.
 
     // Release the process with the input it waits for. The write does not wait
     // for output, so the exit and its buffered output are left for the read

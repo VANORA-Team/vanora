@@ -20,6 +20,31 @@ use crate::runtime::{
     PromptBehavior, PromptDisposition, QueueMode, QueuedInputDisposition, SessionDefaults,
 };
 
+/// A duration in the words a check-in reports: `12s`, `3m 05s`, `1h 02m`.
+fn format_duration_ms(ms: u64) -> String {
+    let seconds = ms / 1000;
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {:02}m", seconds / 3_600, (seconds % 3_600) / 60)
+    }
+}
+
+/// What a mid-run check-in reports: the estimate it was scheduled from,
+/// when the command started, and how to read the output produced since.
+pub struct ProcessCheck {
+    pub(crate) expected_ms: u64,
+    pub(crate) started_at_ms: u64,
+    pub(crate) progress: Box<dyn Fn() -> (String, bool) + Send>,
+}
+
+/// How many consecutive check-ins a session may answer with a bare
+/// rearm before the scheduler stops offering them and waits for the
+/// completion it reports regardless.
+pub(crate) const MAX_IDLE_REARMS: u32 = 2;
+
 #[derive(Default)]
 struct PendingQueue {
     run: QueueRunState,
@@ -29,6 +54,11 @@ struct PendingQueue {
     background_generation: Option<u64>,
     background_tasks: usize,
     process_checks: HashMap<String, watch::Sender<Option<Instant>>>,
+    /// Consecutive check-ins of one background session that the model answered
+    /// by rearming alone. A run of idle rearms means nobody is acting on the
+    /// progress notices, so the scheduler stops sending them and waits for
+    /// the completion it reports anyway.
+    idle_rearms: HashMap<String, u32>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     cancellation: Option<CancellationToken>,
@@ -39,7 +69,7 @@ struct PendingQueue {
 impl PendingQueue {
     fn discard_process_check(&mut self, id: &str) {
         self.background_input.retain(|input| {
-            !matches!(input, BackgroundInput::ProcessCheckIn { session_id } if session_id == id)
+            !matches!(input, BackgroundInput::ProcessCheckIn { session_id, .. } if session_id == id)
         });
     }
 
@@ -187,8 +217,20 @@ pub enum BackgroundInput {
         text: String,
         submission_ref: String,
     },
+    /// A mid-run check of one background command: it was still running at
+    /// its estimated end, with the progress the model needs to re-estimate —
+    /// how long it has actually run, the caller's estimate, and the output
+    /// tail since the handoff. The exit is reported separately and always.
     ProcessCheckIn {
         session_id: String,
+        /// Milliseconds the command has run so far.
+        elapsed_ms: u64,
+        /// The estimate this check was scheduled from.
+        expected_ms: u64,
+        /// Output produced since the background handoff, tail-only.
+        output_preview: String,
+        /// Whether earlier output was dropped from the preview.
+        output_truncated: bool,
     },
     ProcessCompleted {
         session_id: String,
@@ -228,10 +270,29 @@ impl BackgroundInput {
                     intent: crate::protocol::MessageIntent::Command,
                 });
             }
+            Self::ProcessCheckIn {
+                session_id,
+                elapsed_ms,
+                expected_ms,
+                output_preview,
+                output_truncated,
+            } => {
+                let mut text = format!(
+                    "Background bash session {session_id} was still running at its estimated check time: {elapsed_ms_s} elapsed against a {expected_ms_s} estimate.",
+                    elapsed_ms_s = format_duration_ms(elapsed_ms),
+                    expected_ms_s = format_duration_ms(expected_ms),
+                );
+                if !output_preview.is_empty() {
+                    text.push_str("\nOutput since handoff:\n");
+                    text.push_str(&output_preview);
+                }
+                if output_truncated {
+                    text.push_str("\n(earlier output omitted)");
+                }
+                text.push_str("\nThe exit is reported by itself when it ends. Re-estimate: if the remaining work no longer fits the original estimate, follow up with a new expectedMs; otherwise end the turn and wait.");
+                text
+            }
             Self::Notification(text) | Self::SubagentCompleted { text, .. } => redact(text),
-            Self::ProcessCheckIn { session_id } => format!(
-                "Background bash session {session_id} is still running at its estimated check time. Check it with write_stdin. Set waitMs to 0 for an immediate check or give it a short exit wait. If it is still running, pass a fresh expectedMs to schedule the next check. Continue independent work or end the turn if blocked. Exit will be reported automatically."
-            ),
             Self::ProcessCompleted {
                 session_id,
                 exit_code,
@@ -347,12 +408,18 @@ impl BackgroundInputSender {
         self,
         id: String,
         first_wait: Duration,
+        check: ProcessCheck,
         is_running: impl Fn() -> bool + Send + 'static,
         completion: impl Future<Output = F> + Send + 'static,
     ) -> bool
     where
         F: FnOnce() -> BackgroundInput + Send,
     {
+        let ProcessCheck {
+            expected_ms,
+            started_at_ms,
+            progress,
+        } = check;
         let Some(mut checks) = self
             .with_current_state(|state, _| {
                 let Entry::Vacant(entry) = state.process_checks.entry(id.clone()) else {
@@ -411,8 +478,15 @@ impl BackgroundInputSender {
                                 })
                                 && is_running()
                             {
+                                let elapsed_ms = crate::runtime::tool_command::now_epoch_ms()
+                                    .saturating_sub(started_at_ms);
+                                let (output_preview, output_truncated) = progress();
                                 state.background_input.push_back(BackgroundInput::ProcessCheckIn {
                                     session_id: id.clone(),
+                                    elapsed_ms,
+                                    expected_ms,
+                                    output_preview,
+                                    output_truncated,
                                 });
                                 ready.notify_one();
                             }
@@ -423,11 +497,20 @@ impl BackgroundInputSender {
         })
     }
 
+    /// Rearm a session's check-in, unless it has already been rearmed
+    /// `MAX_IDLE_REARMS` times in a row. Returns false when the ceiling is
+    /// reached: the model keeps being woken without doing anything, so the
+    /// completion notification is the next and final report.
     pub(crate) fn rearm_process_check(&self, id: &str, wait: Duration) -> bool {
         self.with_current_state(|state, _| {
             let Some(checks) = state.process_checks.get(id) else {
                 return false;
             };
+            let idle = state.idle_rearms.entry(id.to_owned()).or_default();
+            if *idle >= MAX_IDLE_REARMS {
+                return false;
+            }
+            *idle += 1;
             checks.send_replace(Some(Instant::now() + wait));
             state.discard_process_check(id);
             true

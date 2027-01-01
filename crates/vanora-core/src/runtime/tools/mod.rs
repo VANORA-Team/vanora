@@ -83,9 +83,7 @@ use crate::runtime::{
     },
     subagent_workspace::{CheckoutRetention, IsolatedSubagentWorkspace, WorktreeDelivery},
     subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
-    tool_command::{
-        DEFAULT_BACKGROUND_CHECK_IN_WAIT, FailureNote, ToolCommandCompletion, ToolCommandExecutor,
-    },
+    tool_command::{FailureNote, ToolCommandCompletion, ToolCommandExecutor},
     tool_fs::{ToolWorkspace, task_path_within_checkout, workspace_relative_absolute_path},
 };
 use anyhow::{Context, Result, bail};
@@ -1395,10 +1393,12 @@ async fn register_process_completion(
         details["completionNotification"] = json!(true);
         result.content.push('\n');
         result.content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
-        report_process_check_in(
-            result,
-            expected_wait.unwrap_or(DEFAULT_BACKGROUND_CHECK_IN_WAIT),
-        );
+        // The completion notification is certain — `watch_process` reports
+        // the exit whatever the caller does. A check-in exists only when the
+        // caller asked for one with `expectedMs`.
+        if let Some(wait) = expected_wait {
+            report_process_check_in(result, wait);
+        }
     }
 }
 
@@ -1406,7 +1406,7 @@ fn report_process_check_in(result: &mut ToolResult, wait: Duration) {
     let ms = wait.as_millis();
     result.details.get_or_insert_with(|| json!({}))["nextCheckInMs"] = json!(ms);
     result.content.push_str(&format!(
-        "\nIf the process is still running in {ms} ms, you will receive one check-in. Use write_stdin with a fresh expectedMs to schedule another."
+        "\nA check-in arrives in {ms} ms only if the process is still running then. It is a progress notice, not a request to act: the exit is reported by itself. Unless you need the intermediate output, end the turn and let the completion wake you."
     ));
 }
 

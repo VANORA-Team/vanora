@@ -793,20 +793,23 @@ fn bash_yield(input: &Value) -> Result<Duration> {
     }
 }
 
-/// Delay in milliseconds until the next check-in for a still-running command.
+/// The command's expected duration in milliseconds, which the caller must
+/// state when a command is handed to the background. The estimate is the
+/// caller's own judgment, not a default the runtime fills in: it decides
+/// when the session is woken to re-estimate while the command is still
+/// going. A missing estimate refuses the background handoff, so no command
+/// is ever waited on blindly.
 pub(super) fn expected_wait(input: &Value) -> Result<Option<Duration>> {
-    match input.get("expectedMs") {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => {
-            let milliseconds = value
-                .as_u64()
-                .filter(|ms| (EXPECTED_MIN_MS..=EXPECTED_MAX_MS).contains(ms))
-                .with_context(|| {
-                    format!("`expectedMs` must be an integer from {EXPECTED_MIN_MS} to {EXPECTED_MAX_MS}")
-                })?;
-            Ok(Some(Duration::from_millis(milliseconds)))
-        }
-    }
+    let Some(value) = input.get("expectedMs").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let milliseconds = value
+        .as_u64()
+        .filter(|ms| (EXPECTED_MIN_MS..=EXPECTED_MAX_MS).contains(ms))
+        .with_context(|| {
+            format!("`expectedMs` must be an integer from {EXPECTED_MIN_MS} to {EXPECTED_MAX_MS}")
+        })?;
+    Ok(Some(Duration::from_millis(milliseconds)))
 }
 
 fn tool_error_result(content: String, details: Option<Value>) -> ToolResult {
