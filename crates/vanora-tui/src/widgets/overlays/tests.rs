@@ -6,6 +6,7 @@ mod document;
 mod fixtures;
 mod layout;
 mod models;
+mod projects;
 mod query;
 mod rows;
 mod session;
