@@ -87,6 +87,7 @@ pub mod subagents;
 mod team;
 mod termux;
 pub use termux::is_termux;
+pub mod projects;
 pub mod todo;
 mod tool_command;
 mod tool_fs;
@@ -97,6 +98,12 @@ pub mod tools;
 mod workflow;
 pub mod workspace_resources;
 pub mod workspace_trust;
+pub use projects::{MAX_DIRECTORIES, Project, ProjectStore, ProjectVariable};
+
+/// Generate a new Project identifier: a UUID without braces, like a session ID.
+pub fn new_project_id() -> String {
+    crate::runtime::storage::transcript::SessionId::new().to_string()
+}
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -206,10 +213,11 @@ pub(crate) use persistence::{
     ANNOUNCED_PERMISSIONS_FIELD, Persistence, active_conversation, active_message_entry_ids,
     append_conversation_message, append_session_entry, append_session_entry_with_trigger,
     apply_session_working_directory, decode_persisted_session, empty_session_snapshot,
-    session_metadata,
+    session_metadata, session_metadata_with_project,
 };
 pub use persistence::{
-    pi_iso_timestamp, session_additional_workspace_directories, session_working_directory,
+    pi_iso_timestamp, session_additional_workspace_directories, session_project_id,
+    session_working_directory,
 };
 pub use prompt_templates::{PromptTemplateCommand, PromptTemplateScope, PromptTemplates};
 pub(crate) use provider::login::device_login;
@@ -243,7 +251,7 @@ pub use provider::{
     select_configured_chat_model,
 };
 pub use provider::{configure_http_idle_timeout, http_client_builder, http_idle_timeout_ms};
-pub use queue::{AgentQueueHandle, BackgroundInput};
+pub use queue::{AgentQueueHandle, BackgroundInput, ProcessCheck};
 pub(crate) use rpc_bash::persist_completed_rpc_bash_results;
 pub use rpc_bash::{
     BashControlHandle, BashExecutionResult, RpcBashExecutionHandle, RpcBashExecutionTask,

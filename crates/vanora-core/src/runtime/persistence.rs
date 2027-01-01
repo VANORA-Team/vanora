@@ -275,6 +275,16 @@ pub(crate) fn session_metadata(
     parent_session: Option<&str>,
     working_directory: &Path,
 ) -> SessionMetadata {
+    session_metadata_with_project(provider, defaults, parent_session, working_directory, None)
+}
+
+pub(crate) fn session_metadata_with_project(
+    provider: &provider::ProviderClient,
+    defaults: SessionDefaults,
+    parent_session: Option<&str>,
+    working_directory: &Path,
+    project_id: Option<&str>,
+) -> SessionMetadata {
     let (provider, api, model) = provider.history_identity();
     let mut metadata = serde_json::json!({
         "provider": provider,
@@ -286,10 +296,23 @@ pub(crate) fn session_metadata(
     if let Some(parent_session) = parent_session {
         metadata["parentSession"] = Value::String(parent_session.to_owned());
     }
+    if let Some(project_id) = project_id {
+        metadata["projectId"] = Value::String(project_id.to_owned());
+    }
     SessionMetadata::new(metadata)
 }
 
-/// Return the working directory stored in a session header, if present.
+/// The Project a session belongs to, from the header.
+pub fn session_project_id(snapshot: &SessionSnapshot) -> Option<String> {
+    snapshot
+        .metadata
+        .0
+        .get("projectId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+}
+
 /// Return the extra workspace roots recorded for the active session branch.
 pub fn session_additional_workspace_directories(
     snapshot: &SessionSnapshot,

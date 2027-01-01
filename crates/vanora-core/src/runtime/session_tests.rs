@@ -39,6 +39,7 @@ mod session_initialization_tests {
             mcp: Default::default(),
             scoped_models: Vec::new(),
             auto_resize_images: true,
+            project: None,
         }
     }
 
@@ -6502,6 +6503,92 @@ mod session_initialization_tests {
                 .all(|item| item.status == TodoStatus::Completed),
             "wakeup turn should settle the checklist"
         );
+        Ok(())
+    }
+
+    /// A session opened with a Project reaches every Project directory with its
+    /// file tools and starts shell commands with the Project's environment. This
+    /// is the contract the /project frontends rely on: one conversation works
+    /// across the group's directories without per-call approvals.
+    #[tokio::test]
+    async fn a_project_session_spans_its_directories_and_carries_their_environment() -> Result<()> {
+        use crate::runtime::projects::{Project, ProjectVariable};
+        use crate::runtime::tool_command::SandboxPermissions;
+        use crate::runtime::tool_fs::ToolPath;
+
+        let directory = tempfile::tempdir()?;
+        let backend = directory.path().join("backend");
+        let frontend = directory.path().join("frontend");
+        std::fs::create_dir_all(&backend)?;
+        std::fs::create_dir_all(&frontend)?;
+
+        // Point the session's data directory at the fixture so construction
+        // does not read this machine's own credentials.
+        let agent_dir = directory.path().join("agent-dir");
+        std::fs::create_dir_all(&agent_dir)?;
+        crate::runtime::set_agent_dir_override(Some(agent_dir.clone()));
+        struct ResetAgentDir;
+        impl Drop for ResetAgentDir {
+            fn drop(&mut self) {
+                crate::runtime::set_agent_dir_override(None);
+            }
+        }
+        let _reset = ResetAgentDir;
+
+        let mut config = run_config(&backend);
+        config.agent_user_dir = agent_dir.join("agents");
+        config.project = Some(Project {
+            id: "project-test".to_owned(),
+            name: "work".to_owned(),
+            directories: vec![backend.clone(), frontend.clone()],
+            variables: vec![ProjectVariable {
+                name: "PROJECT_TEST_MARKER".to_owned(),
+                value: "from-project".to_owned(),
+                vault: false,
+            }],
+        });
+        let session = AgentSession::new(config)?;
+        let workspace = session.tool_workspace.clone();
+
+        // The file tools resolve a write in the other Project directory without
+        // an approval: the Project's directories are working directories, not
+        // per-call grants.
+        let target = frontend.join("shared.txt");
+        std::fs::write(&target, "before")?;
+        let resolved = workspace
+            .file_system
+            .resolve_for_write(&workspace.root, &target.to_string_lossy())
+            .await
+            .map_err(|error| anyhow::anyhow!("resolve_for_write failed: {error:#}"))?;
+        assert_eq!(
+            std::fs::canonicalize(resolved.as_str())?,
+            std::fs::canonicalize(&target)?
+        );
+
+        // A read outside the primary directory resolves too.
+        let read_resolved = workspace
+            .file_system
+            .resolve_existing(&workspace.root, &target.to_string_lossy())
+            .await
+            .map_err(|error| anyhow::anyhow!("resolve_existing failed: {error:#}"))?;
+
+        // The Project environment rides on shell commands.
+        let output = session
+            .command_executor
+            .execute(crate::runtime::ToolCommandRequest {
+                command: "printf %s \"$PROJECT_TEST_MARKER\"".to_owned(),
+                working_directory: ToolPath::new(backend.to_string_lossy().into_owned()),
+                timeout: None,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "from-project",
+            "shell commands start with the Project's environment"
+        );
+        let _ = read_resolved;
         Ok(())
     }
 }
