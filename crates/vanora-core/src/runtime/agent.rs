@@ -346,6 +346,9 @@ pub(crate) struct SessionRunPermissions<'a> {
     pub(crate) control: Option<&'a crate::runtime::SessionPermissionControl>,
     pub(crate) executor_settings: &'a mut crate::runtime::session::CommandSandboxSettings,
     pub(crate) multi_user: &'a crate::runtime::multi_user::MultiUserContext,
+    /// The Project's environment variables, which a rebuilt executor installs
+    /// on every command it starts. Empty without a Project.
+    pub(crate) project_environment: Vec<(String, String)>,
 }
 
 impl SessionRunPermissions<'_> {
@@ -401,6 +404,7 @@ impl SessionRunPermissions<'_> {
                 tool_dir,
                 permissions.host_task_checkout.clone().as_deref(),
                 workspace.workspace_trusted,
+                self.project_environment.clone(),
                 executor,
                 self.executor_handle,
                 permissions,

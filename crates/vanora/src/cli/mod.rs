@@ -1801,6 +1801,7 @@ async fn build_run_config(
         .ok()
         .flatten()
         .unwrap_or(true),
+        project: None,
     };
     normalize_vertex_run_config(&mut config, args, matches!(mode, RunConfigMode::CoreHost));
     if let Some(patterns) = configured_model_patterns(args, settings)
@@ -3231,6 +3232,7 @@ mod tests {
             mcp: McpConfig::default(),
             scoped_models: Vec::new(),
             auto_resize_images: true,
+            project: None,
         };
         let args = Args::try_parse_from(["vanora", "--print"]).unwrap().runtime;
 

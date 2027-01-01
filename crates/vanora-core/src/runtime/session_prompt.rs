@@ -989,8 +989,10 @@ impl AgentSession {
                 live_permissions,
                 bash_control,
                 multi_user,
+                project,
                 ..
             } = self;
+            let session_project_environment = crate::runtime::session::project_environment_variables(project.as_ref());
             let compaction_trigger_percent = settings
                 .as_deref()
                 .and_then(|settings| settings.compaction_trigger_percent);
@@ -1245,6 +1247,7 @@ impl AgentSession {
                             control: live_permissions.as_ref(),
                             executor_settings: command_executor_settings,
                             multi_user,
+                            project_environment: session_project_environment.clone(),
                         }),
                         computer_use: Some(&self.computer_use),
                         browser: self.browser.as_ref().map(|owner| &owner.0),
@@ -1316,6 +1319,7 @@ impl AgentSession {
                         tool_dir,
                         host_task_checkout.as_deref(),
                         tool_workspace.workspace_trusted,
+                        session_project_environment.clone(),
                         command_executor,
                         &self.command_executor_handle,
                         permission,
@@ -2150,6 +2154,7 @@ mod plugin_loop_tests {
             mcp: Default::default(),
             scoped_models: Vec::new(),
             auto_resize_images: true,
+            project: None,
         }
     }
 

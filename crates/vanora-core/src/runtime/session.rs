@@ -16,6 +16,10 @@ pub struct AgentSession {
     /// `api_key`. `None` when nothing records it, such as an explicit API key.
     pub(crate) credential_type: Option<String>,
     pub(crate) tool_dir: PathBuf,
+    /// The Project this session belongs to, when its opener named one. The
+    /// session's file tools and shell reach every Project directory, and its
+    /// shell commands start with the Project's environment variables.
+    pub(crate) project: Option<crate::runtime::projects::Project>,
     pub(crate) system_prompt: String,
     /// Compact list of configured agents appended to the parent prompt.
     pub(crate) subagent_catalog: String,
@@ -359,9 +363,14 @@ fn build_command_executor(
     settings: CommandSandboxSettings,
     workspace_trusted: bool,
     managed_host_checkout: bool,
+    project_environment: Vec<(String, String)>,
 ) -> Arc<dyn ToolCommandExecutor> {
     match settings.mode {
-        SandboxMode::DangerFullAccess => local_command_executor(tool_dir, None),
+        SandboxMode::DangerFullAccess => {
+            let executor = local_command_executor(tool_dir, None);
+            executor.set_project_environment(project_environment);
+            executor
+        }
         SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
             if crate::runtime::sandbox::OS_SANDBOX_DISABLED =>
         {
@@ -373,6 +382,7 @@ fn build_command_executor(
                     if managed_host_checkout {
                         config.managed_checkout = Some(tool_dir.to_owned());
                     }
+                    config.project_environment = project_environment;
                     config
                 },
             ),
@@ -494,10 +504,12 @@ fn executor_needs_network_update(
 }
 
 /// Update the executor and publish any replacement to live session handles.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rebuild_command_executor_for_session(
     tool_dir: &Path,
     host_task_checkout: Option<&Path>,
     workspace_trusted: bool,
+    project_environment: Vec<(String, String)>,
     command_executor: &mut Arc<dyn ToolCommandExecutor>,
     command_executor_handle: &Mutex<Arc<dyn ToolCommandExecutor>>,
     permission: &mut SessionPermissions,
@@ -515,6 +527,7 @@ pub(crate) fn rebuild_command_executor_for_session(
             settings,
             workspace_trusted,
             permission.managed_host_checkout,
+            project_environment,
         );
         // A plan-mode transition or a change between restricted modes must not
         // silently turn a refusal into unconfined execution.
@@ -597,11 +610,19 @@ impl SessionToolRuntime {
         checkout: Option<&super::session_config::HostTaskCheckout>,
         axes: crate::runtime::permissions::PermissionAxes,
         workspace_trusted: bool,
+        project: Option<&crate::runtime::projects::Project>,
     ) -> Result<Self> {
         let host_task_checkout = checkout.map(|checkout| checkout.path.as_path());
         let managed_host_checkout = checkout.is_some_and(|checkout| checkout.managed);
-        let workspace =
+        let mut workspace =
             ToolWorkspace::local_for_session(tool_dir, workspace_trusted, host_task_checkout)?;
+        // A Project's directories are working directories of the session, not
+        // per-call approvals, so they join the workspace's additional roots.
+        // A delegated task keeps its own checkout boundary: it takes no
+        // Project roots.
+        if let Some(project) = project.filter(|_| host_task_checkout.is_none()) {
+            workspace.set_additional_roots(project.directories.clone().into())?;
+        }
         let rules = if workspace_trusted {
             PermissionRules::load_project(tool_dir)?
         } else {
@@ -612,11 +633,21 @@ impl SessionToolRuntime {
             axes.into(),
             workspace_trusted,
             managed_host_checkout,
+            project_environment_variables(project),
         );
         let mut permissions = SessionPermissions::from_axes(axes, rules, false);
         update_command_confinement(&mut permissions, command_executor.as_ref());
         permissions.host_task_checkout = host_task_checkout.map(Path::to_path_buf);
         permissions.managed_host_checkout = managed_host_checkout;
+        if let Some(project) = project.filter(|_| host_task_checkout.is_none()) {
+            let directories = project
+                .directories
+                .iter()
+                .filter(|directory| **directory != tool_dir)
+                .cloned()
+                .collect::<Vec<PathBuf>>();
+            permissions.additional_workspace_roots = directories.into();
+        }
         let access = permissions.tool_file_access();
         workspace.set_file_access(access.read_outside, access.write_outside);
         Ok(Self {
@@ -625,6 +656,22 @@ impl SessionToolRuntime {
             permissions,
         })
     }
+}
+
+/// A Project's environment as `(name, value)` pairs for the command
+/// executors. Names are uppercased, as the sandbox backends compare them.
+pub(crate) fn project_environment_variables(
+    project: Option<&crate::runtime::projects::Project>,
+) -> Vec<(String, String)> {
+    project
+        .map(|project| {
+            project
+                .variables
+                .iter()
+                .map(|variable| (variable.name.to_ascii_uppercase(), variable.value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl AgentSession {
@@ -661,6 +708,7 @@ impl AgentSession {
             host_task_checkout.as_ref(),
             permission_axes_for_config(&config),
             config.workspace_trusted,
+            config.project.as_ref(),
         )?;
         // Reusable approvals belong only to this interactive root session.
         permission.resources.enabled = host_task_checkout.is_none();
@@ -739,9 +787,15 @@ impl AgentSession {
             config.api_key_override.is_some(),
             None,
         )?;
-        let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(session_metadata(
-            &provider, defaults, None, &tool_dir,
-        ))));
+        let read_snapshot = Arc::new(Mutex::new(empty_session_snapshot(
+            session_metadata_with_project(
+                &provider,
+                defaults,
+                None,
+                &tool_dir,
+                config.project.as_ref().map(|project| project.id.as_str()),
+            ),
+        )));
         let runtime_provider_overrides = HashMap::from([(
             config.provider.id().to_owned(),
             RuntimeProviderOverrides::from(&config),
@@ -786,7 +840,8 @@ impl AgentSession {
         let session = Self {
             provider,
             credential_type,
-            tool_dir,
+            tool_dir: tool_dir.clone(),
+            project: config.project.clone(),
             system_prompt,
             subagent_catalog,
             context_files_enabled,
@@ -2352,10 +2407,12 @@ impl AgentSession {
 
     /// Rebuild the command executor for the session's effective sandbox settings.
     pub(crate) fn rebuild_command_executor(&mut self) {
+        let project_environment = project_environment_variables(self.project.as_ref());
         self.command_executor_settings = rebuild_command_executor_for_session(
             &self.tool_dir,
             self.host_task_checkout.as_deref(),
             self.workspace_trusted,
+            project_environment,
             &mut self.command_executor,
             &self.command_executor_handle,
             &mut self.permission,
@@ -2382,8 +2439,15 @@ impl AgentSession {
             .unwrap_or_else(|| self.tool_dir.clone());
         let workspace_trusted = self.workspace_trusted;
         let managed = self.permission.managed_host_checkout;
+        let project_environment = project_environment_variables(self.project.as_ref());
         let Ok(executor) = tokio::task::spawn_blocking(move || {
-            build_command_executor(&directory, settings, workspace_trusted, managed)
+            build_command_executor(
+                &directory,
+                settings,
+                workspace_trusted,
+                managed,
+                project_environment,
+            )
         })
         .await
         else {

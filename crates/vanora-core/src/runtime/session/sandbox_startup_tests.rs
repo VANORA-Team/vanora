@@ -24,6 +24,7 @@ fn config_from_json(json: &str, workspace: &Path) -> anyhow::Result<SandboxExecu
         settings_file: workspace.join("sandbox.json"),
         workspace_trusted: true,
         git_safe_directories: Vec::new(),
+        project_environment: Vec::new(),
     })
 }
 
@@ -294,6 +295,7 @@ fn sandbox_retry_adopts_refusal_and_recovers_only_into_confinement() {
             workspace,
             None,
             false,
+            Vec::new(),
             &mut blocked,
             &handle,
             &mut permission,

@@ -286,6 +286,10 @@ pub struct RunConfig {
     /// Resize images to the active model's configured limits before sending
     /// them. `false` leaves model-specific resize options unset.
     pub auto_resize_images: bool,
+    /// The Project this session belongs to, when its opener named one. The
+    /// session reaches every Project directory with its file tools and shell,
+    /// and starts shell commands with the Project's environment variables.
+    pub project: Option<crate::runtime::projects::Project>,
 }
 
 /// Run configuration and runtime defaults for starting a new conversation.

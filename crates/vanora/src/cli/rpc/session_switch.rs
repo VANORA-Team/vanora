@@ -180,6 +180,7 @@ mod tests {
                 mcp: Default::default(),
                 scoped_models: Vec::new(),
                 auto_resize_images: true,
+                project: None,
             },
             plugins: Arc::new(crate::runtime::plugins::PluginManager::empty()),
             task_completion_notification_mode: Default::default(),

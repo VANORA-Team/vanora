@@ -34,6 +34,7 @@ pub fn test_config(tool_dir: &Path, model: &str, thinking: ThinkingSelection) ->
         mcp: Default::default(),
         scoped_models: Vec::new(),
         auto_resize_images: true,
+        project: None,
     }
 }
 

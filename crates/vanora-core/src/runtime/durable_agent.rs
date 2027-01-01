@@ -295,6 +295,7 @@ impl Runtime {
             None,
             self.permission_axes,
             self.workspace_trusted,
+            None,
         )?;
         tool_runtime
             .permissions

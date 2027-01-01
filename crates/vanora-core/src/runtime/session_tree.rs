@@ -1651,6 +1651,7 @@ pub(crate) mod branch_navigation_tests {
             mcp: Default::default(),
             scoped_models: Vec::new(),
             auto_resize_images: true,
+            project: None,
         }
     }
 

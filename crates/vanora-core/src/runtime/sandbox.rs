@@ -335,6 +335,10 @@ pub struct SandboxExecutorConfig {
     /// owner (git's `safe.directory`), as the sandbox expects them: absolute,
     /// with `/` separators.
     pub git_safe_directories: Vec<String>,
+    /// The Project's environment variables, which every sandboxed command
+    /// carries. The backend's own allowlist still decides which names it
+    /// accepts, so a name it refuses fails that command, not the session.
+    pub project_environment: Vec<(String, String)>,
 }
 
 impl SandboxExecutorConfig {
@@ -367,6 +371,7 @@ impl SandboxExecutorConfig {
             settings_file,
             workspace_trusted,
             git_safe_directories,
+            project_environment: Vec::new(),
         }
     }
 
@@ -1344,6 +1349,12 @@ fn sandbox_command(
         .tty(tty)
         .network(config.requested_network())
         .git_safe_directories(config.git_safe_directories.iter().cloned());
+    // The Project's variables ride with every command. A name the backend's
+    // allowlist refuses fails that one command with a policy error, which is
+    // how a misconfigured variable surfaces instead of vanishing.
+    for (name, value) in &config.project_environment {
+        command = command.env(name, value);
+    }
     // The Windows terminal uses ConPTY and has no TERM override.
     if tty && !cfg!(windows) {
         command = command.env("TERM", "xterm-256color");
@@ -2477,6 +2488,7 @@ mod tests {
             settings_file: path.join(SETTINGS_FILE_NAME),
             workspace_trusted: true,
             git_safe_directories: Vec::new(),
+            project_environment: Vec::new(),
         };
         if let Err(reason) = Sandbox::probe(&SandboxConfig::new(path)) {
             assert_eq!(reason.stage, HostErrorStage::BackendUnavailable);
@@ -2548,6 +2560,7 @@ mod tests {
                     settings_file: workspace.join(SETTINGS_FILE_NAME),
                     workspace_trusted: true,
                     git_safe_directories: Vec::new(),
+                    project_environment: Vec::new(),
                 })
                 .unwrap(),
             ),

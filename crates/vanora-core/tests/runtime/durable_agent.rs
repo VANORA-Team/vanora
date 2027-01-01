@@ -57,6 +57,7 @@ fn run_config(tool_dir: &Path, permission_mode: PermissionMode) -> RunConfig {
         mcp: McpConfig::default(),
         scoped_models: Vec::new(),
         auto_resize_images: true,
+        project: None,
     }
 }
 

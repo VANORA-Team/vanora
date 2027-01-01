@@ -2944,6 +2944,7 @@ fn test_run_config(directory: &Path) -> vanora_core::runtime::RunConfig {
         mcp: Default::default(),
         scoped_models: Vec::new(),
         auto_resize_images: true,
+        project: None,
     }
 }
 

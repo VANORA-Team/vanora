@@ -131,6 +131,7 @@ fn test_session_run_config(workspace: &Path, transport: Arc<MockTransport>) -> R
         mcp: Default::default(),
         scoped_models: Vec::new(),
         auto_resize_images: true,
+        project: None,
     }
 }
 
