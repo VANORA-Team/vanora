@@ -23,6 +23,7 @@ fn request_covered(app: &App) -> bool {
         || app.login.is_some()
         || app.im_setup.is_some()
         || app.mcp_picker.is_some()
+        || app.project_picker.is_some()
         || app.host_picker.is_some()
         || app.host_tasks.is_open()
         || app.model_picker.is_some()
@@ -2195,6 +2196,9 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
     if let Some(picker) = &app.mcp_picker {
         return matches!(picker.page, mcp_picker::Page::List).then_some(PickerMouseTarget::Mcp);
     }
+    if app.project_picker.is_some() {
+        return Some(PickerMouseTarget::Project);
+    }
     if app
         .session_picker
         .as_ref()
@@ -2292,6 +2296,10 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .as_mut()
             .map(|picker| &mut picker.selected),
         PickerMouseTarget::Mcp => app.mcp_picker.as_mut().map(|picker| &mut picker.selected),
+        PickerMouseTarget::Project => app
+            .project_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
         PickerMouseTarget::Session => app
             .session_picker
             .as_mut()
@@ -2377,6 +2385,10 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .as_ref()
             .map(PermissionPresetPicker::len),
         PickerMouseTarget::Mcp => app.mcp_picker.as_ref().map(mcp_picker::McpPicker::list_len),
+        PickerMouseTarget::Project => app
+            .project_picker
+            .as_ref()
+            .map(project_picker::ProjectPicker::list_len),
         PickerMouseTarget::Session => Some(app.session_picker.as_ref()?.filtered.len()),
         PickerMouseTarget::Tree | PickerMouseTarget::Fork => {
             app.branch_picker.as_ref().map(|picker| picker.items.len())
@@ -2836,6 +2848,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         return handle_transcript_search_key(app, &keymap, &key);
     }
     if mcp_picker::handle_key(app, &key) {
+        return Action::None;
+    }
+    if project_picker::handle_key(app, &key) {
         return Action::None;
     }
     // Esc takes the focus from a focused card before it does anything else; the card stays open

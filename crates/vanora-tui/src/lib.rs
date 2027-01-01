@@ -42,6 +42,7 @@ mod pickers;
 mod plugin_panel;
 mod preferences;
 mod program_status;
+mod project_picker;
 mod prompt;
 mod remote_access;
 use vanora_core::remote::events as remote_events;

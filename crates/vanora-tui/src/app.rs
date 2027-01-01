@@ -496,6 +496,7 @@ pub(crate) struct App {
     /// The `/im` setup wizard, when the user opened it.
     pub(crate) im_setup: Option<im_setup::ImSetupUi>,
     pub(crate) mcp_picker: Option<mcp_picker::McpPicker>,
+    pub(crate) project_picker: Option<project_picker::ProjectPicker>,
     pub(crate) host_picker: Option<hosts::HostPicker>,
     pub(crate) host_tasks: host_tasks::TaskUi,
     pub(crate) session_picker: Option<SessionPicker>,
@@ -884,6 +885,7 @@ impl App {
             login: None,
             im_setup: None,
             mcp_picker: None,
+            project_picker: None,
             host_picker: None,
             host_tasks: host_tasks::TaskUi::default(),
             session_picker: None,

@@ -699,6 +699,16 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .effect(CommandEffect::Config)
     .requires_host_access(),
     Command::new(
+        "project",
+        "Manage projects: groups of working directories and their environment",
+        "",
+        Session(|ctx, prompt, arguments| {
+            project_picker::open(&mut ctx.tabs[ctx.active_tab], prompt, arguments)
+        }),
+    )
+    .effect(CommandEffect::Ui)
+    .local_only(),
+    Command::new(
         "mcp",
         "Manage user and project MCP servers",
         "[user|project]",

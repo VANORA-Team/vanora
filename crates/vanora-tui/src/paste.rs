@@ -5,6 +5,7 @@ use super::*;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum BracketedPasteTarget {
     Login,
+    Project,
     ImSetup,
     TreeLabelEdit(EntryId),
     BranchSummary(EntryId),
@@ -93,6 +94,9 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if app.mcp_picker.is_some() {
         return mcp_picker::clipboard_field(app)
             .map_or(Target::Ignored, |(id, field, _)| Target::Mcp(id, field));
+    }
+    if app.project_picker.is_some() {
+        return Target::Project;
     }
     if let Some(picker) = &app.model_picker {
         return if picker.speed.is_none() {
@@ -201,6 +205,10 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
         }
         BracketedPasteTarget::Mcp(..) => {
             mcp_picker::paste(app, &single_line_paste(text));
+            false
+        }
+        BracketedPasteTarget::Project => {
+            project_picker::paste(app, &single_line_paste(text));
             false
         }
         BracketedPasteTarget::ModelPicker => {
@@ -382,7 +390,11 @@ pub(crate) fn focused_clipboard_text(
         Target::HostTaskDirectory => ("directory", host_tasks::clipboard_directory(app)?),
         Target::Interaction => ("answer text", &app.interaction_input),
         Target::Login => ("provider search", login::clipboard_query(app)?),
-        Target::ImSetup | Target::HostInvitation | Target::Prompt | Target::Ignored => return None,
+        Target::ImSetup
+        | Target::HostInvitation
+        | Target::Prompt
+        | Target::Project
+        | Target::Ignored => return None,
     };
     Some((subject, text.into()))
 }

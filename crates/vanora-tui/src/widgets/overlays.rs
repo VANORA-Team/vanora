@@ -37,6 +37,7 @@ mod mcp;
 mod models;
 mod permissions;
 mod picker;
+mod projects;
 mod role_models;
 mod rows;
 mod scoped_models;
@@ -256,6 +257,15 @@ fn push_dock_blocks(
         PickerMouseTarget::Mcp,
         PickerMouseActivate::Confirm,
         mcp::picker_block(app, width),
+        width,
+        max_rows,
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Project,
+        PickerMouseActivate::Confirm,
+        projects::picker_block(app, width),
         width,
         max_rows,
     );
